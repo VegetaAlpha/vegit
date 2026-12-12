@@ -294,6 +294,11 @@ pub struct App {
     quiet_until: Instant,
     last_status: Instant,
     last_click: (Instant, u16, u16),
+    /// mouse text selection: where a left-button drag started (and the panel inside)
+    drag: Option<(u16, u16, Rect)>,
+    pub text_sel: Option<crate::select::Sel>,
+    /// text the last selection picked up, put on the clipboard after the frame
+    pub copied: Option<String>,
 
     pub quit: bool,
     pub msg: Option<(String, Instant)>,
@@ -413,6 +418,9 @@ impl App {
             quiet_until: Instant::now(),
             last_status: Instant::now(),
             last_click: (Instant::now() - Duration::from_secs(5), 0, 0),
+            drag: None,
+            text_sel: None,
+            copied: None,
             quit: false,
             msg: None,
             hits: Vec::new(),
@@ -594,6 +602,12 @@ impl App {
             if input || self.pending || last_sig != Some(sig) {
                 terminal.draw(|f| ui::draw(f, self))?;
                 last_sig = Some(sig);
+                // copied quietly, like a terminal; only a failure is worth a word
+                if let Some(t) = self.copied.take()
+                    && !sys::copy(&t)
+                {
+                    self.toast("Couldn't reach the clipboard");
+                }
             }
             input = false;
             let wait = if !self.busy.is_empty() { 90 } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() { 60 } else { 250 };
@@ -1641,6 +1655,7 @@ impl App {
     }
 
     pub fn on_key(&mut self, k: KeyEvent) {
+        self.text_sel = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && k.code == KeyCode::Char('c') {
             self.quit = true;
@@ -2216,6 +2231,14 @@ impl App {
             .map(|(_, h)| *h);
         match m.kind {
             MouseEventKind::Down(btn @ (MouseButton::Left | MouseButton::Right)) => {
+                self.text_sel = None;
+                self.drag = None;
+                if btn == MouseButton::Left && self.blame.is_none() && self.palette.is_none() && self.popups.is_empty() {
+                    let inside = |r: &Rect| m.column > r.x && m.column + 1 < r.right() && m.row > r.y && m.row + 1 < r.bottom();
+                    if let Some((r, _)) = self.hits.iter().rev().find(|(r, h)| matches!(h, Hit::Panel(_)) && inside(r)) {
+                        self.drag = Some((m.column, m.row, Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2)));
+                    }
+                }
                 let dbl = btn == MouseButton::Left && self.last_click.0.elapsed() < Duration::from_millis(400) && self.last_click.1 == m.column && self.last_click.2 == m.row;
                 self.last_click = (Instant::now(), m.column, m.row);
                 if self.blame.is_some() {
@@ -2346,7 +2369,21 @@ impl App {
                     self.open_menu();
                 }
             }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some((x, y, area)) = self.drag else { return };
+                let b = (m.column.clamp(area.x, area.right() - 1), m.row.clamp(area.y, area.bottom() - 1));
+                if self.text_sel.is_some() || b != (x, y) {
+                    self.text_sel = Some(crate::select::Sel { area, a: (x, y), b, copy: false });
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.drag = None;
+                if let Some(s) = &mut self.text_sel {
+                    s.copy = true;
+                }
+            }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                self.text_sel = None;
                 let d = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
                 if let Some(b) = &mut self.blame {
                     b.off = (b.off as isize + d).clamp(0, b.lines.len().saturating_sub(1) as isize) as usize;

@@ -41,7 +41,7 @@ cat > "$W/notes.md" <<EOF
 
 **Windows (winget)**
 
-    winget install VegetaAlpha.vegit
+    winget install vegit
 
 **Manual:** download the archive for your system below, unpack it and put \`vegit\` (\`vegit.exe\`)
 in a folder on your PATH. Needs \`git\` installed.
@@ -161,7 +161,7 @@ echo "    written to packaging/winget/$VER"
 if [ "$WINGET" = "--winget" ]; then
   echo "==> pull request to microsoft/winget-pkgs"
   ME=$(gh api user --jq .login)
-  gh repo fork microsoft/winget-pkgs --clone=false --remote=false >/dev/null 2>&1 || true
+  gh api "repos/$ME/winget-pkgs" >/dev/null 2>&1 || gh api -X POST repos/microsoft/winget-pkgs/forks -f default_branch_only=true >/dev/null
   # wait for the fork to exist
   for _ in $(seq 1 30); do gh api "repos/$ME/winget-pkgs" >/dev/null 2>&1 && break; sleep 5; done
   BASE=$(gh api repos/microsoft/winget-pkgs/git/ref/heads/master --jq .object.sha)

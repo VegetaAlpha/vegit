@@ -16,6 +16,7 @@ mod palette;
 mod patch;
 mod popup;
 mod repo;
+mod select;
 mod status;
 mod sys;
 mod ui;

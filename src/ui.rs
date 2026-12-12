@@ -189,6 +189,7 @@ pub(crate) fn panel(f: &mut Frame, app: &mut App, area: Rect, focus: Focus, titl
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    crate::select::clear_rows();
     let area = f.area();
     if area.height < 8 || area.width < 40 {
         f.render_widget(Paragraph::new("Terminal too small for vegit"), area);
@@ -218,6 +219,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     if app.palette.is_some() {
         ui2::draw_palette(f, app, area);
+    }
+    if let Some(sel) = &mut app.text_sel {
+        let text = crate::select::apply(f.buffer_mut(), sel);
+        if std::mem::take(&mut sel.copy) && !text.trim().is_empty() {
+            app.copied = Some(text);
+        }
     }
 }
 
@@ -1481,6 +1488,7 @@ pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner
     let nx = put(f, x, y, w, &[(&nums, st(FAINT)), (sign, sign_style), (" ", Style::default())]);
     let h = hl.as_ref().and_then(|(b, i)| b.get(*i));
     let code_w = (w as usize).saturating_sub(gutter).max(1);
+    note_code(x, y, w, nx, l.text.width().saturating_sub(part * code_w), part > 0);
     put_code(f, nx, y, w.saturating_sub(nx - x), l, partner, h, part * code_w);
     let last = part + 1 >= text_parts(&l.text, code_w);
     if l.no_eol && last {
@@ -1490,6 +1498,12 @@ pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner
             put(f, tx, y, x + w - tx, &[("⊘ no newline at end of file", st(FAINT))]);
         }
     }
+}
+
+/// Remember where the code of this screen row is, so a mouse selection copies only code.
+fn note_code(x: u16, y: u16, w: u16, code_x: u16, left: usize, cont: bool) {
+    let end = (code_x as usize + left).min((x + w) as usize) as u16;
+    crate::select::note_row(crate::select::CodeRow { y, pane: (x, w), code: (code_x, end), cont });
 }
 
 /// Width of the line-number + sign columns of a diff line.
@@ -1557,6 +1571,7 @@ pub(crate) fn draw_drow_part(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow, 
             let nx = put(f, x, y, w, &[(&gut, st(FAINT))]);
             let code_w = (w as usize).saturating_sub(7).max(1);
             let skip = part * code_w;
+            note_code(x, y, w, nx, t.width().saturating_sub(skip), part > 0);
             // reuse the code painter: a context line with this text
             let line = Line { kind: LineKind::Context, text: t.to_string(), raw: String::new(), no_eol: false, old: None, new: None };
             let hl = h.as_ref().and_then(|(b, i)| b.get(*i));
