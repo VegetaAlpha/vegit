@@ -1317,7 +1317,7 @@ impl App {
             (View::Log, 2) => vec![Focus::Diff],
             (View::Log, 1) => vec![Focus::Files, Focus::Diff],
             (View::Changes, 2) => vec![Focus::CDiff],
-            (View::Changes, 1) => vec![Focus::Unstaged, Focus::Staged, Focus::CDiff],
+            (View::Changes, 1) => vec![Focus::Staged, Focus::Unstaged, Focus::CDiff],
             (View::Log, _) => {
                 let mut v = vec![Focus::Commits, Focus::Files, Focus::Diff];
                 if sb {
@@ -1326,7 +1326,7 @@ impl App {
                 v
             }
             (View::Changes, _) => {
-                let mut v = vec![Focus::Unstaged, Focus::Staged, Focus::CDiff];
+                let mut v = vec![Focus::Staged, Focus::Unstaged, Focus::CDiff];
                 if sb {
                     v.insert(0, Focus::Refs);
                 }

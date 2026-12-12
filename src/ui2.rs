@@ -61,9 +61,10 @@ pub fn draw_changes(f: &mut Frame, app: &mut App, body: Rect) {
         ((main.width as f32 * 0.38).round() as u16).clamp(30, 64)
     }
     .min(main.width / 2);
-    let uh = main.height.div_ceil(2);
-    draw_list(f, app, Side::Unstaged, Rect { width: lw, height: uh, ..main });
-    draw_list(f, app, Side::Staged, Rect { y: main.y + uh, width: lw, height: main.height - uh, ..main });
+    // staged on top, what is still to stage below (like SourceTree / VS Code)
+    let sh = main.height / 2;
+    draw_list(f, app, Side::Staged, Rect { width: lw, height: sh, ..main });
+    draw_list(f, app, Side::Unstaged, Rect { y: main.y + sh, width: lw, height: main.height - sh, ..main });
     draw_cdiff(f, app, Rect { x: main.x + lw, width: main.width - lw, ..main });
 }
 
