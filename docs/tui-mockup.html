@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>vegit — Mockup TUI (chạy trong iTerm2)</title>
+<title>vegit — TUI mockup (runs in iTerm2)</title>
 <style>
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;background:#0e0f12;color:#d6d8dd;font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif}
@@ -40,7 +40,7 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0e0f12;color:#d6d8dd;
 .bg-blue{background:#61afef}.bg-green{background:#98c379}.bg-red{background:#e06c75}.bg-yellow{background:#e5c07b}.bg-magenta{background:#c678dd}.bg-cyan{background:#56b6c2}.bg-void{background:#141518}.bg-btn{background:#4a4f5c}
 .cur{background:#d4d7dd;color:#1a1b1f;animation:blink 1s steps(1) infinite}
 @keyframes blink{50%{background:transparent;color:inherit}}
-/* --- review drawer (ngoài terminal) --- */
+/* --- review drawer (outside the terminal) --- */
 #review{position:fixed;top:0;right:0;bottom:0;width:420px;background:#17191e;border-left:1px solid #2c2f37;box-shadow:-10px 0 40px rgba(0,0,0,.5);z-index:50;transform:translateX(105%);transition:transform .2s;display:flex;flex-direction:column}
 #review.open{transform:none}
 .rv-h{padding:14px 16px;border-bottom:1px solid #2c2f37}
@@ -64,12 +64,12 @@ html,body{margin:0;height:100%;overflow:hidden;background:#0e0f12;color:#d6d8dd;
 <div id="page">
   <div id="topbar">
     <b>vegit · mockup TUI</b>
-    <span class="hint">Giả lập iTerm2 — dùng bàn phím như thật (<b>?</b> xem phím). Chuột: click · double-click · chuột phải · cuộn.</span>
+    <span class="hint">Simulated iTerm2 — use the keyboard like the real thing (<b>?</b> for keys). Mouse: click · double-click · right-click · scroll.</span>
     <span class="sp"></span>
     <span class="hint">Remote:</span><span id="forges"></span>
-    <span class="hint">Kích thước terminal:</span>
+    <span class="hint">Terminal size:</span>
     <span id="sizes"></span>
-    <button class="pbtn" id="btnReset" title="Đưa dữ liệu git giả về ban đầu">Reset demo</button>
+    <button class="pbtn" id="btnReset" title="Reset the fake git data to its initial state">Reset demo</button>
     <button class="pbtn rv" id="btnReview">📝 Review</button>
   </div>
   <div id="stage">
@@ -561,7 +561,7 @@ function hintsFor(){
   if(p){return {menu:[['↑↓','select','down'],['Enter','run','enter'],['Esc','close','esc']],form:[['Tab','next field','tab'],['Space','toggle','space'],['Enter','OK','enter'],['Esc','cancel','esc']],
     confirm:[['y','confirm','y'],['n','cancel','n']],info:[['↑↓','scroll','down'],['Esc','close','esc']],palette:[['↑↓','select','down'],['Enter','run','enter'],['Esc','close','esc']],
     irebase:[['↑↓','select','down'],['p','pick','p'],['r','reword','r'],['s','squash','s'],['f','fixup','f'],['d','drop','d'],['J/K','reorder','J'],['Enter','start','enter'],['Esc','cancel','esc']],cmd:[]}[p.type];}
-  if(U.search.active)return [['Enter','xong','enter'],['Tab','search by: '+(U.searchMode==='msg'?'message':'content'),'tab'],['Esc','clear search','esc']];
+  if(U.search.active)return [['Enter','done','enter'],['Tab','search by: '+(U.searchMode==='msg'?'message':'content'),'tab'],['Esc','clear search','esc']];
   const g=[['1-5','panels',''],[':','commands',':'],['z','undo','z'],['?','help','?'],['q','quit','q']];
   const F=U.focus;
   if(F==='refs'){const it=curRefItem();const k=it&&it.k;
@@ -575,7 +575,7 @@ function hintsFor(){
   if(F==='log'&&!U.search.active&&(U.search.q||U.fileFilter))return [['n/N','next/prev match','n'],['Enter','files','enter'],['Esc','clear filter','esc'],['/','new search','/'],...g];
   if(F==='log'){if(S.bisect)return [['G','good (works)','G'],['B','bad (broken)','B'],['x','menu / exit bisect','x'],['↑↓','select','down'],...g];
     if(U.rangeLog)return [['↑↓','extend range','down'],['C','cherry-pick range','C'],['R','revert range','R'],['y','copy SHA','y'],['Esc','clear selection','esc'],...g];
-    return [['↑↓','select','down'],['Enter','xem file','enter'],['r','reword','r'],['s','squash','s'],['d','drop','d'],['J/K','move down/up','J'],['v','multi-select','v'],['=','compare','='],['x','menu','x'],['/','search','/'],['f','fetch','f'],['p','pull','p'],['P','push','P'],['o',FG().abbr,'o'],...g];}
+    return [['↑↓','select','down'],['Enter','view file','enter'],['r','reword','r'],['s','squash','s'],['d','drop','d'],['J/K','move down/up','J'],['v','multi-select','v'],['=','compare','='],['x','menu','x'],['/','search','/'],['f','fetch','f'],['p','pull','p'],['P','push','P'],['o',FG().abbr,'o'],...g];}
   if(F==='files')return U.fileTree?[['↑↓','select file','down'],['t','back to changed files','t'],['Esc','back','esc'],...g]:[['↑↓','select file','down'],['Enter','open diff','enter'],['t','file tree','t'],['B','blame','B'],['H','file history','H'],['x','menu','x'],['Esc','back','esc'],...g];
   if(F==='diff'&&U.zoom===2)return [['↑↓','scroll','down'],['Enter','open in $EDITOR','enter'],[']/[','next/prev file',']'],['}/{','older/newer commit','}'],['|','unified/split','|'],['w','whitespace','w'],['_','smaller','_'],['Esc','exit review','esc'],...g];
   if(F==='diff')return [['↑↓','scroll','down'],['Enter',U.zoom?'full screen':'zoom (review)','enter'],[']/[','next/prev file',']'],...(U.zoom?[['}/{','older/newer commit','}'],['_','smaller','_']]:[]),['|','unified/split','|'],['w',U.ignoreWS?'show whitespace':'ignore whitespace','w'],['Esc',U.zoom?'exit review':'back','esc'],...g];
@@ -884,7 +884,7 @@ function drawShell(b,W,H){const P=[['~/Projects/GitView ','fg-cyan'],['❯ ','fg
   b.segs(0,3,[['(vegit exited — terminal is back to normal)','fg-dim']]);b.segs(0,5,[...P,[' ','cur']]);
   b.segs(0,7,[['Press Enter (or click) to run again ','fg-dim'],['vegit','fg-yellow']]);hit(0,0,W,H,{click:()=>{U.quit=false;}});}
 
-/* ---------- list box chung ---------- */
+/* ---------- shared list box ---------- */
 function listBox(b,o){const {id,x,y,w,h}=o,foc=U.focus===id;
   box(b,x,y,w,h,{id,title:o.title,focused:foc,footer:o.footer});
   hit(x,y,w,h,{click:()=>{U.focus=id;},wheel:d=>moveIn(id,d)});
@@ -1219,7 +1219,7 @@ function applyStash(i,pop){const st=S.stashes[i];if(!st)return;
 function dropStash(i){confirm2('Drop stash@{'+i+'}?',[S.stashes[i].msg,'','Deleted permanently.'],()=>{S.stashes.splice(i,1);U.detailStash=null;git(`git stash drop stash@{${i}}`);toast('Stash dropped','ok');},{danger:true,yes:'Drop'});}
 const BRRE=/^[\w.\-]+(\/[\w.\-]+)*$/;
 function openNewBranch(at){at=at||(U.view==='log'&&S.commits[U.selHash]?U.selHash:headHash());const c=S.commits[at];
-  form({title:'New branch',fields:[{type:'text',key:'n',label:'Branch name',value:'',ph:'feature/ten-tinh-nang'},{type:'note',lines:[[['From commit: ','fg-dim'],[short(at)+' ','fg-yellow'],[c.msg,'']],'']},{type:'check',key:'co',label:'Check out after creating',value:true}],
+  form({title:'New branch',fields:[{type:'text',key:'n',label:'Branch name',value:'',ph:'feature/feature-name'},{type:'note',lines:[[['From commit: ','fg-dim'],[short(at)+' ','fg-yellow'],[c.msg,'']],'']},{type:'check',key:'co',label:'Check out after creating',value:true}],
     ok:'Create branch',onOk:v=>{const n=v.n.trim();if(!BRRE.test(n)){toast('Invalid branch name','err');return false;}if(S.branches[n]){toast('Branch already exists','err');return false;}
       S.branches[n]=at;if(v.co){S.head={branch:n};git(`git checkout -b ${n} ${short(at)}`,`Switched to a new branch '${n}'`);}else git(`git branch ${n} ${short(at)}`);U.refKey='b:'+n;toast('Created branch '+n,'ok');}});}
 function openRename(n){form({title:'Rename branch '+n,fields:[{type:'text',key:'v',label:'New name',value:n}],ok:'Rename',onOk:v=>{const t=v.v.trim();if(!BRRE.test(t)||S.branches[t]){toast('Invalid name / already exists','err');return false;}
@@ -1372,12 +1372,12 @@ function CMDS(){return [['Fetch','f',()=>doFetch()],['Pull…','p',openPull],['P
   ['Create / open Pull / Merge Request','o',()=>openPR(ctxBranch())],['Recent repos','Ctrl+R',recentRepos],
   ['New worktree…','',openWorktreeNew],['Add submodule…','',openAddSub],['Bisect: find the commit that broke things (start at selected commit)','B',()=>{if(S.commits[U.selHash])bisectStart(U.selHash);}],
   ['Discard options…','D',discardMenu],['Diff: ignore / show whitespace','w',()=>handleKey('w')],['Diff: unified / split','|',()=>handleKey('|')],
-  ['Xem Log (graph)','1',()=>setView('log')],['Xem Changes','2',()=>setView('changes')],['Stage all','',stageAll],['Show/hide Git log','@',()=>{U.showCmd=!U.showCmd;}],['Show/hide sidebar','\\',()=>{U.showSidebar=!U.showSidebar;}],
+  ['View Log (graph)','1',()=>setView('log')],['View Changes','2',()=>setView('changes')],['Stage all','',stageAll],['Show/hide Git log','@',()=>{U.showCmd=!U.showCmd;}],['Show/hide sidebar','\\',()=>{U.showSidebar=!U.showSidebar;}],
   ['Filter: all branches / current branch','a',()=>{S.scope=S.scope==='all'?'current':'all';}],['Simulate: you just edited a file in your editor (auto-refresh)','',simEdit],['Keyboard shortcuts','?',openHelp],['Quit','q',()=>handleKey('q')],
   ...Object.keys(S.branches).map(n=>['Checkout '+n,'',()=>doCheckout(n)]),...Object.keys(S.remotes).map(n=>['Checkout '+n,'',()=>doCheckout(n)])];}
 function openPalette(){pushP({type:'cmd',q:'',sel:-1,base:null,off:0});}
 function openHelp(){const K=(k,d)=>[[' '+k.padEnd(12),'fg-blue b'],[d,'']],T=t=>[[t,'fg-yellow b']],SY=(c,cls,d)=>[['   ',''],[c,cls+' b'],['  '+d,'']];
-  info('Keyboard shortcuts — vegit',[T('CHUNG'),K('?','this screen'),K(': or ⌘K','command bar — Tab completes, like your shell'),K('1 2 3 4 5','jump to panel: Refs · Changes · Commits · Files · Diff  (2 again: Unstaged ↔ Staged)'),K('Tab ←→ h l','switch panel'),K('↑↓ j k','move · PgUp/PgDn ^u ^d: half page'),
+  info('Keyboard shortcuts — vegit',[T('GENERAL'),K('?','this screen'),K(': or ⌘K','command bar — Tab completes, like your shell'),K('1 2 3 4 5','jump to panel: Refs · Changes · Commits · Files · Diff  (2 again: Unstaged ↔ Staged)'),K('Tab ←→ h l','switch panel'),K('↑↓ j k','move · PgUp/PgDn ^u ^d: half page'),
     K('x','action menu for the selected item (= right click)'),K('z / Z','undo / redo (reflog-based)'),K('Ctrl+R','recent repos'),K('@','toggle Git log (git commands run)'),K('\\','show/hide Refs sidebar'),K('| / w','diff unified-split / ignore whitespace'),K('q','quit to shell'),'',
     T('REMOTE & BRANCHES'),K('f / p / P','fetch / pull / push — instant, no dialog (options: x on a branch, or :push / :pull)'),K('o','create / open a Pull Request (GitHub · Gitea · Bitbucket) or Merge Request (GitLab)'),K('b','new branch'),K('m / r','merge / rebase'),K('M','merge/rebase in progress: continue / skip / abort'),K('s / S','stash / pop stash'),'',
     T('REFS (sidebar)'),K('Space','checkout branch · apply stash'),K('Enter','jump to commit · open worktree'),K('=','compare current branch → this branch'),K('d','delete branch / tag / stash / worktree'),K('R','rename branch / stash'),K('g','pop stash'),K('n','new worktree · add submodule'),K('u','update submodule'),'',
@@ -1387,7 +1387,7 @@ function openHelp(){const K=(k,d)=>[[' '+k.padEnd(12),'fg-blue b'],[d,'']],T=t=>
     T('REVIEW (big diff)'),K('+ / _','bigger / smaller: normal → big diff → full screen'),K('double-click','on a diff: zoom in / out'),K('Enter','in a diff: zoom in → full screen → open file in $EDITOR'),K('] / [','next / previous file'),K('} / {','older / newer commit (in review)'),K('Esc','exit review'),'',
     T('FILES / DIFF'),K('t','repo file tree at commit'),K('B','blame'),K('H','file history'),K('Esc','back to previous panel'),'',
     T('CHANGES'),K('Space','stage / unstage file or whole folder'),K('v','multi-select files'),K('`','tree view / flat list'),K('Enter','expand / collapse folder · open file diff'),K('a','stage / unstage all'),K('d / D','discard / discard options'),K('i','add to .gitignore'),K('c / A','commit / amend'),'',
-    T('DIFF TRONG CHANGES'),K('Space','stage / unstage line (or range)'),K('v','start selecting a range of lines'),K('a','stage / unstage whole hunk'),K('d','discard line / range'),'',
+    T('DIFF IN CHANGES'),K('Space','stage / unstage line (or range)'),K('v','start selecting a range of lines'),K('a','stage / unstage whole hunk'),K('d','discard line / range'),'',
     T('CONFLICT'),K('o / t','use Ours / Theirs'),K('b / B','use both (ours first / theirs first)'),K('u','undo'),K('Space','mark resolved'),K('M','continue / skip / abort'),'',
     T('STATUS SYMBOLS (files & folders)'),SY('?','fg-green','new, untracked'),SY('A','fg-green','new, staged'),SY('M','fg-yellow','modified'),SY('D','fg-red','deleted (name struck through)'),SY('R','fg-magenta','renamed (← old name)'),SY('U','fg-red','conflicted'),SY(' ','','(blank) folder still exists, only files inside changed'),
     [['   symbols always sit in the leftmost column · select a row → the panel footer explains it in words','fg-dim']],'',
@@ -1734,97 +1734,97 @@ function drawCmd(b,p,W,H){const cands=cmdCands(p),firstSel=cands.findIndex(cmdSe
   const xx=b.segs(0,H-1,[[' ❯ ','fg-green b'],[p.q,'fg-white']],W-2);
   if(g)b.segs(xx,H-1,[[g.rest[0],'cur'],[g.rest.slice(1),'fg-faint'],['   → accept','fg-faint']]);else b.text(xx,H-1,' ','cur');}
 
-/* ======================= review panel (ngoài terminal) ======================= */
+/* ======================= review panel (outside the terminal) ======================= */
 const RVKEY='gitview-tui-review';
 const loadReview=()=>{try{return Object.assign({items:{},general:''},JSON.parse(localStorage.getItem(RVKEY)||'{}'));}catch{return {items:{},general:''};}};
 const saveReview=R=>localStorage.setItem(RVKEY,JSON.stringify(R));
 const go=(fn,id)=>()=>{closeAllP();fn&&fn();if(id)flash(id);render();};
 function closeAllP(){U.popups=[];}
 const FEATURES=[
- {g:'GĐ1 — XEM LỊCH SỬ',items:[
-  ['layout','Bố cục kiểu Fork + nhảy panel bằng số','Mỗi khung có số trên tiêu đề: [1] Refs [2] Changes [3] Commits [4] Files [5] Diff — gõ số là nhảy tới (2 lần nữa: Unstaged ↔ Staged), giống lazygit. Vẫn dùng được Tab / ←→ / click chuột.',go(()=>setView('log'),'log')],
-  ['graph','Graph commit (1 kiểu duy nhất)','Vẽ bằng ảnh qua inline image của iTerm2: đường liền, cong mượt như Fork; vòng = HEAD, chấm rỗng = merge, nét đứt = chưa commit. Không có tuỳ chọn đổi kiểu.',go(()=>setView('log'),'log')],
-  ['refs','Nhãn nhánh trên commit','Nền xanh = nhánh đang checkout · xanh lá = local · ⇅ đồng bộ origin · đỏ = remote lệch · ◆ tag.',go(()=>setView('log'),'log')],
-  ['sidebar','Sidebar Refs','Nhánh gom thư mục, ↑↓ ahead/behind, #PR ✓/✗, ⌂ = đang ở worktree khác; remote, tag, stash, worktree, submodule.',go(()=>{U.showSidebar=true;U.focus='refs';},'refs')],
-  ['details','Chi tiết commit + file','SHA, tác giả, ngày, ✓ ký SSH, parent (click để nhảy), message, file đổi.',go(()=>{setView('log');U.focus='files';},'files')],
-  ['review','Chế độ Review phóng to (+)','+ lần 1: danh sách file hẹp + diff thật to; + lần 2: full screen, mọi file của commit nối liền như trang review PR (]/[ đổi file, }/{ đổi commit). _ thu nhỏ, Esc thoát, double-click vào diff cũng được. Màn Changes cũng phóng to được, vẫn stage từng dòng.',go(()=>{setView('log');U.focus='diff';zoomTo(1);},'diff')],
-  ['diff','Diff: unified/split, tô đúng chữ bị đổi, bỏ qua khoảng trắng','| đổi unified/split; phần chữ thay đổi trong dòng được tô đậm hơn; w ẩn thay đổi chỉ khác khoảng trắng (thử ở src/app.rs).',go(()=>{setView('log');U.focus='diff';},'diff')],
-  ['search','Tìm kiếm (message / nội dung)','/ tìm message, tác giả, SHA; Tab trong ô tìm → tìm theo nội dung code (git log -S). n/N nhảy, a = tất cả / nhánh hiện tại.',go(()=>{setView('log');U.focus='log';U.search={active:true,q:''};},'log')],
-  ['compare','So sánh 2 commit / 2 nhánh','= chọn A, đi tới B → panel Commit hiện mọi file khác nhau A → B. Trong Refs: = trên một nhánh để so với nhánh hiện tại.',go(()=>{setView('log');U.focus='log';},'log')],
-  ['filetree','Cây file tại một commit','Panel Files: t → xem toàn bộ file của repo tại commit đó, chọn file để đọc nội dung.',go(()=>{setView('log');U.focus='files';U.fileTree=true;},'files')],
-  ['blame','Blame / File history / khôi phục file','Panel Files: B blame, H lọc commit theo file, x → khôi phục file về bản ở commit đó.',go(()=>{setView('log');U.focus='files';})],
-  ['binary','File nhị phân / LFS','File ảnh / LFS không hiện diff rác mà ghi rõ "binary file · LFS · 24 KB" (commit "Setup ratatui app shell").',go(()=>{setView('log');},'log')],
+ {g:'PHASE 1 — HISTORY',items:[
+  ['layout','Fork-style layout + jump to panel by number','Each pane has a number in its title: [1] Refs [2] Changes [3] Commits [4] Files [5] Diff — type the number to jump there (2 again: Unstaged ↔ Staged), like lazygit. Tab / ←→ / mouse click still work.',go(()=>setView('log'),'log')],
+  ['graph','Commit graph (one style only)','Drawn as an image via iTerm2 inline images: continuous lines, smooth curves like Fork; ring = HEAD, hollow dot = merge, dashed = uncommitted. No option to change the style.',go(()=>setView('log'),'log')],
+  ['refs','Branch labels on commits','Blue background = checked-out branch · green = local · ⇅ in sync with origin · red = remote diverged · ◆ tag.',go(()=>setView('log'),'log')],
+  ['sidebar','Refs sidebar','Branches grouped into folders, ↑↓ ahead/behind, #PR ✓/✗, ⌂ = checked out in another worktree; remotes, tags, stashes, worktrees, submodules.',go(()=>{U.showSidebar=true;U.focus='refs';},'refs')],
+  ['details','Commit details + files','SHA, author, date, ✓ SSH signature, parents (click to jump), message, changed files.',go(()=>{setView('log');U.focus='files';},'files')],
+  ['review','Zoomed Review mode (+)','+ once: narrow file list + big diff; + twice: full screen, all files of the commit in one continuous page like a PR review (]/[ switch file, }/{ switch commit). _ zooms out, Esc exits, double-clicking the diff works too. The Changes screen can zoom as well and still stage line by line.',go(()=>{setView('log');U.focus='diff';zoomTo(1);},'diff')],
+  ['diff','Diff: unified/split, word-level highlights, ignore whitespace','| toggles unified/split; changed words within a line are highlighted stronger; w hides whitespace-only changes (try it on src/app.rs).',go(()=>{setView('log');U.focus='diff';},'diff')],
+  ['search','Search (message / content)','/ searches message, author, SHA; Tab in the search box → search code content (git log -S). n/N jump, a = all / current branch.',go(()=>{setView('log');U.focus='log';U.search={active:true,q:''};},'log')],
+  ['compare','Compare 2 commits / 2 branches','= marks A, move to B → the Commit panel shows every file that differs A → B. In Refs: = on a branch compares it with the current branch.',go(()=>{setView('log');U.focus='log';},'log')],
+  ['filetree','File tree at a commit','Files panel: t → browse every file of the repo at that commit, select a file to read it.',go(()=>{setView('log');U.focus='files';U.fileTree=true;},'files')],
+  ['blame','Blame / File history / restore file','Files panel: B blame, H filters commits by file, x → restore the file to its version at that commit.',go(()=>{setView('log');U.focus='files';})],
+  ['binary','Binary / LFS files','Image / LFS files show no garbage diff, just "binary file · LFS · 24 KB" (commit "Setup ratatui app shell").',go(()=>{setView('log');},'log')],
  ]},
- {g:'GĐ2 — THAY LAZYGIT: THAO TÁC HẰNG NGÀY',items:[
-  ['changes','Màn Changes: Unstaged / Staged','Phím 2. Space stage/unstage, a tất cả, d discard, i .gitignore.',go(()=>setView('changes'),'unstaged')],
-  ['folder','Stage theo thư mục + ký hiệu kiểu VS Code','Dạng cây; mọi ký hiệu (? A M D R U) nằm chung 1 cột bên trái cho cả file lẫn thư mục; thư mục chỉ có ký hiệu khi chính nó mới / bị xoá / đổi tên; tên bị xoá gạch ngang; chọn dòng thì chân panel ghi rõ bằng chữ.',go(()=>{setView('changes');U.tree=true;},'unstaged')],
-  ['hunk','Stage từng dòng / vùng / hunk','Enter vào diff → ↑↓ chọn dòng → Space; v chọn vùng; a cả hunk.',go(()=>{setView('changes');U.lastFP='unstaged';U.focus='cdiff';},'cdiff')],
-  ['multiF','Chọn nhiều file','v trong Unstaged/Staged → ↑↓ mở rộng → Space stage cả vùng, x → stash các file đã chọn.',go(()=>{setView('changes');U.focus='unstaged';},'unstaged')],
-  ['commit','Popup commit','c commit (subject + mô tả + đếm ký tự + push luôn, ký SSH), A amend.',go(()=>openCommit(false))],
-  ['ime','Gõ tiếng Việt trong ô nhập','Ô nhập dùng bộ gõ macOS (Telex/VNI).',go(()=>openCommit(false))],
-  ['remote','Fetch / Pull / Push tức thì','f / p / P chạy ngay, không popup (giống lazygit). Chỉ hỏi khi push bị từ chối: pull rồi push / pull --rebase rồi push / force with lease. Tuỳ chọn: x trên nhánh, hoặc :push --tags, :pull --rebase… Lần đầu có thể hỏi passphrase SSH (chỉ khi key chưa lưu Keychain).',go(()=>doFetch())],
-  ['undo','Undo / Redo (z / Z) + Reflog','Lỡ reset / drop / rebase sai → z để hoàn tác. Palette → Reflog để xem lịch sử.',go(()=>openReflog())],
-  ['discardx','Discard nâng cao (D)','Discard mọi thay đổi chưa stage / xoá file chưa track / xoá sạch / hoặc stash thay vì xoá.',go(()=>{setView('changes');discardMenu();})],
-  ['watch','Tự làm mới khi file thay đổi','Header có "◉ auto-refresh". Palette → "Giả lập: bạn vừa sửa file trong editor" để xem.',go(()=>simEdit())],
-  ['cmdlog','Git log (@)','Panel dưới cùng hiện lệnh git thật đã chạy.',go(()=>{U.showCmd=true;},'cmd')],
-  ['cmdbar','Thanh lệnh kiểu shell (:)','Quên phím? Bấm : → thấy ngay việc làm được với thứ đang chọn. Tab hoàn thành / lần lượt như shell (checkout + Tab → danh sách nhánh), chữ mờ gợi ý (→ nhận), gõ tắt co / cp, gõ sai vẫn ra (rwd → reword), gõ thẳng "commit Fix typo" rồi Enter. Cột phải hiện phím tắt để học dần.',go(()=>{setView('log');U.focus='log';openPalette();})],
-  ['keys','Phím tắt chỉ ở 1 chỗ','Phím tắt chỉ hiện ở dòng gợi ý dưới cùng (theo panel đang chọn, click được); chân khung và thanh trạng thái chỉ ghi thông tin (5/20, file 1/2…), không lặp lại phím. ? bảng đầy đủ.',go(()=>openHelp())],
-  ['mouse','Hỗ trợ chuột','Click chọn, double-click hành động chính, chuột phải menu, cuộn.',go(null,'log')],
+ {g:'PHASE 2 — REPLACE LAZYGIT: EVERYDAY WORK',items:[
+  ['changes','Changes screen: Unstaged / Staged','Key 2. Space stage/unstage, a all, d discard, i .gitignore.',go(()=>setView('changes'),'unstaged')],
+  ['folder','Stage by folder + VS Code-style symbols','Tree view; all symbols (? A M D R U) share one left column for files and folders; a folder gets a symbol only when it is itself new / deleted / renamed; deleted names are struck through; selecting a row spells it out in the panel footer.',go(()=>{setView('changes');U.tree=true;},'unstaged')],
+  ['hunk','Stage lines / ranges / hunks','Enter the diff → ↑↓ pick a line → Space; v selects a range; a the whole hunk.',go(()=>{setView('changes');U.lastFP='unstaged';U.focus='cdiff';},'cdiff')],
+  ['multiF','Multi-select files','v in Unstaged/Staged → ↑↓ extend → Space stages the range, x → stash the selected files.',go(()=>{setView('changes');U.focus='unstaged';},'unstaged')],
+  ['commit','Commit popup','c commit (subject + description + character count + push right after, SSH signing), A amend.',go(()=>openCommit(false))],
+  ['ime','Vietnamese typing in inputs','Inputs work with the macOS input method (Telex/VNI).',go(()=>openCommit(false))],
+  ['remote','Instant Fetch / Pull / Push','f / p / P run right away, no popup (like lazygit). Only asks when a push is rejected: pull then push / pull --rebase then push / force with lease. Options: x on a branch, or :push --tags, :pull --rebase… The first time it may ask for the SSH passphrase (only if the key is not in Keychain).',go(()=>doFetch())],
+  ['undo','Undo / Redo (z / Z) + Reflog','Bad reset / drop / rebase → z to undo. Palette → Reflog to see the history.',go(()=>openReflog())],
+  ['discardx','Advanced discard (D)','Discard all unstaged changes / delete untracked files / wipe everything / or stash instead of deleting.',go(()=>{setView('changes');discardMenu();})],
+  ['watch','Auto-refresh when files change','The header shows "◉ auto-refresh". Palette → "Simulate: you just edited a file in your editor" to see it.',go(()=>simEdit())],
+  ['cmdlog','Git log (@)','The bottom panel shows the real git commands that ran.',go(()=>{U.showCmd=true;},'cmd')],
+  ['cmdbar','Shell-style command bar (:)','Forgot a key? Press : → instantly see what you can do with the selection. Tab completes / cycles like a shell (checkout + Tab → branch list), dimmed suggestions (→ accepts), short aliases co / cp, typos still match (rwd → reword), type "commit Fix typo" straight away and Enter. The right column shows the shortcut so you learn as you go.',go(()=>{setView('log');U.focus='log';openPalette();})],
+  ['keys','Shortcuts in one place only','Shortcuts appear only in the bottom hint line (per focused panel, clickable); pane footers and the status bar show info only (5/20, file 1/2…), never repeating keys. ? for the full table.',go(()=>openHelp())],
+  ['mouse','Mouse support','Click selects, double-click runs the main action, right-click opens a menu, scroll.',go(null,'log')],
  ]},
- {g:'GĐ3 — NHÁNH & THAO TÁC NÂNG CAO',items:[
-  ['branch','Checkout / tạo / đổi tên / xoá nhánh','Refs: Space checkout, R đổi tên, d xoá; b tạo nhánh.',go(()=>openNewBranch())],
-  ['merge','Merge (ff / no-ff / squash)','m mở popup chọn nhánh + kiểu merge.',go(()=>openMerge())],
-  ['editlog','Sửa commit ngay trên graph','r reword · s squash · F fixup · d drop · J/K đẩy xuống/lên · A amend phần đã stage vào commit cũ. Giữ nguyên merge commit.',go(()=>{setView('log');U.focus='log';},'log')],
-  ['rebase','Rebase + dừng giữa chừng khi conflict','Xem ▸ sẽ checkout feature/diff-viewer rồi mở Rebase lên develop → dừng ở Cargo.toml vì cả 2 bên cùng sửa → o/t/b, Space resolved → c continue · M skip/abort. i = interactive rebase.',go(()=>{doCheckout('feature/diff-viewer');openRebase('develop');})],
-  ['multiC','Cherry-pick / revert nhiều commit','v trên graph → ↑↓ chọn vùng → C cherry-pick hoặc R revert.',go(()=>{setView('log');U.focus='log';},'log')],
-  ['stash','Stash (cất tạm thay đổi)','s stash (có tuỳ chọn chỉ phần đã stage), S pop; stash riêng 1 file / thư mục qua menu x; R đổi tên stash.',go(()=>openStash())],
-  ['conflict','Giải quyết conflict','Khối OURS / THEIRS, o / t / b, Space mark resolved → c.',go(()=>{if(S.merging)setView('changes');else openMerge('feature/diff-viewer');})],
-  ['bisect','Bisect — tìm commit gây lỗi','B trên commit bị lỗi → chọn commit cũ chạy tốt → G → app tự checkout từng commit giữa, bạn chấm G/B tới khi ra thủ phạm.',go(()=>{setView('log');U.focus='log';},'log')],
-  ['worktree','Worktree','Sidebar WORKTREES: n tạo (checkout thêm 1 nhánh ra thư mục riêng), Enter mở, d xoá. Nhánh đang ở worktree khác có ⌂.',go(()=>{U.showSidebar=true;U.focus='refs';U.refKey='w:0';},'refs')],
-  ['submodule','Submodule','Sidebar SUBMODULES: u cập nhật / init, n thêm, Enter mở như repo riêng.',go(()=>{U.showSidebar=true;U.focus='refs';U.refKey='m:0';},'refs')],
-  ['pr','Pull / Merge Request (o) — GitHub, GitLab, Gitea, Bitbucket','o trên nhánh → mở trang tạo PR (GitLab: Merge Request, số dạng !12). Nhà cung cấp tự nhận từ URL của origin — thử các nút Remote ở trên cùng trang. Sidebar hiện #12 / !12 + CI ✓/✗.',go(()=>openPR('feature/commit-graph'))],
-  ['reset','Reset / Revert / Cherry-pick / Tag','Graph: g reset, R revert, C cherry-pick, T tag — hoặc x / chuột phải.',go(()=>{setView('log');U.focus='log';commitMenu();})],
+ {g:'PHASE 3 — BRANCHES & ADVANCED',items:[
+  ['branch','Checkout / create / rename / delete branches','Refs: Space checkout, R rename, d delete; b new branch.',go(()=>openNewBranch())],
+  ['merge','Merge (ff / no-ff / squash)','m opens a popup to pick the branch + merge type.',go(()=>openMerge())],
+  ['editlog','Edit commits right on the graph','r reword · s squash · F fixup · d drop · J/K move down/up · A amend staged changes into an older commit. Merge commits are preserved.',go(()=>{setView('log');U.focus='log';},'log')],
+  ['rebase','Rebase + stop midway on conflict','Show ▸ checks out feature/diff-viewer and opens Rebase onto develop → stops at Cargo.toml because both sides changed it → o/t/b, Space resolved → c continue · M skip/abort. i = interactive rebase.',go(()=>{doCheckout('feature/diff-viewer');openRebase('develop');})],
+  ['multiC','Cherry-pick / revert multiple commits','v on the graph → ↑↓ select a range → C cherry-pick or R revert.',go(()=>{setView('log');U.focus='log';},'log')],
+  ['stash','Stash (shelve changes)','s stash (with a staged-only option), S pop; stash a single file / folder via the x menu; R renames a stash.',go(()=>openStash())],
+  ['conflict','Resolve conflicts','OURS / THEIRS blocks, o / t / b, Space mark resolved → c.',go(()=>{if(S.merging)setView('changes');else openMerge('feature/diff-viewer');})],
+  ['bisect','Bisect — find the bad commit','B on the broken commit → pick an older commit that works → G → the app checks out each commit in between, you mark G/B until the culprit is found.',go(()=>{setView('log');U.focus='log';},'log')],
+  ['worktree','Worktree','WORKTREES sidebar: n creates one (checks out another branch into its own folder), Enter opens, d deletes. Branches checked out in another worktree show ⌂.',go(()=>{U.showSidebar=true;U.focus='refs';U.refKey='w:0';},'refs')],
+  ['submodule','Submodule','SUBMODULES sidebar: u update / init, n add, Enter opens it as its own repo.',go(()=>{U.showSidebar=true;U.focus='refs';U.refKey='m:0';},'refs')],
+  ['pr','Pull / Merge Request (o) — GitHub, GitLab, Gitea, Bitbucket','o on a branch → opens the create-PR page (GitLab: Merge Request, numbered like !12). The provider is detected from the origin URL — try the Remote buttons at the top of the page. The sidebar shows #12 / !12 + CI ✓/✗.',go(()=>openPR('feature/commit-graph'))],
+  ['reset','Reset / Revert / Cherry-pick / Tag','Graph: g reset, R revert, C cherry-pick, T tag — or x / right-click.',go(()=>{setView('log');U.focus='log';commitMenu();})],
  ]},
- {g:'CHUNG',items:[
-  ['small','Terminal nhỏ','Thử 100×30 / 80×24: sidebar tự ẩn, cột tự co.',go(()=>{setSize([100,30]);})],
-  ['recent','Repo gần đây (Ctrl+R)','Chuyển nhanh giữa các repo ngay trong terminal.',go(()=>recentRepos())],
-  ['colors','Màu sắc cố định','Bảng màu kiểu One Dark, không có cài đặt chỉnh màu hay kiểu graph.',go(null,'log')],
-  ['lang','Ngôn ngữ: tiếng Anh','Toàn bộ chữ trong terminal là tiếng Anh (theo yêu cầu). Chỗ nào câu chữ chưa tự nhiên thì ghi chú lại.',go(null,'log')],
+ {g:'GENERAL',items:[
+  ['small','Small terminal','Try 100×30 / 80×24: the sidebar hides itself, columns shrink.',go(()=>{setSize([100,30]);})],
+  ['recent','Recent repos (Ctrl+R)','Switch quickly between repos right inside the terminal.',go(()=>recentRepos())],
+  ['colors','Fixed colors','One Dark-style palette, no settings for colors or graph style.',go(null,'log')],
+  ['lang','Language: English','All text in the terminal is English (as requested). Note any wording that does not sound natural.',go(null,'log')],
  ]},
 ];
 function renderReview(){const R=loadReview(),body=$('#review .rv-body'),st=body?body.scrollTop:0;let total=0,done=0;
-  let h=`<div class="rv-h"><div style="display:flex;align-items:center;gap:8px"><b style="font-size:15px;flex:1;color:#fff">📝 Review mockup TUI</b><button class="pbtn" data-rv="welcome">Hướng dẫn</button><button class="pbtn" data-rv="close">✕</button></div>
-   <div style="font-size:12px;color:#8b909a;margin-top:6px">Chấm từng tính năng + ghi chú. <b>Xem ▸</b> để nhảy tới chỗ đó trong terminal (viền nháy hồng). Tự lưu trong trình duyệt. Xong thì <b>Export</b> và gửi lại cho Claude.</div></div><div class="rv-body">`;
+  let h=`<div class="rv-h"><div style="display:flex;align-items:center;gap:8px"><b style="font-size:15px;flex:1;color:#fff">📝 TUI mockup review</b><button class="pbtn" data-rv="welcome">Guide</button><button class="pbtn" data-rv="close">✕</button></div>
+   <div style="font-size:12px;color:#8b909a;margin-top:6px">Rate each feature + add notes. <b>Show ▸</b> jumps to that spot in the terminal (pink flashing border). Saved in your browser. When done, <b>Export</b> and send it back to Claude.</div></div><div class="rv-body">`;
   FEATURES.forEach(g=>{h+=`<div class="rv-g">${g.g}</div>`;g.items.forEach(([id,name,desc])=>{total++;const r=R.items[id]||{};if(r.r)done++;
-    h+=`<div class="rv-it ${r.r?'r-'+r.r:''}"><div class="rv-top"><b>${escH(name)}</b><button class="pbtn" data-rv="go" data-id="${id}">Xem ▸</button></div><div class="rv-d">${escH(desc)}</div>
-      <div class="rv-rate">${[['good','👍 Ổn'],['meh','🤔 Cần sửa'],['bad','👎 Không cần']].map(([k,l])=>`<button class="${r.r===k?'on':''}" data-rv="rate" data-id="${id}" data-r="${k}">${l}</button>`).join('')}</div>
-      <textarea data-note="${id}" placeholder="Ghi chú…">${escH(r.note||'')}</textarea></div>`;});});
-  h+=`<div class="rv-g">Ý KIẾN CHUNG / TÍNH NĂNG MUỐN THÊM</div><textarea data-note="__general" style="height:100px" placeholder="vd: phím tắt muốn đổi, panel muốn thêm…">${escH(R.general||'')}</textarea></div>
-   <div class="rv-f"><span class="m">${done}/${total} đã chấm</span><button class="pbtn" data-rv="clear">Xoá review</button><button class="pbtn" data-rv="copy">Copy</button><button class="pbtn on" data-rv="export">Export .md</button></div>`;
+    h+=`<div class="rv-it ${r.r?'r-'+r.r:''}"><div class="rv-top"><b>${escH(name)}</b><button class="pbtn" data-rv="go" data-id="${id}">Show ▸</button></div><div class="rv-d">${escH(desc)}</div>
+      <div class="rv-rate">${[['good','👍 Good'],['meh','🤔 Needs work'],['bad','👎 Not needed']].map(([k,l])=>`<button class="${r.r===k?'on':''}" data-rv="rate" data-id="${id}" data-r="${k}">${l}</button>`).join('')}</div>
+      <textarea data-note="${id}" placeholder="Notes…">${escH(r.note||'')}</textarea></div>`;});});
+  h+=`<div class="rv-g">GENERAL FEEDBACK / FEATURES TO ADD</div><textarea data-note="__general" style="height:100px" placeholder="e.g. shortcuts to change, panels to add…">${escH(R.general||'')}</textarea></div>
+   <div class="rv-f"><span class="m">${done}/${total} rated</span><button class="pbtn" data-rv="clear">Clear review</button><button class="pbtn" data-rv="copy">Copy</button><button class="pbtn on" data-rv="export">Export .md</button></div>`;
   $('#review').innerHTML=h;$('#review .rv-body').scrollTop=st;}
-function exportReview(){const R=loadReview(),ic={good:'👍 Ổn',meh:'🤔 Cần sửa',bad:'👎 Không cần'};let md=`# vegit — review mockup TUI (${new Date().toLocaleDateString('vi-VN')})\n`;
-  FEATURES.forEach(g=>{md+=`\n## ${g.g}\n`;g.items.forEach(([id,name])=>{const r=R.items[id]||{};md+=`- **${name}** — ${r.r?ic[r.r]:'(chưa chấm)'}${r.note?`\n  - ${r.note.replace(/\n/g,'\n    ')}`:''}\n`;});});
-  return md+`\n## Ý kiến chung\n${R.general||'(trống)'}\n`;}
+function exportReview(){const R=loadReview(),ic={good:'👍 Good',meh:'🤔 Needs work',bad:'👎 Not needed'};let md=`# vegit — TUI mockup review (${new Date().toLocaleDateString('vi-VN')})\n`;
+  FEATURES.forEach(g=>{md+=`\n## ${g.g}\n`;g.items.forEach(([id,name])=>{const r=R.items[id]||{};md+=`- **${name}** — ${r.r?ic[r.r]:'(not rated)'}${r.note?`\n  - ${r.note.replace(/\n/g,'\n    ')}`:''}\n`;});});
+  return md+`\n## General feedback\n${R.general||'(empty)'}\n`;}
 function ptoast(t){const e=$('#ptoast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',3000);}
 function toggleReview(v){const el=$('#review'),open=v??!el.classList.contains('open');if(open)renderReview();el.classList.toggle('open',open);}
 $('#review').addEventListener('click',e=>{const b=e.target.closest('[data-rv]');if(!b)return;const a=b.dataset.rv,R=loadReview();
   if(a==='close')toggleReview(false);else if(a==='welcome'){closeAllP();welcome();render();}
   else if(a==='go'){const f=FEATURES.flatMap(g=>g.items).find(x=>x[0]===b.dataset.id);f&&f[3]();}
   else if(a==='rate'){const it=R.items[b.dataset.id]=R.items[b.dataset.id]||{};it.r=it.r===b.dataset.r?null:b.dataset.r;saveReview(R);renderReview();}
-  else if(a==='copy'){navigator.clipboard?.writeText(exportReview());ptoast('Đã copy review vào clipboard');}
-  else if(a==='export'){const md=exportReview(),x=document.createElement('a');x.href=URL.createObjectURL(new Blob([md],{type:'text/markdown'}));x.download='vegit-tui-review.md';x.click();navigator.clipboard?.writeText(md);ptoast('Đã tải vegit-tui-review.md (Downloads) + copy vào clipboard — dán lại cho Claude');}
-  else if(a==='clear'){if(confirm('Xoá toàn bộ review?')){localStorage.removeItem(RVKEY);renderReview();}}});
+  else if(a==='copy'){navigator.clipboard?.writeText(exportReview());ptoast('Review copied to clipboard');}
+  else if(a==='export'){const md=exportReview(),x=document.createElement('a');x.href=URL.createObjectURL(new Blob([md],{type:'text/markdown'}));x.download='vegit-tui-review.md';x.click();navigator.clipboard?.writeText(md);ptoast('Downloaded vegit-tui-review.md (Downloads) + copied to clipboard — paste it back to Claude');}
+  else if(a==='clear'){if(confirm('Clear the whole review?')){localStorage.removeItem(RVKEY);renderReview();}}});
 $('#review').addEventListener('input',e=>{const id=e.target.dataset.note;if(!id)return;const R=loadReview();if(id==='__general')R.general=e.target.value;else(R.items[id]=R.items[id]||{}).note=e.target.value;saveReview(R);});
 
 /* ======================= boot ======================= */
-const SIZES=[['Vừa cửa sổ','fit'],['200×55',[200,55]],['160×45',[160,45]],['120×36',[120,36]],['100×30',[100,30]],['80×24',[80,24]]];
+const SIZES=[['Fit window','fit'],['200×55',[200,55]],['160×45',[160,45]],['120×36',[120,36]],['100×30',[100,30]],['80×24',[80,24]]];
 function setSize(s){U.size=s;$$sizes();render();}
 function $$sizes(){$('#sizes').innerHTML=SIZES.map(([l,s],i)=>`<button class="pbtn ${JSON.stringify(U.size)===JSON.stringify(s)?'on':''}" data-size="${i}">${l}</button>`).join(' ');}
 function $$forges(){$('#forges').innerHTML=Object.entries(FORGES).map(([k,f])=>`<button class="pbtn ${(U.forge||'github')===k?'on':''}" data-forge="${k}">${f.name}</button>`).join(' ');}
-$('#forges').addEventListener('click',e=>{const b=e.target.closest('[data-forge]');if(!b)return;U.forge=b.dataset.forge;$$forges();render();ptoast('Remote = '+FG().name+': o tạo '+FG().req+' ('+FG().abbr+' '+FG().num+'…)');});
+$('#forges').addEventListener('click',e=>{const b=e.target.closest('[data-forge]');if(!b)return;U.forge=b.dataset.forge;$$forges();render();ptoast('Remote = '+FG().name+': o creates a '+FG().req+' ('+FG().abbr+' '+FG().num+'…)');});
 $('#sizes').addEventListener('click',e=>{const b=e.target.closest('[data-size]');if(b)setSize(SIZES[+b.dataset.size][1]);});
 $('#btnReview').onclick=()=>toggleReview();
-$('#btnReset').onclick=()=>{init();Object.assign(U,{view:'log',focus:'log',selHash:null,popups:[],detailStash:null,fileFilter:null,search:{active:false,q:''},quit:false});render();ptoast('Đã reset dữ liệu demo');};
+$('#btnReset').onclick=()=>{init();Object.assign(U,{view:'log',focus:'log',selHash:null,popups:[],detailStash:null,fileFilter:null,search:{active:false,q:''},quit:false});render();ptoast('Demo data reset');};
 function measure(){const s=document.createElement('span');s.textContent='M'.repeat(200);TERM.appendChild(s);CW=s.getBoundingClientRect().width/200;s.remove();}
 init();$$sizes();$$forges();
 document.fonts.ready.then(()=>{measure();if(!localStorage.getItem('gvt-welcomed'))welcome();render();});
