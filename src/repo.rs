@@ -25,7 +25,6 @@ pub struct CommitInfo {
     pub body: String,
     /// Shared between commits of the same person (big histories repeat them a lot).
     pub author: Arc<str>,
-    pub email: Arc<str>,
     /// Seconds since the Unix epoch (committer time).
     pub time: i64,
     /// Committer timezone offset in seconds.
@@ -369,7 +368,6 @@ fn parse_record(text: &str, names: &mut HashMap<String, Arc<str>>) -> Option<Com
         summary: f[6].trim().replace('\t', " "),
         body: f.get(7).map(|b| b.trim().to_string()).unwrap_or_default(),
         author: intern(f[2]),
-        email: intern(f[3]),
         time: f[4].trim().parse().unwrap_or(0),
         tz,
     })

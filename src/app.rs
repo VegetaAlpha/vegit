@@ -115,7 +115,8 @@ pub enum Hit {
     /// OK / Yes (true) or Cancel (false) button of a form / confirmation.
     Button(bool),
     /// "… more" under a commit message: open the full-screen review.
-    FullScreen,
+    /// the commit header of the Files panel: opens the commit info window
+    CommitInfo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1026,7 +1027,7 @@ impl App {
                 if self.stash_commit.is_some()
                     && let (Ok(files), Some(u)) = (&mut d, self.stash_untracked)
                 {
-                    let root = CommitInfo { id: u, short: String::new(), parents: vec![], summary: String::new(), body: String::new(), author: "".into(), email: "".into(), time: 0, tz: 0 };
+                    let root = CommitInfo { id: u, short: String::new(), parents: vec![], summary: String::new(), body: String::new(), author: "".into(), time: 0, tz: 0 };
                     if let Ok(more) = diff::commit_diff(&self.data.workdir, &root, ws) {
                         files.extend(more);
                     }
@@ -2028,6 +2029,7 @@ impl App {
             }
             KeyCode::Char('i') => Act::IRebase(h),
             KeyCode::Char('y') => Act::Copy(h.to_string()),
+            KeyCode::Char('I') => Act::CommitInfo(h),
             KeyCode::Char('}') => {
                 self.move_in(Focus::Commits, 1);
                 return true;
@@ -2055,6 +2057,11 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.toggle_tree(),
+            KeyCode::Char('I') if self.tree.is_none() => {
+                if let Some(id) = self.detail_commit().map(|c| c.id) {
+                    self.exec(Act::CommitInfo(id));
+                }
+            }
             KeyCode::Char('B') => self.open_blame(),
             KeyCode::Char('H') => self.open_history(),
             KeyCode::Char(']') => self.step_file(1),
@@ -2233,9 +2240,12 @@ impl App {
             MouseEventKind::Down(btn @ (MouseButton::Left | MouseButton::Right)) => {
                 self.text_sel = None;
                 self.drag = None;
-                if btn == MouseButton::Left && self.blame.is_none() && self.palette.is_none() && self.popups.is_empty() {
+                // text can be selected in a panel, or in an info window (commit info, help, reflog)
+                let info = matches!(self.popups.last(), Some(Popup::Info(_)));
+                if btn == MouseButton::Left && self.blame.is_none() && self.palette.is_none() && (self.popups.is_empty() || info) {
                     let inside = |r: &Rect| m.column > r.x && m.column + 1 < r.right() && m.row > r.y && m.row + 1 < r.bottom();
-                    if let Some((r, _)) = self.hits.iter().rev().find(|(r, h)| matches!(h, Hit::Panel(_)) && inside(r)) {
+                    let want = |h: &Hit| if info { matches!(h, Hit::Popup) } else { matches!(h, Hit::Panel(_)) };
+                    if let Some((r, _)) = self.hits.iter().rev().find(|(r, h)| want(h) && inside(r)) {
                         self.drag = Some((m.column, m.row, Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2)));
                     }
                 }
@@ -2290,7 +2300,11 @@ impl App {
                 let right = btn == MouseButton::Right;
                 match hit {
                     Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
-                    Some(Hit::FullScreen) => self.set_zoom(2),
+                    Some(Hit::CommitInfo) => {
+                        if let Some(id) = self.detail_commit().map(|c| c.id) {
+                            self.exec(Act::CommitInfo(id));
+                        }
+                    }
                     Some(Hit::Panel(p)) => {
                         self.focus = p;
                         self.note_side();

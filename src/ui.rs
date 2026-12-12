@@ -421,7 +421,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         ]),
         Focus::Files if app.tree.is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("t", "back to changed files"), ("B", "blame"), ("H", "file history")]),
         Focus::Files if app.file_on_dir().is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("`", "tree / flat"), ("+", "full screen")]),
-        Focus::Files => h(&[("↑↓", "select file"), ("Enter", "diff"), ("+", "full screen"), ("t", "file tree"), ("B", "blame"), ("H", "file history"), ("`", "tree / flat")]),
+        Focus::Files => h(&[("↑↓", "select file"), ("Enter", "diff"), ("I", "commit info"), ("+", "full screen"), ("t", "file tree"), ("B", "blame"), ("H", "file history"), ("`", "tree / flat")]),
         Focus::Diff if app.tree.is_some() => h(&[("↑↓", "scroll"), ("]/[", "next/prev file"), ("B", "blame"), ("H", "file history"), (if app.zoom == 0 { "Enter" } else { "Esc" }, if app.zoom == 0 { "zoom" } else { "exit zoom" })]),
         Focus::Diff if app.zoom == 2 => h(&[("↑↓", "scroll"), ("Enter", "open in $EDITOR"), ("]/[", "next/prev file"), ("}/{", "older/newer commit"), ("_", "smaller"), ("Esc", "exit review")]),
         Focus::Diff => {
@@ -1031,57 +1031,44 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         }
         y += 1;
     } else {
-        if y < hb {
-            put(f, inner.x, y, w, &[(&format!(" {} ", c.short), bold(YELLOW)), (&c.summary, bold(FG))]);
+        // short and to the point: title (up to 2 rows), who / when, 2 rows of the message.
+        // Everything else is one click (or I) away, in the commit info window.
+        let top = y;
+        let tw = (w as usize).saturating_sub(c.short.len() + 3).max(8);
+        let mut title = wrap(&c.summary, tw);
+        if title.len() > 2 {
+            title.truncate(2);
+            title[1] = fit(&format!("{}…", title[1]), tw);
         }
-        y += 1;
-        if y < hb {
-            put(f, inner.x, y, w, &[(&format!(" {}", c.author), st(CYAN)), (&format!(" <{}>", c.email), st(FAINT)), (&format!(" · {}", full_date(c.time, c.tz)), st(DIM))]);
-        }
-        y += 1;
-        if !c.parents.is_empty() {
-            let ps: Vec<String> = c.parents.iter().map(|p| p.to_hex_with_len(7).to_string()).collect();
+        for (k, t) in title.iter().enumerate() {
             if y < hb {
-                put(f, inner.x, y, w, &[(if ps.len() > 1 { " parents: " } else { " parent: " }, st(DIM)), (&ps.join(" "), st(YELLOW))]);
+                let sha = if k == 0 { format!(" {} ", c.short) } else { " ".repeat(c.short.len() + 2) };
+                put(f, inner.x, y, w, &[(&sha, bold(YELLOW)), (t, bold(FG))]);
             }
             y += 1;
         }
-        if c.parents.len() > 1 {
-            if y < hb {
-                put(f, inner.x + 1, y, w - 1, &[("merge commit · diff against first parent", st(FAINT))]);
-            }
-            y += 1;
+        if y < hb {
+            let merge = if c.parents.len() > 1 { " · merge" } else { "" };
+            put(f, inner.x, y, w, &[(&format!(" {}", c.author), st(CYAN)), (&format!(" · {}{merge}", full_date(c.time, c.tz)), st(DIM))]);
         }
-        // the full message, wrapped — but leave room for the file list
-        // a few lines here; the full message is in the full-screen review
-        let room = (hb.saturating_sub(y) as usize / 3).clamp(2, 3);
-        let mut shown = 0;
+        y += 1;
         let body = app.commit_body(&c);
-        let mut lines = body.lines().peekable();
-        while let Some(l) = lines.next() {
-            if shown >= room {
-                if y < hb {
-                    put(f, inner.x + 1, y, w - 1, &[("… more — + + opens full screen", st(DIM))]);
-                    app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::FullScreen));
-                }
-                y += 1;
-                break;
-            }
-            if l.trim().is_empty() {
-                if lines.peek().is_some_and(|n| !n.trim().is_empty()) && shown > 0 {
-                    y += 1;
-                    shown += 1;
-                }
-                continue;
-            }
-            for part in wrap(l, w.saturating_sub(2) as usize) {
-                if y < hb {
-                    put(f, inner.x + 1, y, w - 1, &[(&part, st(DIM))]);
-                }
-                y += 1;
-                shown += 1;
-            }
+        let mut rows: Vec<String> = Vec::new();
+        for l in body.lines().filter(|l| !l.trim().is_empty()) {
+            rows.extend(wrap(l, w.saturating_sub(2) as usize));
         }
+        let room = if hb.saturating_sub(y) > 8 { 2 } else { 1 };
+        for r in rows.iter().take(room) {
+            if y < hb {
+                put(f, inner.x + 1, y, w - 1, &[(r, st(DIM))]);
+            }
+            y += 1;
+        }
+        if rows.len() > room && y < hb {
+            put(f, inner.x + 1, y, w - 1, &[("… more", st(FAINT))]);
+            y += 1;
+        }
+        app.hits.push((Rect { x: inner.x, y: top, width: w, height: y.min(hb) - top }, Hit::CommitInfo));
     }
     if y < hb {
         put(f, inner.x, y, w, &[(&"─".repeat(w as usize), st(BORDER))]);

@@ -358,6 +358,7 @@ impl App {
             Act::Undo => self.do_undo(),
             Act::Redo => self.do_redo(),
             Act::Reflog => self.reflog_info(),
+            Act::CommitInfo(id) => self.commit_info(id),
             Act::RecentRepos => self.recent_menu(),
             Act::OpenRepo(p) => self.switch_repo(p),
             Act::WorktreeForm => self.worktree_form(),
@@ -427,7 +428,6 @@ impl App {
             summary: st.msg.clone(),
             body: f[6].trim().to_string(),
             author: f[2].into(),
-            email: f[3].into(),
             time: f[4].trim().parse().unwrap_or(0),
             tz: 0,
         });
@@ -1158,6 +1158,7 @@ impl App {
         {
             let summary = self.data.commits.get(self.sel).map(|c| c.summary.chars().take(46).collect::<String>()).unwrap_or_default();
             out.push(Row::Header(format!("For the selected commit  {}  {summary}", id.to_hex_with_len(7))));
+            add(&mut out, "info", "I", "Details and full message");
             add(&mut out, "reword", "r", "Edit its message");
             add(&mut out, "squash", "s", "Squash into the commit below");
             add(&mut out, "fixup", "F", "Squash, drop its message");
@@ -1277,6 +1278,7 @@ impl App {
             .alias(&["br"]),
             Cmd::new("merge", "m", format!("Merge a branch into {head}"), |a, _| Act::MergeForm(Some(a[0].clone()))).choice(false, others(false)),
             Cmd::new("rebase", "r", format!("Replay {head} on top of another branch"), |a, _| Act::RebaseOnto(a[0].clone())).choice(false, others(false)),
+            need(Cmd::act("info", "I", "Details and full message of the selected commit", Act::CommitInfo(hid)).alias(&["show", "details"])),
             need(Cmd::act("reword", "r", "Edit the selected commit message", Act::Reword(hid))),
             need(Cmd::act("squash", "s", "Squash the selected commit into the one below", Act::Squash(hid, false))),
             need(Cmd::act("fixup", "F", "Like squash, but drop its message", Act::Squash(hid, true))),
@@ -1587,6 +1589,7 @@ impl App {
                 SEP,
                 if is_head { disabled("g", format!("Reset '{head}' to here…"), "This is HEAD") } else { danger("g", format!("Reset '{head}' to here…"), Act::ResetForm(h)) },
                 SEP,
+                item("I", "Commit info — details and full message", Act::CommitInfo(h)),
                 item("y", "Copy SHA", Act::Copy(h.to_string())),
                 item("o", format!("Open commit on {host}"), Act::OpenCommitWeb(h)),
             ],
@@ -1786,6 +1789,69 @@ impl App {
         self.popups.push(Popup::Menu(Menu::new("Recent repos", items)));
     }
 
+    /// A window with everything about one commit: who, when, parents, refs, size, full message.
+    fn commit_info(&mut self, id: ObjectId) {
+        let hex = id.to_string();
+        let fmt = "%H%x00%an%x00%ae%x00%ad%x00%cn%x00%ce%x00%cd%x00%P%x00%D%x00%s%x00%b";
+        let Ok(out) = git::ok(&self.data.workdir, &["show", "-s", "--no-show-signature", "--date=format:%Y-%m-%d %H:%M %z", &format!("--format={fmt}"), &hex]) else {
+            self.toast("Couldn't read the commit");
+            return;
+        };
+        let f: Vec<&str> = out.splitn(11, '\0').collect();
+        if f.len() < 11 {
+            self.toast("Couldn't read the commit");
+            return;
+        }
+        let parents: Vec<&str> = f[7].split_whitespace().collect();
+        // size against the first parent, like the diff shown
+        let stat = match parents.first() {
+            Some(p) => git::ok(&self.data.workdir, &["diff", "--shortstat", p, &hex]),
+            None => git::ok(&self.data.workdir, &["show", "--shortstat", "--format=", &hex]),
+        }
+        .unwrap_or_default();
+        const W: usize = 96;
+        let mut lines: Vec<Vec<(String, Tone)>> = Vec::new();
+        for l in crate::ui::wrap(f[9], W) {
+            lines.push(vec![(l, Tone::Title)]);
+        }
+        lines.push(vec![]);
+        let row = |k: &str, v: String, t: Tone| vec![(format!("{k:<10}"), Tone::Dim), (v, t)];
+        lines.push(row("Commit", f[0].to_string(), Tone::Warn));
+        lines.push(row("Author", format!("{} <{}>", f[1], f[2]), Tone::Normal));
+        lines.push(row("Date", f[3].to_string(), Tone::Normal));
+        if (f[4], f[5]) != (f[1], f[2]) || f[6] != f[3] {
+            lines.push(row("Committer", format!("{} <{}> · {}", f[4], f[5], f[6]), Tone::Dim));
+        }
+        if !parents.is_empty() {
+            let ps: Vec<String> = parents.iter().map(|p| p.chars().take(10).collect()).collect();
+            lines.push(row(if ps.len() > 1 { "Parents" } else { "Parent" }, ps.join("  "), Tone::Warn));
+        }
+        if !f[8].trim().is_empty() {
+            lines.push(row("Refs", f[8].trim().to_string(), Tone::Good));
+        }
+        if !stat.trim().is_empty() {
+            lines.push(row("Changes", stat.trim().to_string(), Tone::Normal));
+        }
+        let body = f[10].trim_end();
+        if !body.trim().is_empty() {
+            lines.push(vec![]);
+            for l in body.lines() {
+                if l.trim().is_empty() {
+                    lines.push(vec![]);
+                    continue;
+                }
+                // keep the indent of list items when a long line wraps
+                let ind = l.len() - l.trim_start_matches([' ', '-', '*', '•']).len();
+                for (k, part) in crate::ui::wrap(l, W.saturating_sub(if ind > 0 { ind } else { 0 })).into_iter().enumerate() {
+                    let pad = if k > 0 { " ".repeat(ind) } else { String::new() };
+                    lines.push(vec![(format!("{pad}{part}"), Tone::Normal)]);
+                }
+            }
+        }
+        let title = format!("Commit {}", &hex[..7]);
+        self.popups.push(Popup::Info(Info { title, lines, off: 0, width: W as u16 + 4 }));
+    }
+
     fn reflog_info(&mut self) {
         let s = git::ok(&self.data.workdir, &["reflog", "-n", "60", "--format=%h%x00%gd%x00%cr%x00%gs"]).unwrap_or_default();
         let mut lines: Vec<Vec<(String, Tone)>> = Vec::new();
@@ -1868,6 +1934,7 @@ pub fn help() -> Info {
         k("C / R", "cherry-pick / revert"),
         k("i", "interactive rebase from here"),
         k("g", "reset to here"),
+        k("I", "commit info: details and full message"),
         k("y", "copy SHA"),
         vec![],
         t("REVIEW (big diff)"),

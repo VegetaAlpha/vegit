@@ -230,7 +230,6 @@ mod tests {
             summary: String::new(),
             body: String::new(),
             author: "".into(),
-            email: "".into(),
             time: 0,
             tz: 0,
         }

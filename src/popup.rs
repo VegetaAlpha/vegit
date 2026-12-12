@@ -122,6 +122,8 @@ pub enum Act {
     Undo,
     Redo,
     Reflog,
+    /// Full details and message of a commit
+    CommitInfo(ObjectId),
     RecentRepos,
     OpenRepo(std::path::PathBuf),
     WorktreeForm,

@@ -616,7 +616,9 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
             }
             for (r, line) in i.lines.iter().skip(off).take(ih).enumerate() {
                 let segs: Vec<(&str, Style)> = line.iter().map(|(t, tn)| (t.as_str(), tone(*tn))).collect();
-                put(f, inner.x + 1, inner.y + r as u16, inner.width.saturating_sub(2), &segs);
+                let end = put(f, inner.x + 1, inner.y + r as u16, inner.width.saturating_sub(2), &segs);
+                // a mouse selection takes the text without the margin
+                crate::select::note_row(crate::select::CodeRow { y: inner.y + r as u16, pane: (inner.x, inner.width), code: (inner.x + 1, end.max(inner.x + 1)), cont: false });
             }
             if i.lines.len() > ih {
                 let pct = format!(" {}/{} ", (off + ih).min(i.lines.len()), i.lines.len());
