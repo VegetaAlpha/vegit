@@ -1,0 +1,390 @@
+//! Reading repository data (refs + commit history) with `gix`.
+//!
+//! Refs are read up front; the history streams in from a background thread in batches so the
+//! UI shows up immediately even on very large repositories. Reading uses the library for speed;
+//! every write operation goes through the `git` CLI (see `CLAUDE.md`).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+
+use anyhow::{Context, Result};
+use gix::ObjectId;
+
+#[derive(Debug, Clone)]
+pub struct CommitInfo {
+    pub id: ObjectId,
+    pub short: String,
+    pub parents: Vec<ObjectId>,
+    pub summary: String,
+    pub body: String,
+    pub author: String,
+    pub email: String,
+    /// Seconds since the Unix epoch (committer time).
+    pub time: i64,
+    /// Committer timezone offset in seconds.
+    pub tz: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    Local,
+    Remote,
+    Tag,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefInfo {
+    /// Short name, e.g. `main`, `origin/main`, `v1.0`.
+    pub name: String,
+    pub kind: RefKind,
+    pub target: ObjectId,
+}
+
+#[derive(Debug, Default)]
+pub struct RepoData {
+    pub workdir: PathBuf,
+    /// `.git` (or `.git/worktrees/<name>` for a linked worktree): MERGE_HEAD, rebase-merge… live here.
+    pub git_dir: PathBuf,
+    pub commits: Vec<CommitInfo>,
+    pub index: HashMap<ObjectId, usize>,
+    pub refs: Vec<RefInfo>,
+    /// Checked-out branch name, `None` when HEAD is detached or unborn.
+    pub head_branch: Option<String>,
+    pub head_id: Option<ObjectId>,
+    /// True when the history was cut at the commit limit.
+    pub truncated: bool,
+    /// True while the background loader is still sending commits.
+    pub loading: bool,
+    /// `(ahead, behind)` per local branch vs `origin/<branch>` (from `git rev-list`).
+    pub ahead_behind: HashMap<String, (usize, usize)>,
+    /// Configured upstream per local branch (`branch.<b>.remote` / `.merge`).
+    pub upstreams: HashMap<String, Upstream>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Upstream {
+    /// e.g. `origin/feature/login`
+    pub short: String,
+    pub remote: String,
+    /// e.g. `refs/heads/feature/login`
+    pub merge: String,
+}
+
+pub enum LoadMsg {
+    Batch(Vec<CommitInfo>),
+    Done { truncated: bool },
+    AheadBehind(HashMap<String, (usize, usize)>),
+    Failed(String),
+}
+
+impl RepoData {
+    pub fn refs_at(&self, id: &ObjectId) -> impl Iterator<Item = &RefInfo> {
+        self.refs.iter().filter(move |r| &r.target == id)
+    }
+
+    pub fn has_upstream(&self, branch: &str) -> bool {
+        self.upstreams.contains_key(branch)
+    }
+
+    /// `(ahead, behind)` of a local branch relative to `origin/<branch>`; `None` without upstream
+    /// (or while it is still being computed).
+    pub fn ahead_behind(&self, branch: &str) -> Option<(usize, usize)> {
+        self.ahead_behind.get(branch).copied()
+    }
+
+    pub fn tips(&self) -> Vec<ObjectId> {
+        let mut tips: Vec<ObjectId> = self.refs.iter().map(|r| r.target).collect();
+        tips.extend(self.head_id);
+        tips.sort();
+        tips.dedup();
+        tips
+    }
+
+    pub fn append(&mut self, batch: Vec<CommitInfo>) {
+        for c in batch {
+            self.index.insert(c.id, self.commits.len());
+            self.commits.push(c);
+        }
+    }
+
+    pub fn apply(&mut self, msg: LoadMsg) -> Option<Vec<CommitInfo>> {
+        match msg {
+            LoadMsg::Batch(b) => return Some(b),
+            LoadMsg::Done { truncated } => {
+                self.truncated = truncated;
+                self.loading = false;
+            }
+            LoadMsg::AheadBehind(m) => self.ahead_behind = m,
+            LoadMsg::Failed(_) => self.loading = false,
+        }
+        None
+    }
+}
+
+/// Natural order for names with numbers: `v7.0.2` < `v7.0.10`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => return Ordering::Less,
+            (_, None) => return Ordering::Greater,
+            (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(c) = x.peek().copied().filter(char::is_ascii_digit) {
+                    na.push(c);
+                    x.next();
+                }
+                let mut nb = String::new();
+                while let Some(c) = y.peek().copied().filter(char::is_ascii_digit) {
+                    nb.push(c);
+                    y.next();
+                }
+                let (ta, tb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+            (Some(p), Some(q)) => {
+                let o = p.cmp(&q);
+                if o != Ordering::Equal {
+                    return o;
+                }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
+/// Open the repository and read refs (fast). The history is loaded with [`spawn_history`].
+pub fn open(path: &Path) -> Result<RepoData> {
+    let path = &std::fs::canonicalize(path).with_context(|| format!("no such folder: {}", path.display()))?;
+    let repo = gix::discover(path).with_context(|| format!("not a git repository: {}", path.display()))?;
+    let workdir = repo
+        .workdir()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| repo.git_dir().to_path_buf());
+
+    let mut refs = Vec::new();
+    let platform = repo.references()?;
+    let groups = [
+        (RefKind::Local, platform.local_branches()?),
+        (RefKind::Remote, platform.remote_branches()?),
+        (RefKind::Tag, platform.tags()?),
+    ];
+    for (kind, iter) in groups {
+        for mut r in iter.flatten() {
+            let name = r.name().shorten().to_string();
+            if kind == RefKind::Remote && name.ends_with("/HEAD") {
+                continue;
+            }
+            if let Ok(id) = r.peel_to_id() {
+                refs.push(RefInfo { name, kind, target: id.detach() });
+            }
+        }
+    }
+    let head_branch = repo.head_name().ok().flatten().map(|n| n.shorten().to_string());
+    let head_id = repo.head_id().ok().map(|id| id.detach());
+    let git_dir = std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
+    let upstreams = read_upstreams(&workdir);
+    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, loading: true, ..Default::default() })
+}
+
+fn read_upstreams(workdir: &Path) -> HashMap<String, Upstream> {
+    let out = Command::new("git")
+        .current_dir(workdir)
+        .args(["for-each-ref", "--format=%(refname:short)%1f%(upstream:short)%1f%(upstream:remotename)%1f%(upstream:remoteref)", "refs/heads"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let mut m = HashMap::new();
+    if let Ok(o) = out {
+        for l in String::from_utf8_lossy(&o.stdout).lines() {
+            let f: Vec<&str> = l.split('\u{1f}').collect();
+            if f.len() == 4 && !f[1].is_empty() && !f[2].is_empty() {
+                m.insert(f[0].to_string(), Upstream { short: f[1].to_string(), remote: f[2].to_string(), merge: f[3].to_string() });
+            }
+        }
+    }
+    m
+}
+
+const BATCH: usize = 2000;
+
+/// Walk the history newest-first on a background thread, sending batches of commits.
+/// `all == false`: only the history of HEAD (the current branch).
+pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadMsg> {
+    let (tx, rx) = mpsc::channel();
+    let workdir = data.workdir.clone();
+    let tips = if all { data.tips() } else { data.head_id.into_iter().collect() };
+    let branches: Vec<(String, String)> = data
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::Local)
+        .filter_map(|r| data.upstreams.get(&r.name).map(|u| (r.name.clone(), u.short.clone())))
+        .collect();
+    std::thread::spawn(move || {
+        let ab_tx = tx.clone();
+        let ab_dir = workdir.clone();
+        // ahead/behind via git (uses commit-graph when present, independent of our limit)
+        std::thread::spawn(move || {
+            let mut m = HashMap::new();
+            for (b, up) in branches {
+                if let Ok(out) = Command::new("git")
+                    .current_dir(&ab_dir)
+                    .args(["rev-list", "--left-right", "--count", &format!("refs/heads/{b}...{up}")])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    let mut it = s.split_whitespace().filter_map(|n| n.parse::<usize>().ok());
+                    if let (Some(a), Some(be)) = (it.next(), it.next()) {
+                        m.insert(b, (a, be));
+                    }
+                }
+            }
+            let _ = ab_tx.send(LoadMsg::AheadBehind(m));
+        });
+        if let Err(e) = walk(&workdir, tips, limit, &tx) {
+            let _ = tx.send(LoadMsg::Failed(e.to_string()));
+        }
+    });
+    rx
+}
+
+/// Stream the history with `git log --date-order`: newest first, but a commit always comes
+/// before its parents (gix's time-sorted walk can misorder commits made in the same second, which
+/// rebases and scripts do all the time). The tips go through stdin, so hundreds of tags don't hit
+/// the Windows command-line limit.
+fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<LoadMsg>) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    if tips.is_empty() {
+        let _ = tx.send(LoadMsg::Done { truncated: false });
+        return Ok(());
+    }
+    let mut child = Command::new("git")
+        .current_dir(workdir)
+        .args(["-c", "log.showSignature=false", "log", "--date-order", "--stdin", "--no-color", "--encoding=UTF-8"])
+        .arg(format!("--max-count={limit}"))
+        .arg("--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%ci%x1f%s%x1f%b%x1e")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("couldn't run git log")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let list: String = tips.iter().map(|t| format!("{t}\n")).collect();
+        // write on a thread: a huge list must not block while git fills its stdout
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(list.as_bytes());
+        });
+    }
+    let stdout = child.stdout.take().context("no stdout")?;
+    let mut r = BufReader::with_capacity(1 << 16, stdout);
+    let mut batch = Vec::with_capacity(BATCH);
+    let mut count = 0usize;
+    let mut rec = Vec::new();
+    loop {
+        rec.clear();
+        if r.read_until(0x1e, &mut rec)? == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&rec);
+        let text = text.trim_start_matches('\n').trim_end_matches('\u{1e}');
+        if text.is_empty() {
+            continue;
+        }
+        let Some(c) = parse_record(text) else { continue };
+        batch.push(c);
+        count += 1;
+        // first batch small so the screen fills instantly
+        if batch.len() >= if count <= 300 { 300 } else { BATCH } && tx.send(LoadMsg::Batch(std::mem::take(&mut batch))).is_err() {
+            let _ = child.kill();
+            return Ok(()); // UI closed
+        }
+    }
+    let _ = child.wait();
+    if !batch.is_empty() {
+        let _ = tx.send(LoadMsg::Batch(batch));
+    }
+    let _ = tx.send(LoadMsg::Done { truncated: count >= limit });
+    Ok(())
+}
+
+/// One `git log` record: id, parents, author, email, time, tz, subject, body (0x1f separated).
+fn parse_record(text: &str) -> Option<CommitInfo> {
+    let f: Vec<&str> = text.splitn(8, '\u{1f}').collect();
+    if f.len() < 7 {
+        return None;
+    }
+    let id = ObjectId::from_hex(f[0].trim().as_bytes()).ok()?;
+    let parents = f[1].split_whitespace().filter_map(|p| ObjectId::from_hex(p.as_bytes()).ok()).collect();
+    let tz = {
+        // %ci = "2026-01-01 10:00:00 +0700": the offset is the last word
+        let z = f[5].split_whitespace().last().unwrap_or("");
+        let sign = if z.starts_with('-') { -1 } else { 1 };
+        let d: String = z.chars().filter(char::is_ascii_digit).collect();
+        let (h, m) = (d.get(..2).and_then(|x| x.parse::<i32>().ok()).unwrap_or(0), d.get(2..4).and_then(|x| x.parse::<i32>().ok()).unwrap_or(0));
+        sign * (h * 3600 + m * 60)
+    };
+    Some(CommitInfo {
+        short: id.to_hex_with_len(7).to_string(),
+        id,
+        parents,
+        // a tab in a subject would vanish on screen: show it as a space
+        summary: f[6].trim().replace('\t', " "),
+        body: f.get(7).map(|b| b.trim().to_string()).unwrap_or_default(),
+        author: f[2].to_string(),
+        email: f[3].to_string(),
+        time: f[4].trim().parse().unwrap_or(0),
+        tz,
+    })
+}
+
+/// Blocking load of everything (used by `--snapshot` and `--graph-png`).
+pub fn load(path: &Path, limit: usize) -> Result<RepoData> {
+    let mut data = open(path)?;
+    let rx = spawn_history(&data, limit, true);
+    let mut got_ab = false;
+    let mut done = false;
+    while !(done && got_ab) {
+        let Ok(msg) = rx.recv() else { break };
+        match msg {
+            LoadMsg::Done { .. } | LoadMsg::Failed(_) => done = true,
+            LoadMsg::AheadBehind(_) => got_ab = true,
+            _ => {}
+        }
+        if let Some(b) = data.apply(msg) {
+            data.append(b);
+        }
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+    use std::cmp::Ordering::*;
+
+    #[test]
+    fn parses_log_records() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = super::parse_record(&format!("{a}\u{1f}{b}\u{1f}Ann\u{1f}ann@x\u{1f}100\u{1f}1970-01-01 00:01:40 -0130\u{1f}Subject\u{1f}Body\nmore\n")).unwrap();
+        assert_eq!((c.summary.as_str(), c.body.as_str(), c.time, c.tz, c.parents.len()), ("Subject", "Body\nmore", 100, -5400, 1));
+        assert!(super::parse_record("junk").is_none());
+    }
+
+    #[test]
+    fn natural_order() {
+        assert_eq!(natural_cmp("7.0.2", "7.0.21"), Less);
+        assert_eq!(natural_cmp("7.0.21", "7.0.3"), Greater);
+        assert_eq!(natural_cmp("v1.10", "v1.9"), Greater);
+        assert_eq!(natural_cmp("a", "a"), Equal);
+    }
+}

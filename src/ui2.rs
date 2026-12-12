@@ -1,0 +1,852 @@
+//! Drawing, part 2: the Changes view (lists, line-staging diff, conflict resolver), popups,
+//! the `:` command bar and the git command log.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line as TLine, Span};
+use ratatui::widgets::{Block, BorderType, Clear};
+use unicode_width::UnicodeWidthStr;
+
+use crate::app::{App, Focus, Hit, View};
+use crate::changes::{CItem, CSeg, Side, dir_status, status_label};
+use crate::diff::LineKind;
+use crate::palette::{self, Row};
+use crate::popup::{FieldKind, Popup, RAction, TextInput, Tone};
+use crate::status::OpKind;
+use crate::ui::*;
+
+const OURS_BG: Color = Color::Rgb(0x1d, 0x2b, 0x40);
+const THEIRS_BG: Color = Color::Rgb(0x33, 0x22, 0x3d);
+const WARN_BG: Color = Color::Rgb(0x3a, 0x31, 0x1a);
+const OK_BG: Color = Color::Rgb(0x1e, 0x33, 0x22);
+const CUR_BG: Color = Color::Rgb(0x3a, 0x4f, 0x8a);
+
+/// A resolver row: styled segments, background, and the block index if it's a block header.
+type CRow = (Vec<(String, Style)>, Option<Color>, Option<usize>);
+
+fn tone(t: Tone) -> Style {
+    match t {
+        Tone::Normal => st(FG),
+        Tone::Dim => st(DIM),
+        Tone::Title => bold(YELLOW),
+        Tone::Key => bold(BLUE),
+        Tone::Good => bold(GREEN),
+        Tone::Bad => bold(RED),
+        Tone::Warn => st(YELLOW),
+    }
+}
+
+// ------------------------------------------------------------------ Changes view
+
+pub fn draw_changes(f: &mut Frame, app: &mut App, body: Rect) {
+    let mut body = body;
+    if app.status.op.is_some() || app.status.conflicts() > 0 {
+        draw_op_banner(f, app, Rect { height: 1, ..body });
+        body.y += 1;
+        body.height = body.height.saturating_sub(1);
+    }
+    if let Some(e) = &app.status.error {
+        let e = e.clone();
+        put(f, body.x + 2, body.y + 1, body.width.saturating_sub(4), &[(&format!("git status failed: {e}"), st(RED))]);
+        return;
+    }
+    if app.zoom == 2 {
+        return draw_cdiff(f, app, body);
+    }
+    let main = if app.zoom == 0 { draw_sidebar(f, app, body) } else { body };
+    let lw = if app.zoom == 1 {
+        ((main.width as f32 * 0.22).round() as u16).clamp(28, 44)
+    } else {
+        ((main.width as f32 * 0.38).round() as u16).clamp(30, 64)
+    }
+    .min(main.width / 2);
+    let uh = main.height.div_ceil(2);
+    draw_list(f, app, Side::Unstaged, Rect { width: lw, height: uh, ..main });
+    draw_list(f, app, Side::Staged, Rect { y: main.y + uh, width: lw, height: main.height - uh, ..main });
+    draw_cdiff(f, app, Rect { x: main.x + lw, width: main.width - lw, ..main });
+}
+
+fn draw_op_banner(f: &mut Frame, app: &mut App, r: Rect) {
+    let unres = app.status.conflicts();
+    f.buffer_mut().set_style(r, Style::default().bg(if unres > 0 { WARN_BG } else { OK_BG }));
+    let head = app.head_name();
+    let mut segs: Vec<(String, Style)> = Vec::new();
+    match &app.status.op {
+        Some(op) => {
+            let (word, detail) = match op.kind {
+                OpKind::Rebase => (
+                    "REBASING ",
+                    format!(
+                        "{} onto {}{}",
+                        if op.head_name.is_empty() { head.clone() } else { op.head_name.clone() },
+                        op.onto,
+                        op.step.map(|(a, b)| format!(" · commit {a}/{b}")).unwrap_or_default()
+                    ),
+                ),
+                OpKind::Merge => ("MERGING ", format!("into {head}")),
+                OpKind::SquashMerge => ("SQUASH MERGING ", format!("into {head}")),
+                OpKind::CherryPick => ("CHERRY-PICKING ", format!("onto {head}")),
+                OpKind::Revert => ("REVERTING ", format!("on {head}")),
+            };
+            segs.push((format!("{} {word}", if unres > 0 { "⚠" } else { "✓" }), bold(YELLOW)));
+            segs.push((detail, bold(FG)));
+            segs.push((
+                if unres > 0 {
+                    format!("  ·  {unres} conflicted file(s) — pick Ours / Theirs, then mark resolved")
+                } else if matches!(op.kind, OpKind::Merge | OpKind::SquashMerge) {
+                    "  ·  all resolved — commit the merge".to_string()
+                } else {
+                    "  ·  all resolved — continue".to_string()
+                },
+                st(DIM),
+            ));
+        }
+        None => {
+            segs.push(("⚠ CONFLICTS ".into(), bold(YELLOW)));
+            segs.push((format!("{unres} file(s) — after applying a stash"), st(DIM)));
+        }
+    }
+    let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+    put(f, r.x + 1, r.y, r.width.saturating_sub(2), &b);
+}
+
+fn draw_list(f: &mut Frame, app: &mut App, side: Side, area: Rect) {
+    let items = app.items(side);
+    let sel = app.sel_index(side);
+    let n_files = if side.staged() { app.status.staged().count() } else { app.status.unstaged().count() };
+    let focus = side.focus();
+    let focused = app.focus == focus;
+    let range: Option<(usize, usize)> = match (&app.range_f, sel) {
+        (Some((s, k)), Some(cur)) if *s == side => items.iter().position(|it| it.key() == k).map(|a| (a.min(cur), a.max(cur))),
+        _ => None,
+    };
+    // the footer explains the selected row in words
+    let footer = if let Some((a, b)) = range {
+        format!("{} selected", b - a + 1)
+    } else if focused && let Some(i) = sel {
+        match &items[i] {
+            CItem::Dir { files, path, .. } => dir_status(&app.status, path, files, side).1.to_string(),
+            CItem::File { entry, .. } => {
+                let e = &app.status.entries[*entry];
+                if e.conflict {
+                    "conflicted · Enter to resolve".into()
+                } else {
+                    let c = e.letter(side.staged());
+                    match (&e.orig, c) {
+                        (Some(o), 'R') => format!("renamed from {o}"),
+                        _ => status_label(c).to_string(),
+                    }
+                }
+            }
+        }
+    } else {
+        String::new()
+    };
+    let title = format!("{} ({n_files} file{})", if side.staged() { "Staged" } else { "Unstaged" }, if n_files == 1 { "" } else { "s" });
+    let inner = panel(f, app, area, focus, &title, &footer);
+    let ih = inner.height as usize;
+    if focused {
+        app.page = ih;
+    }
+    if items.is_empty() {
+        let (t, c) = if side.staged() { ("(nothing staged — Space in Unstaged)", FAINT) } else { ("✓ nothing left to stage", GREEN) };
+        put(f, inner.x + 2, inner.y, inner.width.saturating_sub(2), &[(t, st(c))]);
+        return;
+    }
+    let off = if side.staged() { &mut app.off_s } else { &mut app.off_u };
+    if focused && let Some(s) = sel {
+        if s < *off {
+            *off = s;
+        }
+        if ih > 0 && s >= *off + ih {
+            *off = s + 1 - ih;
+        }
+    }
+    *off = (*off).min(items.len().saturating_sub(ih.max(1)));
+    let off = *off;
+    let w = inner.width;
+    for (row, i) in (off..items.len()).take(ih).enumerate() {
+        let y = inner.y + row as u16;
+        let it = &items[i];
+        if let Some((a, b)) = range
+            && i >= a
+            && i <= b
+        {
+            f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, sel_bg(false));
+        }
+        match it {
+            CItem::Dir { label, depth, closed, files, path, .. } => {
+                let (ch, _) = dir_status(&app.status, path, files, side);
+                let c = status_color(ch);
+                put(f, inner.x + 1, y, 1, &[(&ch.to_string(), bold(c))]);
+                let x = inner.x + 3 + *depth as u16 * 2;
+                let ls = if ch == ' ' { bold(BLUE) } else { bold(c) };
+                put(f, x, y, w.saturating_sub(x - inner.x), &[(if *closed { "▸ " } else { "▾ " }, st(DIM)), (&format!("{label}/"), ls)]);
+            }
+            CItem::File { entry, depth, label, .. } => {
+                let e = &app.status.entries[*entry];
+                let ch = e.letter(side.staged());
+                put(f, inner.x + 1, y, 1, &[(&ch.to_string(), bold(status_color(ch)))]);
+                let indent = if app.ch_tree { 2 } else { 0 };
+                let x = inner.x + 3 + *depth as u16 * 2 + indent;
+                let avail = w.saturating_sub(x - inner.x);
+                if e.conflict {
+                    put(f, x, y, avail.saturating_sub(10), &[(label, st(RED))]);
+                    put(f, inner.right() - 9, y, 8, &[("conflict", bold(RED))]);
+                } else if ch == 'R' {
+                    let old = e.orig.clone().unwrap_or_default();
+                    put(f, x, y, avail, &[(label, st(MAGENTA)), (&format!("  ← {old}"), st(DIM))]);
+                } else {
+                    let counts = if side.staged() { app.status.counts_s.get(&e.path) } else { app.status.counts_u.get(&e.path) };
+                    let (a, d) = counts.copied().unwrap_or((0, 0));
+                    let cs = match (a, d) {
+                        (0, 0) => String::new(),
+                        (a, 0) => format!("+{a}"),
+                        (0, d) => format!("-{d}"),
+                        (a, d) => format!("+{a} -{d}"),
+                    };
+                    let cw = cs.width() as u16;
+                    let name_style = match ch {
+                        '?' | 'A' => st(GREEN),
+                        'D' => st(RED).add_modifier(Modifier::CROSSED_OUT),
+                        _ => st(FG),
+                    };
+                    let (dir, name) = if app.ch_tree {
+                        ("", label.as_str())
+                    } else {
+                        match label.rfind('/') {
+                            Some(p) => (&label[..=p], &label[p + 1..]),
+                            None => ("", label.as_str()),
+                        }
+                    };
+                    put(f, x, y, avail.saturating_sub(cw + 2), &[(dir, st(DIM)), (name, name_style)]);
+                    if cw > 0 {
+                        let (pa, pd) = cs.split_once(' ').map(|(a, d)| (a.to_string(), format!(" {d}"))).unwrap_or_else(|| if a > 0 { (cs.clone(), String::new()) } else { (String::new(), cs.clone()) });
+                        put(f, inner.right() - cw - 1, y, cw, &[(&pa, st(GREEN)), (&pd, st(RED))]);
+                    }
+                }
+            }
+        }
+        if Some(i) == sel {
+            f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, sel_bg(focused));
+        }
+        app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::CItem(side, i)));
+    }
+}
+
+fn status_color(c: char) -> Color {
+    match c {
+        '?' | 'A' => GREEN,
+        'M' => YELLOW,
+        'D' | 'U' => RED,
+        'R' => MAGENTA,
+        _ => DIM,
+    }
+}
+
+fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
+    let side = app.last_side;
+    let it = app.cur_item(side);
+    let key = format!("{side:?}:{}", it.as_ref().map(|i| i.key().to_string()).unwrap_or_default());
+    if key != app.cd_key {
+        app.cd_key = key;
+        app.dcur = 0;
+        app.vstart = None;
+        app.cd_off = 0;
+    }
+    let focused = app.focus == Focus::CDiff;
+    match it {
+        None => {
+            let inner = panel(f, app, area, Focus::CDiff, "Diff", "");
+            let clean = app.status.entries.is_empty() && app.status.op.is_none();
+            if clean {
+                put(f, inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), &[("✓ Working tree clean", bold(GREEN))]);
+                put(f, inner.x + 2, inner.y + 2, inner.width.saturating_sub(4), &[("No changes. Edit some code and come back.", st(DIM))]);
+            } else {
+                put(f, inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), &[("Select a file on the left", st(DIM))]);
+            }
+        }
+        Some(CItem::Dir { path, files, .. }) => {
+            let inner = panel(f, app, area, Focus::CDiff, &format!("{} · {path}/ · {} files", if side.staged() { "Staged" } else { "Unstaged" }, files.len()), "");
+            let paths: Vec<String> = files.iter().map(|&i| app.status.entries[i].path.clone()).collect();
+            let diffs: Vec<_> = paths.iter().map(|p| app.work_diff(side, p)).collect();
+            let mut rows: Vec<DRow> = Vec::new();
+            for (i, d) in diffs.iter().enumerate() {
+                if let Ok(Some(fd)) = d.as_ref() {
+                    rows.push(DRow::FileHead(fd, i, diffs.len()));
+                    file_rows(fd, false, &mut app.hl, &mut rows);
+                    rows.push(DRow::Note(String::new(), FAINT));
+                }
+            }
+            let ih = inner.height as usize;
+            if focused {
+                app.page = ih;
+            }
+            app.cd_off = app.cd_off.min(rows.len().saturating_sub(ih));
+            for (r, row) in rows.iter().skip(app.cd_off).take(ih).enumerate() {
+                draw_drow(f, inner.x, inner.y + r as u16, inner.width, row);
+            }
+        }
+        Some(CItem::File { entry, .. }) => {
+            let e = app.status.entries[entry].clone();
+            if e.conflict {
+                return draw_resolver(f, app, area, &e.path);
+            }
+            let wd = app.work_diff(side, &e.path);
+            let fd = match wd.as_ref() {
+                Ok(Some(fd)) => fd.clone(),
+                Ok(None) => {
+                    let inner = panel(f, app, area, Focus::CDiff, &e.path, "");
+                    put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("(no diff)", st(FAINT))]);
+                    return;
+                }
+                Err(err) => {
+                    let inner = panel(f, app, area, Focus::CDiff, &e.path, "");
+                    put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[(err, st(RED))]);
+                    return;
+                }
+            };
+            let picks = App::picks(&fd);
+            app.dcur = app.dcur.min(picks.len().saturating_sub(1));
+            // row index of every pick: each hunk is a separator + its lines
+            let mut pick_rows = Vec::with_capacity(picks.len());
+            {
+                let mut base = 0;
+                let mut pi = 0;
+                for (hi, h) in fd.hunks.iter().enumerate() {
+                    base += 1;
+                    while pi < picks.len() && picks[pi].0 == hi {
+                        pick_rows.push(base + picks[pi].1);
+                        pi += 1;
+                    }
+                    base += h.lines.len();
+                }
+            }
+            let (a, b) = match app.vstart {
+                Some(v) => (v.min(app.dcur), v.max(app.dcur)),
+                None => (app.dcur, app.dcur),
+            };
+            let footer = if app.vstart.is_some() { format!("{} lines selected", b - a + 1) } else if fd.binary { "binary".into() } else { String::new() };
+            let mut rows: Vec<DRow> = Vec::new();
+            file_rows(&fd, false, &mut app.hl, &mut rows);
+            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
+            let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
+            let ih = inner.height as usize;
+            if focused {
+                app.page = ih;
+                if let Some(&cr) = pick_rows.get(app.dcur) {
+                    if cr < app.cd_off + 1 {
+                        app.cd_off = cr.saturating_sub(1);
+                    }
+                    if ih > 2 && cr + 2 > app.cd_off + ih {
+                        app.cd_off = cr + 2 - ih;
+                    }
+                }
+            }
+            app.cd_off = app.cd_off.min(rows.len().saturating_sub(ih));
+            for (r, row) in rows.iter().enumerate().skip(app.cd_off).take(ih) {
+                let y = inner.y + (r - app.cd_off) as u16;
+                draw_drow(f, inner.x, y, inner.width, row);
+                if let Some(pi) = pick_rows.iter().position(|&pr| pr == r) {
+                    if focused && pi >= a && pi <= b {
+                        let bg = if pi == app.dcur { CUR_BG } else { rgb(SEL) };
+                        f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(bg));
+                    }
+                    app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::CLine(pi)));
+                }
+            }
+            if matches!(fd.hunks.first().and_then(|h| h.lines.first()).map(|l| l.kind), Some(LineKind::Context)) || fd.hunks.is_empty() {
+                // nothing extra
+            }
+        }
+    }
+}
+
+fn draw_resolver(f: &mut Frame, app: &mut App, area: Rect, path: &str) {
+    let focused = app.focus == Focus::CDiff;
+    let Some(cv) = app.conflict_view(path).cloned() else { return };
+    let blocks = cv.blocks();
+    let done = blocks.len() - cv.unresolved();
+    let title = format!("Conflict · {path} · {done}/{} blocks", blocks.len());
+    let footer = if !blocks.is_empty() && done == blocks.len() { "all blocks resolved — Space marks the file resolved" } else { "" };
+    let inner = panel(f, app, area, Focus::CDiff, &title, footer);
+    if let Some(note) = &cv.deleted_note {
+        put(f, inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), &[(note, bold(YELLOW))]);
+        put(f, inner.x + 2, inner.y + 3, inner.width.saturating_sub(4), &[("Choose to keep the file or delete it", st(DIM))]);
+        return;
+    }
+    // (segments, background, block index for the clickable header)
+    let mut rows: Vec<CRow> = Vec::new();
+    let mut cur_row = 0;
+    for (si, s) in cv.segs.iter().enumerate() {
+        match s {
+            CSeg::Ctx(lines) => {
+                for l in lines {
+                    rows.push((vec![("      ".into(), Style::default()), (l.clone(), st(DIM))], None, None));
+                }
+            }
+            CSeg::Block { ours, base, base_label, theirs, ours_label, theirs_label, choice } => {
+                let bi = blocks.iter().position(|&b| b == si).unwrap_or(0);
+                if bi == cv.cur {
+                    cur_row = rows.len();
+                }
+                match choice {
+                    Some(c) => {
+                        rows.push((vec![(format!("  ✓ Chosen: {}", c.label()), bold(GREEN)), ("   u: undo".into(), st(DIM))], None, Some(bi)));
+                        for l in s.result() {
+                            rows.push((vec![("    + ".into(), st(GREEN)), (l, st(FG))], Some(ADD_BG), None));
+                        }
+                    }
+                    None => {
+                        rows.push((vec![("  <<<<<<< OURS ".into(), bold(BLUE)), (format!("({ours_label})"), st(DIM))], None, Some(bi)));
+                        for l in ours {
+                            rows.push((vec![("      ".into(), Style::default()), (l.clone(), st(FG))], Some(OURS_BG), None));
+                        }
+                        if let Some(bl) = base_label {
+                            rows.push((vec![("  ||||||| BASE ".into(), bold(DIM)), (format!("({bl})"), st(FAINT))], None, None));
+                            for l in base {
+                                rows.push((vec![("      ".into(), Style::default()), (l.clone(), st(DIM))], None, None));
+                            }
+                        }
+                        rows.push((vec![("  =======".into(), st(DIM))], None, None));
+                        for l in theirs {
+                            rows.push((vec![("      ".into(), Style::default()), (l.clone(), st(FG))], Some(THEIRS_BG), None));
+                        }
+                        rows.push((vec![("  >>>>>>> THEIRS ".into(), bold(MAGENTA)), (format!("({theirs_label})"), st(DIM))], None, None));
+                        rows.push((
+                            vec![
+                                ("    ".into(), Style::default()),
+                                ("Ours".into(), bold(BLUE)),
+                                ("  ·  ".into(), st(FAINT)),
+                                ("Theirs".into(), bold(MAGENTA)),
+                                ("  ·  ".into(), st(FAINT)),
+                                ("Both".into(), bold(GREEN)),
+                                ("  ·  ".into(), st(FAINT)),
+                                ("Both, theirs first".into(), st(GREEN)),
+                            ],
+                            None,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let ih = inner.height as usize;
+    if focused {
+        app.page = ih;
+    }
+    let mut off = cv.off;
+    if focused {
+        if cur_row < off {
+            off = cur_row;
+        }
+        if cur_row + 6 > off + ih {
+            off = (cur_row + 6).saturating_sub(ih);
+        }
+    }
+    off = off.min(rows.len().saturating_sub(ih));
+    if let Some(c) = &mut app.conflict {
+        c.off = off;
+    }
+    for (r, (segs, bg, head)) in rows.iter().enumerate().skip(off).take(ih) {
+        let y = inner.y + (r - off) as u16;
+        if let Some(bg) = bg {
+            f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(*bg));
+        }
+        let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        put(f, inner.x, y, inner.width, &b);
+        if let Some(bi) = head {
+            if focused && *bi == cv.cur {
+                f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(CUR_BG));
+            }
+            app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::Block(*bi)));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ git command log
+
+pub fn draw_cmd_log(f: &mut Frame, app: &mut App, r: Rect) {
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(st(BORDER))
+        .title(TLine::from(Span::styled(" Git log — every write is a real git command ", st(TITLE))))
+        .title_bottom(TLine::from(Span::styled(format!(" {} commands ", app.cmd_log.len()), st(FAINT))).right_aligned());
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    let mut lines: Vec<(Vec<(String, Style)>,)> = Vec::new();
+    for (t, cmd, out, ok) in &app.cmd_log {
+        let secs = t.rem_euclid(86400);
+        let tz = 0;
+        let _ = tz;
+        lines.push((vec![(format!("{:02}:{:02}:{:02} ", secs / 3600, secs % 3600 / 60, secs % 60), st(FAINT)), ("$ ".into(), st(GREEN)), (cmd.clone(), st(if *ok { CYAN } else { RED }))],));
+        for l in out.lines().take(6) {
+            lines.push((vec![("         ".into(), Style::default()), (l.to_string(), st(DIM))],));
+        }
+    }
+    let ih = inner.height as usize;
+    let start = lines.len().saturating_sub(ih);
+    for (i, (segs,)) in lines.iter().skip(start).enumerate() {
+        let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        put(f, inner.x + 1, inner.y + i as u16, inner.width.saturating_sub(1), &b);
+    }
+    if lines.is_empty() {
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("(no git commands run yet)", st(FAINT))]);
+    }
+}
+
+// ------------------------------------------------------------------ popups
+
+fn frame(f: &mut Frame, app: &mut App, area: Rect, w: u16, h: u16, title: &str, danger: bool) -> Rect {
+    let w = w.min(area.width.saturating_sub(4)).max(20);
+    let h = h.min(area.height.saturating_sub(2)).max(3);
+    let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+    f.render_widget(Clear, r);
+    let c = if danger { RED } else { FOCUS };
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(bold(c))
+        .title(TLine::from(Span::styled(format!(" {title} "), bold(c))))
+        .style(Style::default().bg(POP_BG));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    app.hits.push((r, Hit::Popup));
+    inner
+}
+
+/// Text input with a visible cursor (and • for passwords).
+fn draw_input(f: &mut Frame, x: u16, y: u16, w: u16, t: &TextInput, focused: bool) {
+    f.buffer_mut().set_style(Rect { x, y, width: w, height: 1 }, Style::default().bg(INPUT_BG));
+    let chars: Vec<char> = if t.masked { t.text.iter().map(|_| '•').collect() } else { t.text.clone() };
+    // keep the cursor visible
+    let avail = w.saturating_sub(2) as usize;
+    let mut start = 0;
+    let widths: Vec<usize> = chars.iter().map(|c| unicode_width::UnicodeWidthChar::width(*c).unwrap_or(1)).collect();
+    while widths[start..t.cur.min(chars.len())].iter().sum::<usize>() >= avail && start < chars.len() {
+        start += 1;
+    }
+    let mut cx = x + 1;
+    for (i, ch) in chars.iter().enumerate().skip(start) {
+        if cx >= x + w - 1 {
+            break;
+        }
+        let s = if focused && i == t.cur { Style::default().fg(Color::Black).bg(FG) } else { Style::default().fg(FG).bg(INPUT_BG) };
+        cx = put(f, cx, y, x + w - cx, &[(&ch.to_string(), s)]);
+    }
+    if focused && t.cur >= chars.len() && cx < x + w {
+        put(f, cx, y, 1, &[(" ", Style::default().bg(FG))]);
+    }
+}
+
+pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: bool) {
+    // popups are drawn bottom to top; take the one we need out to avoid borrowing the app twice
+    let Some(p) = app.popups.get(idx) else { return };
+    match p {
+        Popup::Menu(m) => {
+            let m = m.clone();
+            let lw = m.items.iter().flatten().map(|i| i.label.width() + i.key.width() + 6 + i.dis.as_ref().map(|d| d.width() + 3).unwrap_or(0)).max().unwrap_or(20);
+            let w = (lw as u16 + 4).max(m.title.width() as u16 + 6).min(90);
+            let inner = frame(f, app, area, w, m.items.len() as u16 + 2, &m.title, false);
+            // short terminals: scroll so the selected row stays visible
+            let ih = inner.height as usize;
+            let off = if m.sel >= ih { m.sel + 1 - ih } else { 0 };
+            for (i, it) in m.items.iter().enumerate().skip(off).take(ih) {
+                let y = inner.y + (i - off) as u16;
+                match it {
+                    None => {
+                        put(f, inner.x, y, inner.width, &[(&"─".repeat(inner.width as usize), st(BORDER))]);
+                    }
+                    Some(it) => {
+                        let ks = format!(" {:<6}", it.key);
+                        let ls = if it.dis.is_some() {
+                            st(FAINT)
+                        } else if it.danger {
+                            st(RED)
+                        } else {
+                            st(FG)
+                        };
+                        let mut segs: Vec<(String, Style)> = vec![(ks, if it.dis.is_some() { st(FAINT) } else { bold(BLUE) }), (it.label.clone(), ls)];
+                        if let Some(d) = &it.dis {
+                            segs.push((format!("  — {d}"), st(FAINT).add_modifier(Modifier::ITALIC)));
+                        }
+                        let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+                        put(f, inner.x, y, inner.width, &b);
+                        if i == m.sel {
+                            f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL)));
+                        }
+                        if top {
+                            app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::MenuItem(i)));
+                        }
+                    }
+                }
+            }
+        }
+        Popup::Confirm(c) => {
+            let c = c.clone();
+            let w = c.lines.iter().map(|l| l.width()).max().unwrap_or(10).max(c.title.width()) as u16 + 8;
+            let inner = frame(f, app, area, w.max(44), c.lines.len() as u16 + 5, &c.title, c.danger);
+            for (i, l) in c.lines.iter().enumerate() {
+                put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
+            }
+            let y = inner.bottom().saturating_sub(1);
+            let yes = format!(" {} ", c.yes);
+            let x0 = inner.x + 2;
+            let x = put(f, x0, y, inner.width, &[(&yes, bold(Color::Black).bg(if c.danger { RED } else { GREEN }))]);
+            let x2 = put(f, x + 2, y, inner.width, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
+            app.hits.push((Rect { x: x0, y, width: x - x0, height: 1 }, Hit::Button(true)));
+            app.hits.push((Rect { x: x + 2, y, width: x2 - x - 2, height: 1 }, Hit::Button(false)));
+        }
+        Popup::Info(i) => {
+            let i = i.clone();
+            let h = (i.lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+            let inner = frame(f, app, area, i.width, h, &i.title, false);
+            let ih = inner.height as usize;
+            let off = i.off.min(i.lines.len().saturating_sub(ih));
+            app.info_vis = ih;
+            if let Some(Popup::Info(x)) = app.popups.get_mut(idx) {
+                x.off = off;
+            }
+            for (r, line) in i.lines.iter().skip(off).take(ih).enumerate() {
+                let segs: Vec<(&str, Style)> = line.iter().map(|(t, tn)| (t.as_str(), tone(*tn))).collect();
+                put(f, inner.x + 1, inner.y + r as u16, inner.width.saturating_sub(2), &segs);
+            }
+            if i.lines.len() > ih {
+                let pct = format!(" {}/{} ", (off + ih).min(i.lines.len()), i.lines.len());
+                put(f, inner.right().saturating_sub(pct.width() as u16 + 1), inner.bottom().saturating_sub(1), pct.width() as u16, &[(&pct, st(FAINT))]);
+            }
+        }
+        Popup::Ask(a) => {
+            let prompt = a.prompt.clone();
+            let input = a.input.clone();
+            let lines = wrap(&prompt, 64);
+            let inner = frame(f, app, area, 72, lines.len() as u16 + 6, if input.masked { "Password / passphrase" } else { "git asks" }, false);
+            for (i, l) in lines.iter().enumerate() {
+                put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
+            }
+            let y = inner.y + 2 + lines.len() as u16;
+            draw_input(f, inner.x + 2, y, inner.width.saturating_sub(4), &input, true);
+            put(f, inner.x + 2, y + 2, inner.width.saturating_sub(4), &[("Asked by git / ssh — vegit doesn't store it", st(FAINT))]);
+        }
+        Popup::IRebase(ir) => {
+            let ir = ir.clone();
+            let inner = frame(f, app, area, 96, ir.items.len() as u16 + 4, &format!("Interactive rebase after {} — newest on top", ir.label), false);
+            for (i, it) in ir.items.iter().enumerate().take(inner.height.saturating_sub(2) as usize) {
+                let y = inner.y + i as u16;
+                let (word, ws) = match it.action {
+                    RAction::Pick => ("pick  ", bold(BLUE)),
+                    RAction::Reword => ("reword", bold(YELLOW)),
+                    RAction::Squash => ("squash", bold(MAGENTA)),
+                    RAction::Fixup => ("fixup ", bold(MAGENTA)),
+                    RAction::Drop => ("drop  ", bold(RED)),
+                };
+                let msg = it.msg.clone().unwrap_or_else(|| it.summary.clone());
+                let ms = if it.action == RAction::Drop { st(FAINT).add_modifier(Modifier::CROSSED_OUT) } else { st(FG) };
+                put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(word, ws), ("  ", Style::default()), (&format!("{} ", it.id.to_hex_with_len(7)), st(YELLOW)), (&msg, ms)]);
+                if i == ir.sel {
+                    f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL)));
+                }
+            }
+            put(f, inner.x + 1, inner.bottom().saturating_sub(1), inner.width.saturating_sub(2), &[("squash / fixup join a commit into the one below it", st(FAINT))]);
+        }
+        Popup::Form(fm) => {
+            let fm = fm.clone();
+            let field_h = |k: &FieldKind| -> u16 {
+                match k {
+                    FieldKind::Text(_) => 2,
+                    FieldKind::Area(t) => 1 + (t.text.iter().filter(|c| **c == '\n').count() as u16 + 1).clamp(3, 8),
+                    FieldKind::Check(_) | FieldKind::Note(_) => 1,
+                    FieldKind::Radio(o, _) => 1 + o.len() as u16,
+                }
+            };
+            let body_h: u16 = fm.fields.iter().map(|x| field_h(&x.kind) + 1).sum::<u16>() + fm.desc.len() as u16 + if fm.desc.is_empty() { 0 } else { 1 };
+            let inner = frame(f, app, area, fm.width, body_h + 3, &fm.title, false);
+            let w = inner.width.saturating_sub(4);
+            let x = inner.x + 2;
+            let mut y = inner.y + 1;
+            for d in &fm.desc {
+                put(f, x, y, w, &[(d, st(DIM))]);
+                y += 1;
+            }
+            if !fm.desc.is_empty() {
+                y += 1;
+            }
+            for (i, fl) in fm.fields.iter().enumerate() {
+                if y >= inner.bottom().saturating_sub(1) {
+                    break;
+                }
+                let foc = i == fm.fi;
+                let ls = if foc { bold(GREEN) } else { st(TITLE) };
+                match &fl.kind {
+                    FieldKind::Text(t) => {
+                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        draw_input(f, x, y + 1, w, t, foc);
+                        if t.text.is_empty() && !fl.hint.is_empty() && !foc {
+                            put(f, x + 1, y + 1, w.saturating_sub(2), &[(&fl.hint, st(FAINT).bg(INPUT_BG))]);
+                        } else if t.text.is_empty() && !fl.hint.is_empty() {
+                            put(f, x + 2, y + 1, w.saturating_sub(3), &[(&fl.hint, st(FAINT).bg(INPUT_BG))]);
+                        }
+                        if fl.key == "s" && matches!(fm.kind, crate::popup::FormKind::Commit { .. } | crate::popup::FormKind::Reword { .. }) {
+                            let n = t.text.len();
+                            let c = format!("{n}/50");
+                            put(f, x + w - c.width() as u16, y, c.width() as u16, &[(&c, st(if n > 72 { RED } else if n > 50 { YELLOW } else { FAINT }))]);
+                        }
+                    }
+                    FieldKind::Area(t) => {
+                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        let rows = field_h(&fl.kind) - 1;
+                        let (cl, cc) = t.cursor_line_col();
+                        let lines: Vec<String> = t.value().split('\n').map(str::to_string).collect();
+                        let first = cl.saturating_sub(rows as usize - 1);
+                        for r in 0..rows {
+                            let yy = y + 1 + r;
+                            f.buffer_mut().set_style(Rect { x, y: yy, width: w, height: 1 }, Style::default().bg(INPUT_BG));
+                            let li = first + r as usize;
+                            if let Some(l) = lines.get(li) {
+                                // long line: keep the cursor in view by scrolling it sideways
+                                let vis = w.saturating_sub(3) as usize;
+                                let skip = if foc && li == cl && cc > vis { cc - vis } else { 0 };
+                                let shown: String = l.chars().skip(skip).collect();
+                                put(f, x + 1, yy, w.saturating_sub(2), &[(&shown, st(FG).bg(INPUT_BG))]);
+                                if foc && li == cl {
+                                    let cc = cc - skip;
+                                    let l = &shown;
+                                    let cx = x + 1 + l.chars().take(cc).collect::<String>().width() as u16;
+                                    let ch = l.chars().nth(cc).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
+                                    put(f, cx, yy, 1, &[(&ch, Style::default().fg(Color::Black).bg(FG))]);
+                                }
+                            } else if foc && li == cl {
+                                put(f, x + 1, yy, 1, &[(" ", Style::default().bg(FG))]);
+                            }
+                        }
+                    }
+                    FieldKind::Check(b) => {
+                        let mark = if *b { "[x] " } else { "[ ] " };
+                        put(f, x, y, w, &[(mark, if foc { bold(GREEN) } else { st(FG) }), (&fl.label, ls), (&format!("  {}", fl.hint), st(FAINT))]);
+                    }
+                    FieldKind::Radio(opts, sel) => {
+                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        for (k, (_, lab, desc)) in opts.iter().enumerate() {
+                            let on = k == *sel;
+                            put(f, x + 1, y + 1 + k as u16, w.saturating_sub(1), &[(if on { "(•) " } else { "( ) " }, if on { bold(GREEN) } else { st(DIM) }), (lab, if on { bold(FG) } else { st(FG) }), (&format!("  {desc}"), st(FAINT))]);
+                        }
+                    }
+                    FieldKind::Note(t) => {
+                        put(f, x, y, w, &[(t, st(DIM))]);
+                    }
+                }
+                y += field_h(&fl.kind) + 1;
+            }
+            let by = inner.bottom().saturating_sub(1);
+            let ok = format!(" {} ", fm.ok);
+            let nx = put(f, x, by, w, &[(&ok, bold(Color::Black).bg(GREEN))]);
+            let n2 = put(f, nx + 2, by, w, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
+            app.hits.push((Rect { x, y: by, width: nx - x, height: 1 }, Hit::Button(true)));
+            app.hits.push((Rect { x: nx + 2, y: by, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
+        }
+    }
+}
+
+// ------------------------------------------------------------------ command bar
+
+pub fn draw_palette(f: &mut Frame, app: &mut App, area: Rect) {
+    let rows = app.palette_rows();
+    let tree = app.cmd_tree();
+    let Some(p) = &app.palette else { return };
+    let input = p.input.clone();
+    let sel = p.sel;
+    let base = p.base.clone();
+    let q = base.clone().unwrap_or_else(|| input.value());
+    let part = palette::resolve(&tree, &q).part.to_lowercase();
+    let first_sel = rows.iter().position(Row::selectable);
+    let w = area.width.saturating_sub(2).min(110);
+    let max_rows = (area.height.saturating_sub(6)).clamp(4, 18) as usize;
+    let ih = rows.len().clamp(1, max_rows);
+    let h = ih as u16 + 2;
+    let r = Rect { x: area.x + 1, y: area.bottom().saturating_sub(1 + h), width: w, height: h };
+    f.render_widget(Clear, r);
+    let b = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(bold(FOCUS))
+        .title(TLine::from(Span::styled(" Commands ", bold(FOCUS))))
+        .style(Style::default().bg(POP_BG));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    app.hits.push((r, Hit::Popup));
+    let mut off = app.palette.as_ref().map(|p| p.off).unwrap_or(0);
+    if let Some(s) = sel {
+        if s < off {
+            off = s;
+        }
+        if s >= off + ih {
+            off = s + 1 - ih;
+        }
+    }
+    off = off.min(rows.len().saturating_sub(ih));
+    if let Some(p) = &mut app.palette {
+        p.off = off;
+    }
+    let name_w = (w as usize * 36 / 100).min(34);
+    for (i, row) in rows.iter().enumerate().skip(off).take(ih) {
+        let y = inner.y + (i - off) as u16;
+        match row {
+            Row::Header(t) => {
+                put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(t, bold(YELLOW))]);
+            }
+            Row::Info(l, d) => {
+                put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(l, bold(GREEN)), (&format!("   {d}"), st(DIM))]);
+            }
+            Row::Item { label, desc, key, dis, more, .. } => {
+                let m = if !part.is_empty() && label.to_lowercase().starts_with(&part) { part.chars().count() } else { 0 };
+                let (a, b2): (String, String) = (label.chars().take(m).collect(), label.chars().skip(m).collect());
+                let name_style = if dis.is_some() { st(FAINT) } else { st(FG) };
+                put(
+                    f,
+                    inner.x + 2,
+                    y,
+                    name_w as u16,
+                    &[(&a, if dis.is_some() { st(FAINT) } else { bold(FG).add_modifier(Modifier::UNDERLINED) }), (&b2, name_style), (if *more { " …" } else { "" }, st(DIM))],
+                );
+                let dtext = dis.clone().unwrap_or_else(|| desc.clone());
+                put(f, inner.x + 3 + name_w as u16, y, inner.width.saturating_sub(name_w as u16 + 12), &[(&dtext, if dis.is_some() { st(FAINT).add_modifier(Modifier::ITALIC) } else { st(DIM) })]);
+                if !key.is_empty() {
+                    put(f, inner.right().saturating_sub(key.width() as u16 + 2), y, key.width() as u16, &[(key, bold(BLUE))]);
+                }
+                if sel == Some(i) {
+                    f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL)));
+                } else if sel.is_none() && Some(i) == first_sel && !input.text.is_empty() {
+                    f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL_DIM)));
+                }
+                app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::PaletteRow(i)));
+            }
+        }
+    }
+    // the input line replaces the key bar
+    let y = area.bottom() - 1;
+    // wipe the key bar under it, not just recolour it
+    put(f, area.x, y, area.width, &[(&" ".repeat(area.width as usize), Style::default().bg(INPUT_BG))]);
+    let x = put(f, area.x, y, area.width, &[(" ❯ ", bold(GREEN).bg(INPUT_BG))]);
+    draw_input(f, x - 1, y, area.width.saturating_sub(x - area.x + 30), &input, true);
+    if base.is_none()
+        && let Some((rest, _)) = palette::ghost(&tree, &input.value())
+    {
+        let tx = x + input.value().width() as u16 + 1;
+        put(f, tx, y, area.right().saturating_sub(tx), &[(&rest, st(FAINT).bg(INPUT_BG))]);
+    }
+    // right side of the input line: the message (errors from Enter) or the bar's own keys
+    let right: Vec<(String, Style)> = match &app.msg {
+        Some((m, _)) => vec![(m.clone(), bold(YELLOW).bg(INPUT_BG))],
+        None => [("Tab", "complete"), ("↑↓", "select"), ("→", "accept"), ("Enter", "run"), ("Esc", "close")]
+            .iter()
+            .flat_map(|(k, d)| [(format!("{k} "), bold(BLUE).bg(INPUT_BG)), (format!("{d}  "), st(DIM).bg(INPUT_BG))])
+            .collect(),
+    };
+    let rw: u16 = right.iter().map(|(t, _)| t.width() as u16).sum();
+    let used = x + input.value().width() as u16 + 4;
+    if rw + 2 < area.right().saturating_sub(used) {
+        let b: Vec<(&str, Style)> = right.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+        put(f, area.right() - rw - 1, y, rw, &b);
+    }
+    let _ = View::Log;
+}

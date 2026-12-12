@@ -1,0 +1,2182 @@
+//! Application state, the event loop, keys and mouse.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use gix::ObjectId;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::layout::Rect;
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::Protocol;
+
+use crate::askpass::{self, Ask};
+use crate::changes::{CItem, ConflictView, Side, WorkDiff};
+use crate::diff::{self, FileDiff};
+use crate::filetree::FileTree;
+use crate::forge::{self, Forge};
+use crate::git;
+use crate::gitcli::{self, BlameLine, StashInfo, Submodule, Worktree};
+use crate::graph::{GraphRow, Layouter};
+use crate::highlight::Highlighter;
+use crate::menus::PaletteState;
+use crate::ops::{After, PrInfo, Snap};
+use crate::popup::*;
+use crate::repo::{self, CommitInfo, LoadMsg, RefKind, RepoData, natural_cmp};
+use crate::status::{self, Status};
+use crate::sys;
+use crate::ui;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum View {
+    Log,
+    Changes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Focus {
+    Refs,
+    Unstaged,
+    Staged,
+    Commits,
+    Files,
+    Diff,
+    /// The diff panel of the Changes view (line staging, conflict resolver).
+    CDiff,
+}
+
+impl Focus {
+    pub fn number(self) -> u8 {
+        match self {
+            Focus::Refs => 1,
+            Focus::Unstaged | Focus::Staged => 2,
+            Focus::Commits => 3,
+            Focus::Files => 4,
+            Focus::Diff | Focus::CDiff => 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SideItem {
+    Changes,
+    AllCommits,
+    Header { key: String, title: &'static str, count: usize, closed: bool },
+    Folder { key: String, label: String, depth: u16, closed: bool },
+    /// `idx` into `RepoData::refs`; `label` is the last path part shown in the tree.
+    Ref { idx: usize, depth: u16, label: String },
+    Stash(usize),
+    Worktree(usize),
+    Submodule(usize),
+}
+
+impl SideItem {
+    pub fn key(&self) -> String {
+        match self {
+            SideItem::Changes => "changes".into(),
+            SideItem::AllCommits => "all".into(),
+            SideItem::Header { key, .. } | SideItem::Folder { key, .. } => key.clone(),
+            SideItem::Ref { idx, .. } => format!("ref:{idx}"),
+            SideItem::Stash(i) => format!("stash:{i}"),
+            SideItem::Worktree(i) => format!("wt:{i}"),
+            SideItem::Submodule(i) => format!("sub:{i}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Panel(Focus),
+    Side(usize),
+    Commit(usize),
+    File(usize),
+    CItem(Side, usize),
+    /// A pickable line of the Changes diff (index into the picks).
+    CLine(usize),
+    /// A conflict block.
+    Block(usize),
+    Tab(View),
+    MenuItem(usize),
+    PaletteRow(usize),
+    /// Inside a popup (clicks there don't close it).
+    Popup,
+    /// OK / Yes (true) or Cancel (false) button of a form / confirmation.
+    Button(bool),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GraphKey {
+    pub off: usize,
+    pub rows: usize,
+    pub sel: Option<usize>,
+    pub cells_w: u16,
+    pub focused: bool,
+    pub loaded: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum DiffKey {
+    Commit(ObjectId, bool),
+    Range(ObjectId, ObjectId, bool),
+}
+
+pub type DiffRc = Rc<std::result::Result<Vec<FileDiff>, String>>;
+
+/// Rows of the Unstaged / Staged lists, cached by (status generation, open folders, tree mode).
+pub type ChCache = ((u64, u64, bool), Rc<Vec<CItem>>, Rc<Vec<CItem>>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchMode {
+    /// message / author / SHA
+    Text,
+    /// code that was added or removed (`git log -S`)
+    Content,
+}
+
+pub struct Search {
+    pub q: String,
+    pub typing: bool,
+    pub mode: SearchMode,
+    pub content_hits: Option<HashSet<ObjectId>>,
+}
+
+/// File content at a revision: `Ok(None)` = binary.
+pub type FileText = Rc<std::result::Result<Option<Vec<String>>, String>>;
+
+pub struct TreeView {
+    pub rev: ObjectId,
+    pub ft: FileTree,
+    pub sel: usize,
+    pub off: usize,
+    pub content: Option<(String, FileText)>,
+}
+
+pub struct BlameView {
+    pub path: String,
+    pub rev: String,
+    pub lines: Vec<BlameLine>,
+    pub off: usize,
+}
+
+pub struct App {
+    pub data: RepoData,
+    pub rows: Vec<GraphRow>,
+    layouter: Layouter,
+    loader: Option<Receiver<LoadMsg>>,
+    load_done: bool,
+    ab_done: bool,
+    pub limit: usize,
+    pub scope_all: bool,
+    want_sel: Option<ObjectId>,
+
+    pub view: View,
+    pub focus: Focus,
+    pub sidebar_visible: bool,
+    pub collapsed: HashSet<String>,
+    pub side: Vec<SideItem>,
+    pub side_sel: usize,
+    pub side_off: usize,
+
+    pub sel: usize,
+    pub off: usize,
+    /// The commit list scrolls to keep the selection visible (false after mouse-wheel scrolling).
+    pub follow: bool,
+    moved: bool,
+    sel_changed: Instant,
+    pub range_log: Option<usize>,
+    pub stash_commit: Option<CommitInfo>,
+    pub stash_untracked: Option<ObjectId>,
+
+    pub file_sel: usize,
+    pub file_off: usize,
+    pub diff_off: usize,
+    diffs: HashMap<DiffKey, DiffRc>,
+    /// A diff is waiting for the selection to settle.
+    pub pending: bool,
+
+    pub picker: Picker,
+    pub graph_cache: Option<(GraphKey, Protocol)>,
+    pub hl: Highlighter,
+
+    pub zoom: u8,
+    pub rev_off: usize,
+    pub rev_heads: Vec<usize>,
+    /// Full-screen review: open at this file.
+    pub rev_goto: Option<usize>,
+    /// File history: select this file in each commit's list.
+    pub want_file: Option<String>,
+    pub split: bool,
+    pub ignore_ws: bool,
+    pub search: Option<Search>,
+    pub compare_a: Option<usize>,
+    pub history: Option<(String, HashSet<ObjectId>)>,
+    pub tree: Option<TreeView>,
+    pub blame: Option<BlameView>,
+    pub open_editor: Option<(String, u32)>,
+
+    // ---- Changes view
+    pub status: Status,
+    pub status_gen: u64,
+    pub ch_tree: bool,
+    pub ch_closed: HashSet<String>,
+    pub ch_ver: u64,
+    pub ch_cache: Option<ChCache>,
+    pub sel_u: String,
+    pub idx_u: usize,
+    pub off_u: usize,
+    pub sel_s: String,
+    pub idx_s: usize,
+    pub off_s: usize,
+    pub last_side: Side,
+    pub range_f: Option<(Side, String)>,
+    pub work_diffs: HashMap<(Side, String), WorkDiff>,
+    pub dcur: usize,
+    pub vstart: Option<usize>,
+    pub cd_off: usize,
+    pub cd_key: String,
+    pub conflict: Option<ConflictView>,
+    pub draft_msg: (String, String),
+    /// Reword messages of a rebase that stopped on a conflict (VEGIT_MSGS for continue).
+    pub rebase_msgs: Option<std::path::PathBuf>,
+
+    // ---- repo extras
+    pub stashes: Vec<StashInfo>,
+    pub worktrees: Vec<Worktree>,
+    pub submodules: Vec<Submodule>,
+    pub forge: Option<Forge>,
+    pub prs: HashMap<String, PrInfo>,
+    pub pr_tx: Sender<HashMap<String, PrInfo>>,
+    pr_rx: Receiver<HashMap<String, PrInfo>>,
+
+    // ---- popups, commands, jobs
+    pub popups: Vec<Popup>,
+    pub palette: Option<PaletteState>,
+    pub cmd_hist: Vec<String>,
+    pub cmd_log: Vec<(i64, String, String, bool)>,
+    pub show_cmd_log: bool,
+    pub busy: Vec<String>,
+    pub spin: usize,
+    pub job_tx: Sender<git::JobDone>,
+    job_rx: Receiver<git::JobDone>,
+    pub job_seq: u64,
+    pub job_after: HashMap<u64, After>,
+    ask_rx: Option<Receiver<Ask>>,
+    pub undo: Vec<Snap>,
+    pub redo: Vec<Snap>,
+    watcher: Option<notify::RecommendedWatcher>,
+    fs_rx: Option<Receiver<bool>>,
+    fs_dirty: Option<(Instant, bool)>,
+    quiet_until: Instant,
+    last_status: Instant,
+    last_click: (Instant, u16, u16),
+
+    pub quit: bool,
+    pub msg: Option<(String, Instant)>,
+    pub hits: Vec<(Rect, Hit)>,
+    pub page: usize,
+    /// Visible rows of the open info page (to stop scrolling at the end).
+    pub info_vis: usize,
+}
+
+const SETTLE: Duration = Duration::from_millis(110);
+
+impl App {
+    pub fn new(data: RepoData, picker: Picker, loader: Option<Receiver<LoadMsg>>) -> Self {
+        let (job_tx, job_rx) = mpsc::channel();
+        let (pr_tx, pr_rx) = mpsc::channel();
+        let mut app = App {
+            data,
+            rows: Vec::new(),
+            layouter: Layouter::default(),
+            loader,
+            load_done: false,
+            ab_done: false,
+            limit: 50_000,
+            scope_all: true,
+            want_sel: None,
+            view: View::Log,
+            focus: Focus::Commits,
+            sidebar_visible: true,
+            collapsed: HashSet::new(),
+            side: Vec::new(),
+            side_sel: 0,
+            side_off: 0,
+            sel: 0,
+            off: 0,
+            follow: true,
+            moved: false,
+            sel_changed: Instant::now() - SETTLE,
+            range_log: None,
+            stash_commit: None,
+            stash_untracked: None,
+            file_sel: 0,
+            file_off: 0,
+            diff_off: 0,
+            diffs: HashMap::new(),
+            pending: false,
+            picker,
+            graph_cache: None,
+            hl: Highlighter::default(),
+            zoom: 0,
+            rev_off: 0,
+            rev_heads: Vec::new(),
+            rev_goto: None,
+            want_file: None,
+            split: false,
+            ignore_ws: false,
+            search: None,
+            compare_a: None,
+            history: None,
+            tree: None,
+            blame: None,
+            open_editor: None,
+            status: Status::default(),
+            status_gen: 0,
+            ch_tree: true,
+            ch_closed: HashSet::new(),
+            ch_ver: 0,
+            ch_cache: None,
+            sel_u: String::new(),
+            idx_u: 0,
+            off_u: 0,
+            sel_s: String::new(),
+            idx_s: 0,
+            off_s: 0,
+            last_side: Side::Unstaged,
+            range_f: None,
+            work_diffs: HashMap::new(),
+            dcur: 0,
+            vstart: None,
+            cd_off: 0,
+            cd_key: String::new(),
+            conflict: None,
+            draft_msg: (String::new(), String::new()),
+            rebase_msgs: None,
+            stashes: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            forge: None,
+            prs: HashMap::new(),
+            pr_tx,
+            pr_rx,
+            popups: Vec::new(),
+            palette: None,
+            cmd_hist: sys::command_history(),
+            cmd_log: Vec::new(),
+            show_cmd_log: false,
+            busy: Vec::new(),
+            spin: 0,
+            job_tx,
+            job_rx,
+            job_seq: 0,
+            job_after: HashMap::new(),
+            ask_rx: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            watcher: None,
+            fs_rx: None,
+            fs_dirty: None,
+            quiet_until: Instant::now(),
+            last_status: Instant::now(),
+            last_click: (Instant::now() - Duration::from_secs(5), 0, 0),
+            quit: false,
+            msg: None,
+            hits: Vec::new(),
+            page: 10,
+            info_vis: 20,
+        };
+        app.init_repo_state();
+        app
+    }
+
+    /// Everything that depends on the repository (also after switching repos).
+    fn init_repo_state(&mut self) {
+        for c in &self.data.commits {
+            self.rows.push(self.layouter.push(c));
+        }
+        self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
+        self.collapsed.clear();
+        if self.data.refs.iter().filter(|r| r.kind == RefKind::Tag).count() > 15 {
+            self.collapsed.insert("sec:tags".to_string());
+        }
+        self.load_extras();
+        self.refresh_status();
+        self.rebuild_side();
+        if let Some(i) = self.side.iter().position(|s| matches!(s, SideItem::Ref { .. })) {
+            self.side_sel = i;
+        }
+        // a rebase vegit started was stopped (maybe vegit was closed): its reword messages
+        let m = self.data.git_dir.join("vegit-rebase-msgs");
+        if self.data.git_dir.join("rebase-merge").exists() && m.exists() {
+            self.rebase_msgs = Some(m);
+        }
+        // opened in the middle of a merge / rebase with conflicts: go straight to them
+        if self.status.conflicts() > 0 {
+            self.goto_conflicts();
+        }
+        self.forge = gitcli::remote_url(&self.data.workdir, "origin")
+            .or_else(|| {
+                let r = git::ok(&self.data.workdir, &["remote"]).ok()?;
+                gitcli::remote_url(&self.data.workdir, r.lines().next()?)
+            })
+            .and_then(|u| forge::detect(&u));
+    }
+
+    fn load_extras(&mut self) {
+        self.stashes = gitcli::stashes(&self.data.workdir);
+        self.worktrees = gitcli::worktrees(&self.data.workdir);
+        self.submodules = gitcli::submodules(&self.data.workdir);
+    }
+
+    /// Start the interactive-only services: password prompts, file watching, PR badges.
+    pub fn start_services(&mut self) {
+        let addr = match askpass::serve() {
+            Some((addr, rx)) => {
+                self.ask_rx = Some(rx);
+                Some(addr)
+            }
+            None => None,
+        };
+        git::init_env(addr);
+        crate::highlight::warm_up();
+        self.watch();
+        self.load_prs();
+        sys::remember_repo(&self.data.workdir);
+    }
+
+    fn watch(&mut self) {
+        use notify::Watcher;
+        let (tx, rx) = mpsc::channel::<bool>();
+        let git_dir = self.data.git_dir.clone();
+        let res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            if matches!(ev.kind, notify::EventKind::Access(_)) {
+                return;
+            }
+            let mut refs = false;
+            let mut any = false;
+            for p in &ev.paths {
+                let s = p.to_string_lossy();
+                if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
+                    continue;
+                }
+                any = true;
+                if p.starts_with(&git_dir) {
+                    let rel = p.strip_prefix(&git_dir).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+                    if rel.starts_with("refs") || rel == "HEAD" || rel == "packed-refs" {
+                        refs = true;
+                    }
+                }
+            }
+            if any {
+                let _ = tx.send(refs);
+            }
+        });
+        if let Ok(mut w) = res
+            && w.watch(&self.data.workdir, notify::RecursiveMode::Recursive).is_ok()
+        {
+            if !self.data.git_dir.starts_with(&self.data.workdir) {
+                let _ = w.watch(&self.data.git_dir, notify::RecursiveMode::Recursive);
+            }
+            self.watcher = Some(w);
+            self.fs_rx = Some(rx);
+        }
+    }
+
+    /// Switch the app to another repository (worktree, submodule, recent repo).
+    pub fn reset_with(&mut self, data: RepoData) {
+        self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all));
+        self.data = data;
+        self.rows.clear();
+        self.layouter = Layouter::default();
+        self.load_done = false;
+        self.ab_done = false;
+        self.want_sel = None;
+        self.moved = false;
+        self.view = View::Log;
+        self.focus = Focus::Commits;
+        self.off = 0;
+        self.follow = true;
+        self.diffs.clear();
+        self.graph_cache = None;
+        self.zoom = 0;
+        self.search = None;
+        self.compare_a = None;
+        self.history = None;
+        self.tree = None;
+        self.blame = None;
+        self.stash_commit = None;
+        self.range_log = None;
+        self.range_f = None;
+        self.conflict = None;
+        self.popups.clear();
+        self.undo.clear();
+        self.redo.clear();
+        self.prs.clear();
+        self.side.clear();
+        self.side_sel = 0;
+        self.ch_closed.clear();
+        self.init_repo_state();
+        self.drain_first_batch();
+        self.watcher = None;
+        self.watch();
+        self.load_prs();
+    }
+
+    pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
+        let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        while !self.quit {
+            self.drain_loader();
+            self.drain_background();
+            terminal.draw(|f| ui::draw(f, self))?;
+            let wait = if !self.busy.is_empty() { 90 } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() { 60 } else { 250 };
+            if event::poll(Duration::from_millis(wait))? {
+                // handle everything that is already queued, then draw once
+                loop {
+                    match event::read()? {
+                        // Windows reports key releases too — only react to presses.
+                        Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
+                        Event::Mouse(m) => self.on_mouse(m),
+                        Event::Paste(s) => self.paste(&s),
+                        Event::Resize(..) => self.graph_cache = None,
+                        _ => {}
+                    }
+                    if self.quit || self.open_editor.is_some() || !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                }
+            }
+            if !self.busy.is_empty() {
+                self.spin = self.spin.wrapping_add(1);
+            }
+            if let Some((path, line)) = self.open_editor.take() {
+                self.run_editor(terminal, &path, line)?;
+            }
+            if self.msg.as_ref().is_some_and(|(m, t)| t.elapsed() > Duration::from_millis(2500 + 40 * m.len() as u64)) {
+                self.msg = None;
+            }
+        }
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        Ok(())
+    }
+
+    /// Jobs, password prompts, PR info and file-system changes.
+    fn drain_background(&mut self) {
+        let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
+        for d in done {
+            self.job_done(d);
+        }
+        if let Some(rx) = &self.ask_rx {
+            let asks: Vec<Ask> = rx.try_iter().collect();
+            for a in asks {
+                let mut input = TextInput::new("");
+                let p = a.prompt.to_lowercase();
+                input.masked = p.contains("pass") || p.contains("token") || p.contains("pin");
+                self.popups.push(Popup::Ask(AskPass { prompt: a.prompt, input, reply: a.reply }));
+            }
+        }
+        if let Ok(m) = self.pr_rx.try_recv() {
+            self.prs = m;
+        }
+        if let Some(rx) = &self.fs_rx {
+            for refs in rx.try_iter() {
+                if Instant::now() < self.quiet_until {
+                    continue;
+                }
+                let r = self.fs_dirty.map(|(_, r)| r).unwrap_or(false) || refs;
+                self.fs_dirty = Some((Instant::now(), r));
+            }
+        }
+        if let Some((t, refs)) = self.fs_dirty
+            && t.elapsed() > Duration::from_millis(350)
+            && self.last_status.elapsed() > Duration::from_millis(800)
+            && self.busy.is_empty()
+        {
+            self.fs_dirty = None;
+            if refs {
+                self.reload();
+            } else {
+                self.refresh_status();
+            }
+        }
+    }
+
+    /// Suspend the TUI, open `$VISUAL` / `$EDITOR` at the line, come back when it closes.
+    fn run_editor(&mut self, terminal: &mut DefaultTerminal, path: &str, line: u32) -> Result<()> {
+        let file = self.data.workdir.join(path);
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
+        let mut parts = editor.split_whitespace();
+        let prog = parts.next().unwrap_or("vi").to_string();
+        let mut cmd = std::process::Command::new(&prog);
+        cmd.args(parts);
+        let base = std::path::Path::new(&prog).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        match base {
+            "code" | "cursor" | "zed" | "subl" => {
+                if base == "code" || base == "cursor" {
+                    cmd.arg("--wait").arg("--goto");
+                }
+                cmd.arg(format!("{}:{line}", file.display()));
+            }
+            "notepad" => {
+                cmd.arg(&file);
+            }
+            _ => {
+                cmd.arg(format!("+{line}")).arg(&file);
+            }
+        }
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        ratatui::restore();
+        let status = cmd.status();
+        *terminal = ratatui::init();
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+        self.graph_cache = None;
+        if let Err(e) = status {
+            self.toast(format!("Couldn't start {prog}: {e}"));
+        }
+        self.refresh_status();
+        Ok(())
+    }
+
+    /// Take whatever the background loader has produced so far.
+    pub fn drain_loader(&mut self) {
+        let Some(rx) = &self.loader else { return };
+        let msgs: Vec<LoadMsg> = rx.try_iter().collect();
+        self.apply_load(msgs);
+    }
+
+    fn apply_load(&mut self, msgs: Vec<LoadMsg>) {
+        for m in msgs {
+            match &m {
+                LoadMsg::Failed(e) => {
+                    let e = e.clone();
+                    self.toast(format!("History load failed: {e}"));
+                    self.load_done = true;
+                }
+                LoadMsg::Done { .. } => self.load_done = true,
+                LoadMsg::AheadBehind(_) => self.ab_done = true,
+                LoadMsg::Batch(_) => {}
+            }
+            if let Some(batch) = self.data.apply(m) {
+                for c in &batch {
+                    self.rows.push(self.layouter.push(c));
+                }
+                self.data.append(batch);
+                if let Some(w) = self.want_sel
+                    && let Some(&i) = self.data.index.get(&w)
+                {
+                    self.sel = i;
+                    self.want_sel = None;
+                } else if !self.moved
+                    && let Some(&h) = self.data.head_id.and_then(|h| self.data.index.get(&h))
+                {
+                    self.sel = h;
+                }
+            }
+        }
+        if self.load_done {
+            if self.want_sel.take().is_some() {
+                self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
+            }
+            self.sel = self.sel.min(self.data.commits.len().saturating_sub(1));
+        }
+        if self.load_done && self.ab_done {
+            self.loader = None;
+        }
+    }
+
+    /// Wait (briefly) for the first batch so a reload doesn't flash an empty list.
+    fn drain_first_batch(&mut self) {
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < deadline && self.data.commits.is_empty() && !self.load_done {
+            let Some(rx) = &self.loader else { break };
+            match rx.recv_timeout(Duration::from_millis(20)) {
+                Ok(m) => {
+                    let mut v = vec![m];
+                    v.extend(rx.try_iter());
+                    self.apply_load(v);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// Re-read refs, history, stashes, worktrees and status after a change.
+    pub fn reload(&mut self) {
+        let keep = self.data.commits.get(self.sel).map(|c| c.id);
+        match repo::open(&self.data.workdir) {
+            Ok(mut d) => {
+                d.ahead_behind = std::mem::take(&mut self.data.ahead_behind);
+                self.loader = Some(repo::spawn_history(&d, self.limit, self.scope_all));
+                self.data = d;
+                self.rows.clear();
+                self.layouter = Layouter::default();
+                self.load_done = false;
+                self.ab_done = false;
+                self.want_sel = keep;
+                self.moved = true;
+                self.graph_cache = None;
+                if let Some(c) = &self.compare_a
+                    && *c >= self.data.commits.len()
+                {
+                    self.compare_a = None;
+                }
+                self.drain_first_batch();
+                self.load_extras();
+                self.rebuild_side();
+                self.refresh_status();
+                self.quiet_until = Instant::now() + Duration::from_millis(700);
+                if self.stash_commit.as_ref().is_some_and(|s| !self.stashes.iter().any(|x| x.id == s.id)) {
+                    self.stash_commit = None;
+                }
+            }
+            Err(e) => self.toast(format!("Reload failed: {e}")),
+        }
+    }
+
+    pub fn refresh_status(&mut self) {
+        self.status = status::load(&self.data.workdir, &self.data.git_dir);
+        self.status_gen += 1;
+        self.work_diffs.clear();
+        self.last_status = Instant::now();
+        if let Some(c) = &self.conflict
+            && !self.status.get(&c.path).is_some_and(|e| e.conflict)
+        {
+            self.conflict = None;
+        }
+        if self.status.op.is_none() && self.status.conflicts() == 0 && self.focus == Focus::CDiff && self.view == View::Log {
+            self.focus = Focus::Commits;
+        }
+    }
+
+    /// Select HEAD once it is loaded.
+    pub fn select_head(&mut self) {
+        let Some(h) = self.data.head_id else { return };
+        match self.data.index.get(&h) {
+            Some(&i) => self.select_commit_idx(i),
+            None => self.want_sel = Some(h),
+        }
+    }
+
+    pub fn toast(&mut self, s: impl Into<String>) {
+        self.msg = Some((s.into(), Instant::now()));
+    }
+
+    // ---------------------------------------------------------------- sidebar tree
+
+    pub fn rebuild_side(&mut self) {
+        let keep = self.side.get(self.side_sel).map(SideItem::key);
+        let data = &self.data;
+        let mut items = vec![SideItem::Changes, SideItem::AllCommits];
+        for (key, title, kind) in [("sec:branches", "BRANCHES", RefKind::Local), ("sec:remotes", "REMOTES", RefKind::Remote), ("sec:tags", "TAGS", RefKind::Tag)] {
+            let idx: Vec<usize> = (0..data.refs.len()).filter(|&i| data.refs[i].kind == kind).collect();
+            if idx.is_empty() {
+                continue;
+            }
+            let closed = self.collapsed.contains(key);
+            items.push(SideItem::Header { key: key.into(), title, count: idx.len(), closed });
+            if closed {
+                continue;
+            }
+            if kind == RefKind::Tag {
+                let mut idx = idx;
+                idx.sort_by(|&a, &b| natural_cmp(&data.refs[b].name, &data.refs[a].name));
+                items.extend(idx.into_iter().map(|i| SideItem::Ref { idx: i, depth: 1, label: data.refs[i].name.clone() }));
+            } else {
+                let names: Vec<(String, usize)> = idx.into_iter().map(|i| (data.refs[i].name.clone(), i)).collect();
+                tree_items(&names, "", 1, &format!("dir:{key}:"), &self.collapsed, &mut items);
+            }
+        }
+        for (key, title, n, mk) in [
+            ("sec:stashes", "STASHES", self.stashes.len(), SideItem::Stash as fn(usize) -> SideItem),
+            ("sec:worktrees", "WORKTREES", self.worktrees.len(), SideItem::Worktree as fn(usize) -> SideItem),
+            ("sec:subs", "SUBMODULES", self.submodules.len(), SideItem::Submodule as fn(usize) -> SideItem),
+        ] {
+            if n == 0 {
+                continue;
+            }
+            let closed = self.collapsed.contains(key);
+            items.push(SideItem::Header { key: key.into(), title, count: n, closed });
+            if !closed {
+                items.extend((0..n).map(mk));
+            }
+        }
+        self.side = items;
+        if let Some(k) = keep
+            && let Some(i) = self.side.iter().position(|s| s.key() == k)
+        {
+            self.side_sel = i;
+        }
+        self.side_sel = self.side_sel.min(self.side.len().saturating_sub(1));
+    }
+
+    fn toggle_side(&mut self, i: usize) {
+        let key = match self.side.get(i) {
+            Some(SideItem::Header { key, .. } | SideItem::Folder { key, .. }) => key.clone(),
+            _ => return,
+        };
+        if !self.collapsed.remove(&key) {
+            self.collapsed.insert(key);
+        }
+        self.side_sel = i;
+        self.rebuild_side();
+    }
+
+    // ---------------------------------------------------------------- diff / detail
+
+    /// The commit whose details are shown (a stash overrides the graph selection).
+    pub fn detail_commit(&self) -> Option<&CommitInfo> {
+        self.stash_commit.as_ref().or_else(|| self.data.commits.get(self.sel))
+    }
+
+    /// Key of the diff shown for the current selection (commit, or A → B when comparing).
+    pub fn detail_key(&self) -> Option<DiffKey> {
+        let c = self.detail_commit()?;
+        match self.compare_a {
+            Some(a) if a != self.sel && self.stash_commit.is_none() => Some(DiffKey::Range(self.data.commits.get(a)?.id, c.id, self.ignore_ws)),
+            _ => Some(DiffKey::Commit(c.id, self.ignore_ws)),
+        }
+    }
+
+    /// The current diff, computed once the selection has settled (then cached).
+    pub fn selected_diff(&mut self) -> Option<DiffRc> {
+        let key = self.detail_key()?;
+        if let Some(d) = self.diffs.get(&key) {
+            self.pending = false;
+            return Some(d.clone());
+        }
+        if self.sel_changed.elapsed() < SETTLE {
+            self.pending = true;
+            return None;
+        }
+        self.pending = false;
+        let d = match key {
+            DiffKey::Commit(_, ws) => {
+                let c = self.detail_commit()?.clone();
+                let mut d = diff::commit_diff(&self.data.workdir, &c, ws);
+                // a stash made with -u: its untracked files are the third parent's tree
+                if self.stash_commit.is_some()
+                    && let (Ok(files), Some(u)) = (&mut d, self.stash_untracked)
+                {
+                    let root = CommitInfo { id: u, short: String::new(), parents: vec![], summary: String::new(), body: String::new(), author: String::new(), email: String::new(), time: 0, tz: 0 };
+                    if let Ok(more) = diff::commit_diff(&self.data.workdir, &root, ws) {
+                        files.extend(more);
+                    }
+                }
+                d
+            }
+            DiffKey::Range(a, b, ws) => diff::range_diff(&self.data.workdir, &a, &b, ws),
+        };
+        let d = Rc::new(d.map_err(|e| e.to_string()));
+        if self.diffs.len() > 200 {
+            self.diffs.clear();
+        }
+        self.diffs.insert(key, d.clone());
+        Some(d)
+    }
+
+    fn files_len(&mut self) -> usize {
+        match self.selected_diff().as_deref() {
+            Some(Ok(f)) => f.len(),
+            _ => 0,
+        }
+    }
+
+    pub fn tree_content(&mut self) -> Option<(String, FileText)> {
+        let t = self.tree.as_mut()?;
+        let path = t.ft.file_at(t.sel)?.clone();
+        if let Some((p, c)) = &t.content
+            && *p == path
+        {
+            return Some((p.clone(), c.clone()));
+        }
+        let c = Rc::new(gitcli::show_file(&self.data.workdir, &t.rev, &path).map_err(|e| e.to_string()));
+        t.content = Some((path.clone(), c.clone()));
+        Some((path, c))
+    }
+
+    pub fn select_commit_idx(&mut self, i: usize) {
+        let n = self.data.commits.len();
+        if n == 0 {
+            return;
+        }
+        let i = i.min(n - 1);
+        self.moved = true;
+        self.follow = true;
+        self.want_sel = None;
+        if self.stash_commit.take().is_some() || i != self.sel {
+            if let Some((p, _)) = &self.history {
+                self.want_file = Some(p.clone());
+            }
+            self.sel = i;
+            self.sel_changed = Instant::now();
+            self.file_sel = 0;
+            self.file_off = 0;
+            self.diff_off = 0;
+            self.rev_off = 0;
+            self.tree = None;
+        }
+    }
+
+    fn select_side(&mut self, i: usize) {
+        if self.side.is_empty() {
+            return;
+        }
+        self.side_sel = i.min(self.side.len() - 1);
+        if let SideItem::Ref { idx, .. } = self.side[self.side_sel] {
+            let target = self.data.refs[idx].target;
+            if let Some(&ci) = self.data.index.get(&target) {
+                if self.view != View::Log {
+                    self.view = View::Log;
+                }
+                self.select_commit_idx(ci);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- search / filters
+
+    pub fn is_match(&self, i: usize) -> bool {
+        let c = &self.data.commits[i];
+        if let Some((_, set)) = &self.history
+            && !set.contains(&c.id)
+        {
+            return false;
+        }
+        let Some(s) = &self.search else { return true };
+        if s.q.is_empty() {
+            return true;
+        }
+        match s.mode {
+            SearchMode::Content => s.content_hits.as_ref().is_none_or(|h| h.contains(&c.id)),
+            SearchMode::Text => {
+                let q = s.q.to_lowercase();
+                c.summary.to_lowercase().contains(&q) || c.body.to_lowercase().contains(&q) || c.author.to_lowercase().contains(&q) || c.id.to_string().starts_with(&q)
+            }
+        }
+    }
+
+    pub fn filtering(&self) -> bool {
+        self.history.is_some() || self.search.as_ref().is_some_and(|s| !s.q.is_empty() && !s.typing)
+    }
+
+    fn jump_match(&mut self, dir: isize, include_current: bool) {
+        let n = self.data.commits.len();
+        if n == 0 {
+            return;
+        }
+        let start = self.sel as isize;
+        for k in 0..n as isize {
+            let step = if include_current { k } else { k + 1 };
+            let i = (start + dir * step).rem_euclid(n as isize) as usize;
+            if self.is_match(i) {
+                self.select_commit_idx(i);
+                return;
+            }
+        }
+        self.toast("No matching commit");
+    }
+
+    pub fn finish_search(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        s.typing = false;
+        if s.q.is_empty() {
+            self.search = None;
+            return;
+        }
+        if s.mode == SearchMode::Content {
+            let q = s.q.clone();
+            match gitcli::log_ids(&self.data.workdir, &["--all", &format!("-S{q}")]) {
+                Ok(set) => {
+                    let n = set.len();
+                    if let Some(s) = &mut self.search {
+                        s.content_hits = Some(set);
+                    }
+                    self.toast(format!("{n} commits added or removed \"{q}\""));
+                }
+                Err(e) => self.toast(format!("search failed: {e}")),
+            }
+        }
+        self.jump_match(1, true);
+    }
+
+    // ---------------------------------------------------------------- movement
+
+    fn move_in(&mut self, focus: Focus, d: isize) {
+        let mv = |cur: usize, n: usize| -> usize { if n == 0 { 0 } else { (cur as isize + d).clamp(0, n as isize - 1) as usize } };
+        match focus {
+            Focus::Refs => {
+                let i = mv(self.side_sel, self.side.len());
+                self.select_side(i);
+            }
+            Focus::Commits => {
+                let i = mv(self.sel, self.data.commits.len());
+                self.select_commit_idx(i);
+            }
+            Focus::Files => {
+                if let Some(t) = &mut self.tree {
+                    t.sel = mv(t.sel, t.ft.items.len());
+                } else {
+                    let n = self.files_len();
+                    self.file_sel = mv(self.file_sel, n);
+                }
+                self.diff_off = 0;
+            }
+            Focus::Diff => {
+                if self.zoom == 2 {
+                    self.rev_off = (self.rev_off as isize + d).max(0) as usize;
+                } else {
+                    self.diff_off = (self.diff_off as isize + d).max(0) as usize;
+                }
+            }
+            Focus::Unstaged | Focus::Staged => {
+                let side = if focus == Focus::Staged { Side::Staged } else { Side::Unstaged };
+                let n = self.items(side).len();
+                let cur = self.sel_index(side).unwrap_or(0);
+                self.select_item(side, mv(cur, n));
+            }
+            Focus::CDiff => self.move_cdiff(d),
+        }
+    }
+
+    fn move_cdiff(&mut self, d: isize) {
+        let Some((side, e)) = self.cdiff_file() else {
+            self.cd_off = (self.cd_off as isize + d).max(0) as usize;
+            return;
+        };
+        if e.conflict {
+            if let Some(cv) = self.conflict_view(&e.path) {
+                let n = cv.blocks().len();
+                cv.cur = (cv.cur as isize + d).clamp(0, n.saturating_sub(1) as isize) as usize;
+            }
+            return;
+        }
+        let wd = self.work_diff(side, &e.path);
+        let n = match wd.as_ref() {
+            Ok(Some(fd)) => Self::picks(fd).len(),
+            _ => 0,
+        };
+        if n == 0 {
+            self.cd_off = (self.cd_off as isize + d).max(0) as usize;
+        } else {
+            self.dcur = (self.dcur as isize + d).clamp(0, n as isize - 1) as usize;
+        }
+    }
+
+    /// New-file line number under the cursor of the Changes diff (for $EDITOR).
+    pub fn cdiff_line(&mut self) -> u32 {
+        let Some((side, e)) = self.cdiff_file() else { return 1 };
+        let wd = self.work_diff(side, &e.path);
+        let Ok(Some(fd)) = wd.as_ref() else { return 1 };
+        let picks = Self::picks(fd);
+        picks
+            .get(self.dcur.min(picks.len().saturating_sub(1)))
+            .and_then(|&(h, l)| {
+                let line = &fd.hunks[h].lines[l];
+                line.new.or(line.old)
+            })
+            .unwrap_or(1)
+    }
+
+    /// Mouse wheel: scroll the view without changing the selection.
+    fn scroll_view(&mut self, focus: Focus, d: isize) {
+        let add = |v: usize| (v as isize + d).max(0) as usize;
+        match focus {
+            Focus::Refs => self.side_off = add(self.side_off).min(self.side.len().saturating_sub(1)),
+            Focus::Commits => {
+                self.follow = false;
+                self.off = add(self.off).min(self.data.commits.len().saturating_sub(1));
+            }
+            Focus::Files => {
+                if let Some(t) = &mut self.tree {
+                    t.off = (t.off as isize + d).max(0) as usize;
+                } else {
+                    self.file_off = add(self.file_off);
+                }
+            }
+            Focus::Diff => self.move_in(Focus::Diff, d),
+            Focus::Unstaged => self.off_u = add(self.off_u),
+            Focus::Staged => self.off_s = add(self.off_s),
+            Focus::CDiff => {
+                if let Some(cv) = &mut self.conflict {
+                    cv.off = (cv.off as isize + d).max(0) as usize;
+                } else {
+                    self.cd_off = add(self.cd_off);
+                }
+            }
+        }
+    }
+
+    pub fn panels(&self) -> Vec<Focus> {
+        let sb = self.sidebar_visible;
+        match (self.view, self.zoom) {
+            (View::Log, 2) => vec![Focus::Diff],
+            (View::Log, 1) => vec![Focus::Files, Focus::Diff],
+            (View::Changes, 2) => vec![Focus::CDiff],
+            (View::Changes, 1) => vec![Focus::Unstaged, Focus::Staged, Focus::CDiff],
+            (View::Log, _) => {
+                let mut v = vec![Focus::Commits, Focus::Files, Focus::Diff];
+                if sb {
+                    v.insert(0, Focus::Refs);
+                }
+                v
+            }
+            (View::Changes, _) => {
+                let mut v = vec![Focus::Unstaged, Focus::Staged, Focus::CDiff];
+                if sb {
+                    v.insert(0, Focus::Refs);
+                }
+                v
+            }
+        }
+    }
+
+    fn cycle(&mut self, d: isize) {
+        let ps = self.panels();
+        let i = ps.iter().position(|p| *p == self.focus).unwrap_or(0) as isize;
+        self.focus = ps[(i + d).rem_euclid(ps.len() as isize) as usize];
+        self.note_side();
+    }
+
+    /// Remember which list the Changes diff follows.
+    fn note_side(&mut self) {
+        match self.focus {
+            Focus::Unstaged => self.last_side = Side::Unstaged,
+            Focus::Staged => self.last_side = Side::Staged,
+            _ => {}
+        }
+    }
+
+    pub fn set_zoom(&mut self, z: u8) {
+        let z = z.min(if self.tree.is_some() && self.view == View::Log { 1 } else { 2 });
+        if z == self.zoom {
+            if z == 2 {
+                self.toast("Already full screen");
+            }
+            return;
+        }
+        // keep the same file when going in and out of full screen
+        if self.view == View::Log {
+            if z == 2 {
+                self.rev_goto = Some(self.file_sel);
+            } else if self.zoom == 2 {
+                self.file_sel = self.rev_heads.iter().filter(|&&h| h <= self.rev_off + 1).count().saturating_sub(1);
+            }
+        }
+        self.zoom = z;
+        self.rev_off = 0;
+        self.graph_cache = None;
+        let diff = if self.view == View::Log { Focus::Diff } else { Focus::CDiff };
+        if z > 0 || !self.panels().contains(&self.focus) {
+            self.focus = diff;
+        }
+        self.toast(match z {
+            _ if self.tree.is_some() && self.view == View::Log => {
+                if z == 0 {
+                    "Normal view"
+                } else {
+                    "Big view"
+                }
+            }
+            0 => "Normal view",
+            1 => "Review: big diff",
+            _ => "Review: full screen",
+        });
+    }
+
+    fn jump_panel(&mut self, n: u8) {
+        if n != 5 && self.zoom > 0 {
+            self.set_zoom(0);
+        }
+        match n {
+            1 => {
+                self.sidebar_visible = true;
+                self.focus = Focus::Refs;
+            }
+            2 => {
+                if self.view == View::Changes && self.focus == Focus::Unstaged {
+                    self.focus = Focus::Staged;
+                } else if self.view == View::Changes && self.focus == Focus::Staged {
+                    self.focus = Focus::Unstaged;
+                } else {
+                    self.exec(Act::ViewChanges);
+                }
+                self.note_side();
+            }
+            3 => {
+                self.view = View::Log;
+                self.focus = Focus::Commits;
+            }
+            4 => {
+                self.view = View::Log;
+                self.focus = Focus::Files;
+            }
+            _ => self.focus = if self.view == View::Log { Focus::Diff } else { Focus::CDiff },
+        }
+    }
+
+    /// `]` / `[` in the diff: next / previous file.
+    fn step_file(&mut self, d: isize) {
+        if self.zoom == 2 && self.view == View::Log {
+            let off = self.rev_off;
+            let t = if d > 0 { self.rev_heads.iter().copied().find(|&h| h > off) } else { self.rev_heads.iter().copied().rev().find(|&h| h < off).or(Some(0)) };
+            match t {
+                Some(t) => self.rev_off = t,
+                None => self.toast("Last file"),
+            }
+            return;
+        }
+        if let Some(t) = &mut self.tree {
+            match t.ft.step_file(t.sel, d) {
+                Some(i) => {
+                    t.sel = i;
+                    self.diff_off = 0;
+                }
+                None => self.toast(if d > 0 { "Last file" } else { "First file" }),
+            }
+            return;
+        }
+        let n = self.files_len();
+        let i = self.file_sel as isize + d;
+        if i < 0 || i >= n as isize {
+            self.toast(if d > 0 { "Last file" } else { "First file" });
+        } else {
+            self.file_sel = i as usize;
+            self.diff_off = 0;
+        }
+    }
+
+    /// `]` / `[` in the Changes diff: next / previous file of the list.
+    fn step_change_file(&mut self, d: isize) {
+        let side = self.last_side;
+        let items = self.items(side);
+        let cur = self.sel_index(side).unwrap_or(0) as isize;
+        let mut i = cur + d;
+        while i >= 0 && (i as usize) < items.len() {
+            if !items[i as usize].is_dir() {
+                return self.select_item(side, i as usize);
+            }
+            i += d;
+        }
+        self.toast(if d > 0 { "Last file" } else { "First file" });
+    }
+
+    fn diff_enter(&mut self) {
+        if self.zoom < 2 {
+            return self.set_zoom(self.zoom + 1);
+        }
+        if self.view == View::Changes {
+            if let Some((_, e)) = self.cdiff_file() {
+                let line = self.cdiff_line();
+                self.open_editor = Some((e.path, line));
+            }
+            return;
+        }
+        // full screen: open the file under the top of the page in the editor
+        let Some(d) = self.selected_diff() else { return };
+        let Ok(files) = d.as_ref() else { return };
+        let fi = self.rev_heads.iter().filter(|&&h| h <= self.rev_off + 1).count().saturating_sub(1);
+        if let Some(f) = files.get(fi) {
+            let line = f.hunks.first().map(|h| h.new_start.max(1)).unwrap_or(1);
+            self.open_editor = Some((f.path.clone(), line));
+        }
+    }
+
+    pub fn open_blame(&mut self) {
+        let Some(c) = self.detail_commit() else { return };
+        let rev = c.id;
+        let path = if let Some(t) = &self.tree {
+            t.ft.file_at(t.sel).cloned()
+        } else {
+            match self.selected_diff().as_deref() {
+                Some(Ok(f)) => f.get(self.file_sel).filter(|f| f.status != 'D').map(|f| f.path.clone()),
+                _ => None,
+            }
+        };
+        let Some(path) = path else { return self.toast("Select a file first (deleted files have no blame)") };
+        let binary = match self.selected_diff().as_deref() {
+            Some(Ok(f)) => f.iter().any(|f| f.path == path && f.binary),
+            _ => false,
+        };
+        if binary {
+            return self.toast("Binary file — no blame");
+        }
+        match gitcli::blame(&self.data.workdir, &rev, &path) {
+            Ok(lines) => self.blame = Some(BlameView { path, rev: rev.to_hex_with_len(7).to_string(), lines, off: 0 }),
+            Err(e) => self.toast(format!("blame failed: {e}")),
+        }
+    }
+
+    pub fn open_history(&mut self) {
+        let path = if let Some(t) = &self.tree {
+            t.ft.file_at(t.sel).cloned()
+        } else {
+            match self.selected_diff().as_deref() {
+                Some(Ok(f)) => f.get(self.file_sel).map(|f| f.path.clone()),
+                _ => None,
+            }
+        };
+        let Some(path) = path else { return };
+        // --follow: also the commits from before a rename
+        let mut ids = gitcli::log_ids(&self.data.workdir, &["--follow", "--", &path]);
+        if let (Ok(set), Ok(all)) = (&mut ids, gitcli::log_ids(&self.data.workdir, &["--all", "--", &path])) {
+            set.extend(all);
+        }
+        self.want_file = Some(path.clone());
+        match ids {
+            Ok(set) => {
+                let n = set.len();
+                self.history = Some((path.clone(), set));
+                self.focus = Focus::Commits;
+                self.toast(format!("{n} commits touch {path}"));
+            }
+            Err(e) => self.toast(format!("history failed: {e}")),
+        }
+    }
+
+    pub fn toggle_tree(&mut self) {
+        if self.tree.take().is_some() {
+            return;
+        }
+        if self.zoom == 2 {
+            self.set_zoom(1);
+        }
+        let Some(c) = self.detail_commit() else { return };
+        let rev = c.id;
+        match gitcli::ls_tree(&self.data.workdir, &rev) {
+            Ok(files) => self.tree = Some(TreeView { rev, ft: FileTree::new(files), sel: 0, off: 0, content: None }),
+            Err(e) => self.toast(format!("ls-tree failed: {e}")),
+        }
+        self.diff_off = 0;
+    }
+
+    /// Path of the file selected in the Log view's Files panel.
+    fn log_file_path(&mut self) -> Option<String> {
+        if let Some(t) = &self.tree {
+            return t.ft.file_at(t.sel).cloned();
+        }
+        match self.selected_diff().as_deref() {
+            Some(Ok(f)) => f.get(self.file_sel).map(|f| f.path.clone()),
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    /// Feed keys as if typed (snapshot testing). Tokens split on spaces; `<Enter>` `<Esc>` `<Tab>`
+    /// `<Up>` `<Down>` `<Left>` `<Right>` `<PgDn>` `<PgUp>` `<Space>` `<BS>` `<S-Tab>` are named
+    /// keys, `^d` is Ctrl+d, `M-x` is Alt+x; anything else is typed character by character.
+    /// Feed keys as if typed (snapshot testing). Spaces separate keys; `<Enter>` `<Esc>` `<Tab>`
+    /// `<S-Tab>` `<Up>` `<Down>` `<Left>` `<Right>` `<PgDn>` `<PgUp>` `<Home>` `<End>` `<Space>`
+    /// `<BS>` are named keys (also inside a word: `fix<Space>bug`), `^d` is Ctrl+d, `M-x` is Alt+x.
+    pub fn press(&mut self, keys: &str) {
+        for tok in keys.split(' ').filter(|t| !t.is_empty()) {
+            if let Some(c) = tok.strip_prefix('^').and_then(|r| r.chars().next()).filter(|_| tok.chars().count() == 2) {
+                self.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+            } else if let Some(c) = tok.strip_prefix("M-").and_then(|r| r.chars().next()).filter(|_| tok.chars().count() == 3) {
+                self.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT));
+            } else {
+                let mut rest = tok;
+                while !rest.is_empty() {
+                    let named = [
+                        ("<Enter>", KeyCode::Enter),
+                        ("<Esc>", KeyCode::Esc),
+                        ("<Tab>", KeyCode::Tab),
+                        ("<S-Tab>", KeyCode::BackTab),
+                        ("<Up>", KeyCode::Up),
+                        ("<Down>", KeyCode::Down),
+                        ("<Left>", KeyCode::Left),
+                        ("<Right>", KeyCode::Right),
+                        ("<PgDn>", KeyCode::PageDown),
+                        ("<PgUp>", KeyCode::PageUp),
+                        ("<Home>", KeyCode::Home),
+                        ("<End>", KeyCode::End),
+                        ("<Space>", KeyCode::Char(' ')),
+                        ("<BS>", KeyCode::Backspace),
+                    ]
+                    .into_iter()
+                    .find(|(n, _)| rest.starts_with(n));
+                    match named {
+                        Some((n, code)) => {
+                            self.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+                            rest = &rest[n.len()..];
+                        }
+                        None => {
+                            let c = rest.chars().next().expect("non-empty");
+                            self.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                            rest = &rest[c.len_utf8()..];
+                        }
+                    }
+                }
+            }
+            self.sel_changed = Instant::now() - SETTLE;
+            self.drain_background();
+        }
+    }
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.palette.is_some() {
+            return self.palette_key(k);
+        }
+        if !self.popups.is_empty() {
+            return self.popup_key(k);
+        }
+        let page = self.page.max(1) as isize;
+        if let Some(b) = &mut self.blame {
+            let n = b.lines.len();
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('B') | KeyCode::Enter => self.blame = None,
+                KeyCode::Down | KeyCode::Char('j') => b.off = (b.off + 1).min(n.saturating_sub(1)),
+                KeyCode::Up | KeyCode::Char('k') => b.off = b.off.saturating_sub(1),
+                KeyCode::PageDown | KeyCode::Char(' ') => b.off = (b.off + 20).min(n.saturating_sub(1)),
+                KeyCode::PageUp => b.off = b.off.saturating_sub(20),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(s) = &mut self.search
+            && s.typing
+        {
+            match k.code {
+                KeyCode::Esc => self.search = None,
+                KeyCode::Enter => self.finish_search(),
+                KeyCode::Tab => {
+                    s.mode = if s.mode == SearchMode::Text { SearchMode::Content } else { SearchMode::Text };
+                    s.content_hits = None;
+                }
+                KeyCode::Backspace => {
+                    s.q.pop();
+                }
+                KeyCode::Char(c) if !ctrl => s.q.push(c),
+                _ => {}
+            }
+            return;
+        }
+
+        // movement works the same everywhere
+        let nav = match k.code {
+            KeyCode::Down | KeyCode::Char('j') if !ctrl => Some(1),
+            KeyCode::Up | KeyCode::Char('k') if !ctrl => Some(-1),
+            KeyCode::PageDown => Some(page),
+            KeyCode::PageUp => Some(-page),
+            KeyCode::Char('d') if ctrl => Some(page / 2),
+            KeyCode::Char('u') if ctrl => Some(-page / 2),
+            KeyCode::Home => Some(isize::MIN / 2),
+            KeyCode::End => Some(isize::MAX / 2),
+            KeyCode::Char('g') if self.focus != Focus::Commits && !self.on_stash() => Some(isize::MIN / 2),
+            KeyCode::Char('G') if self.focus != Focus::Commits => Some(isize::MAX / 2),
+            _ => None,
+        };
+        if let Some(d) = nav {
+            return self.move_in(self.focus, d);
+        }
+        if k.code == KeyCode::Esc && self.zoom > 0 && self.vstart.is_none() && self.range_f.is_none() {
+            return self.set_zoom(0);
+        }
+        // Ctrl+letter is always global (Ctrl+R = recent repos, not reword)
+        let handled = ctrl
+            || match self.focus {
+            Focus::Refs => self.key_refs(&k),
+            Focus::Commits => self.key_commits(&k),
+            Focus::Files => self.key_files(&k),
+            Focus::Diff => self.key_diff(&k),
+            Focus::Unstaged => self.key_list(Side::Unstaged, &k),
+            Focus::Staged => self.key_list(Side::Staged, &k),
+                Focus::CDiff => self.key_cdiff(&k),
+            };
+        if !handled || ctrl {
+            self.key_global(&k);
+        }
+    }
+
+    fn key_global(&mut self, k: &KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let act = match k.code {
+            KeyCode::Char('q') => Act::Quit,
+            KeyCode::Char('?') => Act::Help,
+            KeyCode::Char(':') => Act::Palette,
+            KeyCode::Char('p') if ctrl => Act::Palette,
+            KeyCode::Char('r') if ctrl => Act::RecentRepos,
+            KeyCode::Char(c @ '1'..='5') => return self.jump_panel(c as u8 - b'0'),
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => return self.cycle(1),
+            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => return self.cycle(-1),
+            KeyCode::Char('@') => Act::ToggleCmdLog,
+            KeyCode::Char('`') => Act::ToggleChangesTree,
+            KeyCode::Char('\\') => Act::ToggleSidebar,
+            KeyCode::Char('|') => {
+                self.split = !self.split;
+                return self.toast(if self.split { "Diff: split" } else { "Diff: unified" });
+            }
+            KeyCode::Char('w') => {
+                self.sel_changed = Instant::now() - SETTLE;
+                Act::ToggleWs
+            }
+            KeyCode::Char('+') => Act::Zoom(self.zoom + 1),
+            KeyCode::Char('_') => Act::Zoom(self.zoom.saturating_sub(1)),
+            KeyCode::Char('z') => Act::Undo,
+            KeyCode::Char('Z') => Act::Redo,
+            KeyCode::Char('f') => Act::Fetch,
+            KeyCode::Char('p') => Act::Pull { rebase: false },
+            KeyCode::Char('P') => Act::Push { branch: self.data.head_branch.clone(), force: false, tags: false },
+            KeyCode::Char('b') => Act::NewBranchForm(None),
+            KeyCode::Char('m') => Act::MergeForm(self.ctx_ref()),
+            KeyCode::Char('r') => Act::RebaseForm(self.ctx_ref()),
+            KeyCode::Char('s') => Act::StashForm,
+            KeyCode::Char('S') => Act::StashApply(0, true),
+            KeyCode::Char('c') => Act::CommitForm(false),
+            KeyCode::Char('A') => Act::CommitForm(true),
+            KeyCode::Char('o') => Act::OpenPr(self.ctx_branch()),
+            KeyCode::Char('M') => Act::OpMenu,
+            KeyCode::Char('D') => Act::DiscardMenu,
+            KeyCode::Char('x') => return self.open_menu(),
+            KeyCode::Esc => {
+                if self.blame.is_some() {
+                    self.blame = None;
+                } else if self.tree.is_some() && self.focus != Focus::Commits {
+                    self.tree = None;
+                } else if self.range_log.take().is_some() || self.compare_a.take().is_some() || self.history.take().is_some() || self.search.take().is_some() {
+                    self.toast("Cleared");
+                } else if self.stash_commit.take().is_some() {
+                    self.sel_changed = Instant::now() - SETTLE;
+                } else {
+                    match self.focus {
+                        Focus::Diff => self.focus = Focus::Files,
+                        Focus::Files => self.focus = Focus::Commits,
+                        Focus::CDiff => self.focus = self.last_side.focus(),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.exec(act);
+    }
+
+    /// Rewriting a commit that is already on the remote: ask first (it needs a force push).
+    fn if_pushed(&self, id: ObjectId, what: &str, act: Act) -> Act {
+        let up = self.data.head_branch.as_ref().and_then(|b| self.data.upstreams.get(b)).map(|u| u.short.clone());
+        match up {
+            Some(u) if git::run(&self.data.workdir, &["merge-base", "--is-ancestor", &id.to_string(), &u]).ok => confirm(
+                format!("{what} a pushed commit?"),
+                vec![format!("This commit is already on {u}."), "Rewriting it means pushing with force-with-lease afterwards.".into()],
+                what,
+                true,
+                act,
+            ),
+            _ => act,
+        }
+    }
+
+    fn on_stash(&self) -> bool {
+        self.focus == Focus::Refs && matches!(self.side.get(self.side_sel), Some(SideItem::Stash(_)))
+    }
+
+    pub fn ctx_ref(&self) -> Option<String> {
+        if let Some((n, _)) = self.sel_ref() {
+            // merging / rebasing onto the branch you're on makes no sense: no preselection
+            return (self.data.head_branch.as_deref() != Some(n.as_str())).then_some(n);
+        }
+        let id = self.sel_commit()?;
+        if Some(id) == self.data.head_id {
+            return None;
+        }
+        self.data.refs.iter().filter(|r| r.kind != RefKind::Tag).find(|r| r.target == id).map(|r| r.name.clone()).or_else(|| Some(id.to_string()))
+    }
+
+    pub fn ctx_branch(&self) -> Option<String> {
+        if let Some((n, RefKind::Local)) = self.sel_ref() {
+            return Some(n);
+        }
+        if self.view == View::Log
+            && let Some(id) = self.sel_commit()
+            && let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Local && r.target == id)
+        {
+            return Some(r.name.clone());
+        }
+        self.data.head_branch.clone()
+    }
+
+    fn key_refs(&mut self, k: &KeyEvent) -> bool {
+        let Some(it) = self.side.get(self.side_sel).cloned() else { return false };
+        let code = k.code;
+        let act = match (&it, code) {
+            (SideItem::Changes, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewChanges,
+            (SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewLog,
+            (SideItem::Header { .. } | SideItem::Folder { .. }, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.toggle_side(self.side_sel);
+                return true;
+            }
+            (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:worktrees" => Act::WorktreeForm,
+            (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:subs" => Act::SubAddForm,
+            (SideItem::Header { key, .. }, KeyCode::Char('u')) if key == "sec:subs" => Act::SubUpdate(None),
+            (SideItem::Ref { idx, .. }, _) => {
+                let r = self.data.refs[*idx].clone();
+                let n = r.name.clone();
+                let is_cur = self.data.head_branch.as_deref() == Some(n.as_str());
+                match code {
+                    KeyCode::Enter => {
+                        self.view = View::Log;
+                        self.focus = Focus::Commits;
+                        if !self.data.index.contains_key(&r.target) {
+                            self.toast(if self.scope_all { "That ref is older than the loaded history" } else { "Hidden — only the current branch is shown" });
+                        }
+                        return true;
+                    }
+                    KeyCode::Char(' ') if r.kind == RefKind::Tag => {
+                        confirm(format!("Checkout tag {n}?"), vec!["HEAD will be detached.".into()], "Checkout", false, Act::Checkout(n))
+                    }
+                    KeyCode::Char(' ') if is_cur => {
+                        self.toast("Already on this branch");
+                        return true;
+                    }
+                    KeyCode::Char(' ') => Act::Checkout(n),
+                    KeyCode::Char('d') => match r.kind {
+                        RefKind::Local => Act::DeleteBranch(n),
+                        RefKind::Remote => confirm("Delete remote branch?", vec![crate::menus::remote_delete_cmd(&n), "This affects everyone using the remote.".into()], "Delete", true, Act::DeleteRemoteBranch(n)),
+                        RefKind::Tag => confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n)),
+                    },
+                    KeyCode::Char('R') if r.kind == RefKind::Local => Act::RenameBranchForm(n),
+                    KeyCode::Char('y') => Act::Copy(n),
+                    KeyCode::Char('=') if !is_cur => Act::CompareWith(n),
+                    KeyCode::Char('o') if r.kind == RefKind::Local => Act::OpenPr(Some(n)),
+                    KeyCode::Char('P') if r.kind == RefKind::Tag => Act::PushTag(n),
+                    KeyCode::Char('P') if r.kind == RefKind::Local => Act::Push { branch: Some(n), force: false, tags: false },
+                    _ => return false,
+                }
+            }
+            (SideItem::Stash(i), _) => {
+                let i = *i;
+                match code {
+                    KeyCode::Char(' ') => Act::StashApply(i, false),
+                    KeyCode::Char('g') => Act::StashApply(i, true),
+                    KeyCode::Enter => Act::StashView(i),
+                    KeyCode::Char('R') => Act::StashRenameForm(i),
+                    KeyCode::Char('d') => confirm(format!("Drop stash@{{{i}}}?"), vec![self.stashes.get(i).map(|s| s.msg.clone()).unwrap_or_default(), "Deleted permanently.".into()], "Drop", true, Act::StashDrop(i)),
+                    _ => return false,
+                }
+            }
+            (SideItem::Worktree(i), _) => {
+                let Some(w) = self.worktrees.get(*i).cloned() else { return false };
+                match code {
+                    KeyCode::Enter | KeyCode::Char(' ') if w.current => {
+                        self.toast("You are in this worktree");
+                        return true;
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => Act::WorktreeOpen(w.path),
+                    KeyCode::Char('n') => Act::WorktreeForm,
+                    KeyCode::Char('y') => Act::Copy(w.path.display().to_string()),
+                    KeyCode::Char('d') if !w.main && !w.current => confirm("Remove worktree?", vec![w.path.display().to_string()], "Remove", true, Act::WorktreeRemove(w.path, false)),
+                    _ => return false,
+                }
+            }
+            (SideItem::Submodule(i), _) => {
+                let Some(s) = self.submodules.get(*i).cloned() else { return false };
+                match code {
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.open_menu();
+                        return true;
+                    }
+                    KeyCode::Char('u') => Act::SubUpdate(Some(s.path)),
+                    KeyCode::Char('n') => Act::SubAddForm,
+                    KeyCode::Char('d') => confirm("Remove submodule?", vec![s.path.clone()], "Remove", true, Act::SubRemove(s.path)),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.exec(act);
+        true
+    }
+
+    fn key_commits(&mut self, k: &KeyEvent) -> bool {
+        if k.code == KeyCode::Char('/') {
+            self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+            return true;
+        }
+        let Some(c) = self.data.commits.get(self.sel).cloned() else { return false };
+        let h = c.id;
+        if let Some(a) = self.range_log {
+            let ids = self.range_ids(a);
+            let act = match k.code {
+                KeyCode::Char('C') => Act::CherryPick(ids),
+                KeyCode::Char('R') => Act::Revert(ids),
+                KeyCode::Char('y') => Act::Copy(ids.iter().map(|i| i.to_hex_with_len(7).to_string()).collect::<Vec<_>>().join(" ")),
+                KeyCode::Char('v') | KeyCode::Esc => {
+                    self.range_log = None;
+                    return true;
+                }
+                _ => return false,
+            };
+            self.exec(act);
+            return true;
+        }
+        if self.status.bisecting {
+            match k.code {
+                KeyCode::Char('G') => {
+                    self.exec(Act::BisectMark(true));
+                    return true;
+                }
+                KeyCode::Char('B') => {
+                    self.exec(Act::BisectMark(false));
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let act = match k.code {
+            KeyCode::Enter => {
+                self.focus = Focus::Files;
+                return true;
+            }
+            KeyCode::Char('/') => {
+                self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+                return true;
+            }
+            KeyCode::Char('n') if self.filtering() => {
+                self.jump_match(1, false);
+                return true;
+            }
+            KeyCode::Char('N') if self.filtering() => {
+                self.jump_match(-1, false);
+                return true;
+            }
+            KeyCode::Char('a') => Act::ToggleScope,
+            KeyCode::Char('=') => Act::ToggleCompare,
+            KeyCode::Char('v') => Act::RangeLog,
+            KeyCode::Char(' ') if Some(h) == self.data.head_id => {
+                self.toast("This commit is already checked out");
+                return true;
+            }
+            KeyCode::Char(' ') => confirm(format!("Checkout commit {}?", c.short), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(h, c.short.clone())),
+            KeyCode::Char('b') => Act::NewBranchForm(Some(h)),
+            KeyCode::Char('T') => Act::TagForm(h),
+            KeyCode::Char('C') => Act::CherryPick(vec![h]),
+            KeyCode::Char('R') => Act::Revert(vec![h]),
+            KeyCode::Char('r') => Act::Reword(h),
+            KeyCode::Char('s') => self.if_pushed(h, "Squash", Act::Squash(h, false)),
+            KeyCode::Char('F') => self.if_pushed(h, "Fixup", Act::Squash(h, true)),
+            KeyCode::Char('d') => confirm("Drop commit?", vec![format!("{} {} will be removed from the branch (undo brings it back).", c.short, c.summary)], "Drop", true, Act::Drop(h)),
+            KeyCode::Char('J') => self.if_pushed(h, "Move", Act::MoveCommit(h, 1)),
+            KeyCode::Char('K') => self.if_pushed(h, "Move", Act::MoveCommit(h, -1)),
+            KeyCode::Char('A') => Act::AmendInto(h),
+            KeyCode::Char('B') => Act::BisectStart(h),
+            KeyCode::Char('g') if Some(h) == self.data.head_id => {
+                self.toast("This is already HEAD");
+                return true;
+            }
+            KeyCode::Char('g') => Act::ResetForm(h),
+            KeyCode::Char('G') => {
+                self.move_in(Focus::Commits, isize::MAX / 2);
+                return true;
+            }
+            KeyCode::Char('i') if Some(h) == self.data.head_id => {
+                self.toast("Pick an older commit — the rebase starts after it");
+                return true;
+            }
+            KeyCode::Char('i') => Act::IRebase(h),
+            KeyCode::Char('y') => Act::Copy(h.to_string()),
+            KeyCode::Char('}') => {
+                self.move_in(Focus::Commits, 1);
+                return true;
+            }
+            KeyCode::Char('{') => {
+                self.move_in(Focus::Commits, -1);
+                return true;
+            }
+            _ => return false,
+        };
+        self.exec(act);
+        true
+    }
+
+    fn key_files(&mut self, k: &KeyEvent) -> bool {
+        match k.code {
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                // in the file tree Enter opens / closes a folder; on a file it goes to the content
+                let toggled = self.tree.as_mut().is_some_and(|t| t.ft.toggle(t.sel));
+                if !toggled && k.code == KeyCode::Enter {
+                    self.focus = Focus::Diff;
+                }
+            }
+            KeyCode::Char('t') => self.toggle_tree(),
+            KeyCode::Char('B') => self.open_blame(),
+            KeyCode::Char('H') => self.open_history(),
+            KeyCode::Char(']') => self.step_file(1),
+            KeyCode::Char('[') => self.step_file(-1),
+            KeyCode::Char('}') => self.move_in(Focus::Commits, 1),
+            KeyCode::Char('{') => self.move_in(Focus::Commits, -1),
+            KeyCode::Char('y') => {
+                if let Some(p) = self.log_file_path() {
+                    self.exec(Act::Copy(p));
+                }
+            }
+            KeyCode::Char('e') => {
+                if let Some(p) = self.log_file_path() {
+                    self.open_editor = Some((p, 1));
+                }
+            }
+            KeyCode::Esc if self.tree.is_some() => self.tree = None,
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_diff(&mut self, k: &KeyEvent) -> bool {
+        match k.code {
+            KeyCode::Enter => self.diff_enter(),
+            KeyCode::Char(']') => self.step_file(1),
+            KeyCode::Char('[') => self.step_file(-1),
+            KeyCode::Char('}') => self.move_in(Focus::Commits, 1),
+            KeyCode::Char('{') => self.move_in(Focus::Commits, -1),
+            KeyCode::Char('B') => self.open_blame(),
+            KeyCode::Char('H') => self.open_history(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_list(&mut self, side: Side, k: &KeyEvent) -> bool {
+        self.last_side = side;
+        let it = self.cur_item(side);
+        match k.code {
+            KeyCode::Enter => match &it {
+                Some(CItem::Dir { key, .. }) => self.toggle_dir(side, key),
+                Some(_) => self.focus = Focus::CDiff,
+                None => {}
+            },
+            KeyCode::Char('l') if matches!(&it, Some(CItem::Dir { closed: true, .. })) => {
+                if let Some(CItem::Dir { key, .. }) = &it {
+                    self.toggle_dir(side, key);
+                }
+            }
+            KeyCode::Char('h') if matches!(&it, Some(CItem::Dir { closed: false, .. })) => {
+                if let Some(CItem::Dir { key, .. }) = &it {
+                    self.toggle_dir(side, key);
+                }
+            }
+            KeyCode::Char(' ') => self.toggle_stage(side),
+            KeyCode::Char('a') => self.exec(if side.staged() { Act::UnstageAll } else { Act::StageAll }),
+            KeyCode::Char('v') => self.exec(Act::ChangesRange),
+            KeyCode::Esc if self.range_f.is_some() => self.range_f = None,
+            KeyCode::Char('d') if !side.staged() => {
+                let paths = self.range_paths(side);
+                if paths.is_empty() || paths.iter().all(|p| self.status.get(p).is_some_and(|e| e.conflict)) {
+                    return true;
+                }
+                let what = if paths.len() == 1 { paths[0].clone() } else { format!("{} files", paths.len()) };
+                self.exec(confirm("Discard changes?", vec![format!("Unstaged changes in {what} will be deleted permanently.")], "Discard", true, Act::Discard(paths)));
+            }
+            KeyCode::Char('i') if !side.staged() => match &it {
+                Some(CItem::File { entry, .. }) if self.status.entries[*entry].untracked => {
+                    let p = self.status.entries[*entry].path.clone();
+                    self.exec(Act::Ignore(p));
+                }
+                Some(CItem::Dir { path, files, .. }) if crate::changes::dir_status(&self.status, path, files, side).0 == '?' => {
+                    let p = format!("{path}/");
+                    self.exec(Act::Ignore(p));
+                }
+                _ => self.toast("Only untracked files / folders can be ignored"),
+            },
+            KeyCode::Char('e') => {
+                if let Some(CItem::File { entry, .. }) = &it {
+                    let p = self.status.entries[*entry].path.clone();
+                    self.open_editor = Some((p, 1));
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(it) = &it {
+                    let p = match it {
+                        CItem::Dir { path, .. } => format!("{path}/"),
+                        CItem::File { entry, .. } => self.status.entries[*entry].path.clone(),
+                    };
+                    self.exec(Act::Copy(p));
+                }
+            }
+            KeyCode::Char(']') => self.step_change_file(1),
+            KeyCode::Char('[') => self.step_change_file(-1),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_cdiff(&mut self, k: &KeyEvent) -> bool {
+        let file = self.cdiff_file();
+        if let Some((_, e)) = &file
+            && e.conflict
+        {
+            let p = e.path.clone();
+            use crate::changes::Choice;
+            match k.code {
+                KeyCode::Char('o') => self.pick_block(Some(Choice::Ours)),
+                KeyCode::Char('t') => self.pick_block(Some(Choice::Theirs)),
+                KeyCode::Char('b') => self.pick_block(Some(Choice::Both)),
+                KeyCode::Char('B') => self.pick_block(Some(Choice::BothTheirsFirst)),
+                KeyCode::Char('u') => self.pick_block(None),
+                KeyCode::Char(' ') => {
+                    let deleted = self.conflict_view(&p).is_some_and(|c| c.deleted_note.is_some());
+                    if deleted {
+                        self.popups.push(Popup::Menu(Menu::new(
+                            format!("{p} — deleted on one side"),
+                            vec![item("y", "Keep the file (git add)", Act::KeepDeleted(p.clone(), true)), danger("d", "Delete the file (git rm)", Act::KeepDeleted(p, false))],
+                        )));
+                    } else {
+                        self.mark_resolved(&p);
+                    }
+                }
+                KeyCode::Char('e') => self.open_editor = Some((p, 1)),
+                KeyCode::Enter => self.diff_enter(),
+                KeyCode::Esc => self.focus = self.last_side.focus(),
+                _ => return false,
+            }
+            return true;
+        }
+        if file.is_none() {
+            // a folder: stage / unstage it as a whole
+            match k.code {
+                KeyCode::Char(' ') => self.toggle_stage(self.last_side),
+                KeyCode::Enter => self.diff_enter(),
+                KeyCode::Esc => self.focus = self.last_side.focus(),
+                _ => return false,
+            }
+            return true;
+        }
+        match k.code {
+            KeyCode::Char(' ') => self.apply_lines(false, false),
+            KeyCode::Char('a') => self.apply_lines(true, false),
+            KeyCode::Char('v') => self.exec(Act::LineRange),
+            KeyCode::Char('d') => self.ask_discard_lines(),
+            KeyCode::Char('e') => {
+                let line = self.cdiff_line();
+                if let Some((_, e)) = file {
+                    self.open_editor = Some((e.path, line));
+                }
+            }
+            KeyCode::Char(']') => self.step_change_file(1),
+            KeyCode::Char('[') => self.step_change_file(-1),
+            KeyCode::Enter => self.diff_enter(),
+            KeyCode::Esc => {
+                if self.vstart.take().is_none() {
+                    self.focus = self.last_side.focus();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---------------------------------------------------------------- mouse
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let hit = self
+            .hits
+            .iter()
+            .rev()
+            .find(|(r, _)| m.column >= r.x && m.column < r.x + r.width && m.row >= r.y && m.row < r.y + r.height)
+            .map(|(_, h)| *h);
+        match m.kind {
+            MouseEventKind::Down(btn @ (MouseButton::Left | MouseButton::Right)) => {
+                let dbl = btn == MouseButton::Left && self.last_click.0.elapsed() < Duration::from_millis(400) && self.last_click.1 == m.column && self.last_click.2 == m.row;
+                self.last_click = (Instant::now(), m.column, m.row);
+                if self.blame.is_some() {
+                    self.blame = None;
+                    return;
+                }
+                if self.palette.is_some() {
+                    match hit {
+                        Some(Hit::PaletteRow(i)) => {
+                            let rows = self.palette_rows();
+                            if let Some(p) = &mut self.palette {
+                                p.sel = Some(i);
+                            }
+                            if let Some(r) = rows.get(i).cloned() {
+                                self.palette_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                                let _ = r;
+                            }
+                        }
+                        Some(Hit::Popup) => {}
+                        _ => self.palette = None,
+                    }
+                    return;
+                }
+                if !self.popups.is_empty() {
+                    match hit {
+                        Some(Hit::Button(ok)) => {
+                            let key = match (ok, self.popups.last()) {
+                                (true, Some(Popup::Form(_))) => KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                                (true, _) => KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                                (false, _) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                            };
+                            self.popup_key(key);
+                        }
+                        Some(Hit::MenuItem(i)) => {
+                            if let Some(Popup::Menu(mm)) = self.popups.last_mut() {
+                                mm.sel = i;
+                            }
+                            self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                        }
+                        Some(Hit::Popup) => {}
+                        _ => {
+                            if matches!(self.popups.last(), Some(Popup::Menu(_) | Popup::Info(_))) {
+                                self.popups.pop();
+                            }
+                        }
+                    }
+                    return;
+                }
+                let right = btn == MouseButton::Right;
+                match hit {
+                    Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
+                    Some(Hit::Panel(p)) => {
+                        self.focus = p;
+                        self.note_side();
+                        if dbl && matches!(p, Focus::Diff | Focus::CDiff) {
+                            self.set_zoom(if self.zoom > 0 { 0 } else { 1 });
+                        }
+                    }
+                    Some(Hit::Side(i)) => {
+                        self.focus = Focus::Refs;
+                        if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. })) && !right {
+                            self.toggle_side(i);
+                        } else {
+                            self.select_side(i);
+                            if dbl {
+                                self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            }
+                        }
+                    }
+                    Some(Hit::Commit(i)) => {
+                        self.focus = Focus::Commits;
+                        self.select_commit_idx(i);
+                        if dbl {
+                            self.focus = Focus::Files;
+                        }
+                    }
+                    Some(Hit::File(i)) => {
+                        self.focus = Focus::Files;
+                        if let Some(t) = &mut self.tree {
+                            t.sel = i;
+                            if !right {
+                                t.ft.toggle(i);
+                            }
+                        } else {
+                            self.file_sel = i;
+                            if dbl {
+                                self.focus = Focus::Diff;
+                            }
+                        }
+                        self.diff_off = 0;
+                    }
+                    Some(Hit::CItem(side, i)) => {
+                        self.focus = side.focus();
+                        self.select_item(side, i);
+                        if dbl {
+                            match self.cur_item(side) {
+                                Some(CItem::Dir { key, .. }) => self.toggle_dir(side, &key),
+                                Some(_) => self.toggle_stage(side),
+                                None => {}
+                            }
+                        }
+                    }
+                    Some(Hit::CLine(i)) => {
+                        self.focus = Focus::CDiff;
+                        self.dcur = i;
+                        if dbl {
+                            self.vstart = None;
+                            self.apply_lines(false, false);
+                        }
+                    }
+                    Some(Hit::Block(i)) => {
+                        self.focus = Focus::CDiff;
+                        if let Some(c) = &mut self.conflict {
+                            c.cur = i;
+                        }
+                    }
+                    _ => {}
+                }
+                if right && hit.is_some() {
+                    self.open_menu();
+                }
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let d = if m.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+                if let Some(b) = &mut self.blame {
+                    b.off = (b.off as isize + d).clamp(0, b.lines.len().saturating_sub(1) as isize) as usize;
+                    return;
+                }
+                if let Some(Popup::Info(i)) = self.popups.last_mut() {
+                    i.off = (i.off as isize + d).max(0) as usize;
+                    return;
+                }
+                if !self.popups.is_empty() || self.palette.is_some() {
+                    return;
+                }
+                let target = match hit {
+                    Some(Hit::Panel(p)) => p,
+                    Some(Hit::Side(_)) => Focus::Refs,
+                    Some(Hit::Commit(_)) => Focus::Commits,
+                    Some(Hit::File(_)) => Focus::Files,
+                    Some(Hit::CItem(s, _)) => s.focus(),
+                    Some(Hit::CLine(_) | Hit::Block(_)) => Focus::CDiff,
+                    _ => return,
+                };
+                self.scroll_view(target, d);
+            }
+            _ => {}
+        }
+    }
+
+
+    /// Snapshot testing: wait until background jobs are done (and handle their results).
+    pub fn wait_jobs(&mut self, max: Duration) {
+        let end = Instant::now() + max;
+        while !self.job_after.is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+            self.drain_background();
+        }
+        self.drain_loader();
+    }
+}
+
+/// Build the folder tree for ref names (`feature/x` → folder `feature/`).
+fn tree_items(names: &[(String, usize)], prefix: &str, depth: u16, keyp: &str, collapsed: &HashSet<String>, out: &mut Vec<SideItem>) {
+    let pri = |n: &str| match n {
+        "main" | "master" => 0,
+        "develop" | "dev" => 1,
+        _ => 2,
+    };
+    let mut leaves: Vec<(String, usize)> = Vec::new();
+    let mut groups: std::collections::BTreeMap<String, Vec<(String, usize)>> = Default::default();
+    for (n, i) in names {
+        match n.split_once('/') {
+            Some((g, rest)) => groups.entry(g.to_string()).or_default().push((rest.to_string(), *i)),
+            None => leaves.push((n.clone(), *i)),
+        }
+    }
+    leaves.sort_by(|a, b| pri(&a.0).cmp(&pri(&b.0)).then_with(|| natural_cmp(&a.0, &b.0)));
+    for (label, idx) in leaves {
+        out.push(SideItem::Ref { idx, depth, label });
+    }
+    for (g, sub) in groups {
+        let key = format!("{keyp}{prefix}{g}");
+        let closed = collapsed.contains(&key);
+        out.push(SideItem::Folder { key, label: format!("{g}/"), depth, closed });
+        if !closed {
+            tree_items(&sub, &format!("{prefix}{g}/"), depth + 1, keyp, collapsed, out);
+        }
+    }
+}

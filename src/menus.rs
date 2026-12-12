@@ -1,0 +1,1917 @@
+//! Executing actions, popup keys, the `:` command bar, the `x` menus and the help page.
+
+use gix::ObjectId;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::app::{App, Focus, Search, SearchMode, SideItem, View};
+use crate::changes::{CItem, Side};
+use crate::git;
+use crate::palette::{self, Cmd, Row};
+use crate::popup::*;
+use crate::repo::RefKind;
+use crate::sys;
+
+pub struct PaletteState {
+    pub input: TextInput,
+    pub sel: Option<usize>,
+    /// Input before Tab started cycling through candidates.
+    pub base: Option<String>,
+    pub off: usize,
+}
+
+/// The selected sidebar ref: (name, kind).
+pub type SelRef = (String, RefKind);
+
+impl App {
+    // ---------------------------------------------------------------- context
+
+    /// The commit the user is pointing at in the Log view.
+    pub fn sel_commit(&self) -> Option<ObjectId> {
+        if self.view != View::Log || self.stash_commit.is_some() {
+            return None;
+        }
+        self.data.commits.get(self.sel).map(|c| c.id)
+    }
+
+    pub fn sel_ref(&self) -> Option<SelRef> {
+        if self.focus != Focus::Refs {
+            return None;
+        }
+        match self.side.get(self.side_sel)? {
+            SideItem::Ref { idx, .. } => self.data.refs.get(*idx).map(|r| (r.name.clone(), r.kind)),
+            _ => None,
+        }
+    }
+
+    fn branch_names(&self, kinds: &[RefKind]) -> Vec<(String, String)> {
+        let cur = self.data.head_branch.clone().unwrap_or_default();
+        self.data
+            .refs
+            .iter()
+            .filter(|r| kinds.contains(&r.kind))
+            .map(|r| {
+                let d = match r.kind {
+                    RefKind::Local if r.name == cur => "current branch",
+                    RefKind::Local => "branch",
+                    RefKind::Remote => "remote branch",
+                    RefKind::Tag => "tag",
+                };
+                (r.name.clone(), d.to_string())
+            })
+            .collect()
+    }
+
+    // ---------------------------------------------------------------- exec
+
+    pub fn exec(&mut self, act: Act) {
+        match act {
+            Act::None => {}
+            Act::Confirm(c) => self.popups.push(Popup::Confirm(*c)),
+            Act::Key(code) => self.on_key(KeyEvent::new(code, KeyModifiers::NONE)),
+            Act::ViewLog => {
+                self.view = View::Log;
+                self.focus = Focus::Commits;
+            }
+            Act::ViewChanges => {
+                self.view = View::Changes;
+                self.refresh_status();
+                self.focus = if self.status.conflicts() > 0 { Focus::CDiff } else { Focus::Unstaged };
+                if self.status.conflicts() > 0 {
+                    self.goto_conflicts();
+                }
+            }
+            Act::Zoom(z) => self.set_zoom(z),
+            Act::SetSplit(b) => self.split = b,
+            Act::ToggleWs => {
+                self.ignore_ws = !self.ignore_ws;
+                self.toast(if self.ignore_ws { "Diff: ignoring whitespace" } else { "Diff: showing whitespace" });
+            }
+            Act::ToggleSidebar => {
+                self.sidebar_visible = !self.sidebar_visible;
+                if !self.sidebar_visible && self.focus == Focus::Refs {
+                    self.focus = if self.view == View::Log { Focus::Commits } else { Focus::Unstaged };
+                }
+            }
+            Act::ToggleCmdLog => self.show_cmd_log = !self.show_cmd_log,
+            Act::ToggleScope => {
+                self.scope_all = !self.scope_all;
+                self.toast(if self.scope_all { "Showing all branches" } else { "Current branch only" });
+                self.reload();
+            }
+            Act::ToggleChangesTree => {
+                self.ch_tree = !self.ch_tree;
+                self.ch_ver += 1;
+                self.toast(if self.ch_tree { "Changes: tree view" } else { "Changes: flat list" });
+            }
+            Act::Help => self.popups.push(Popup::Info(help())),
+            Act::Quit => self.quit = true,
+            Act::Palette => self.open_palette(),
+            Act::Search(q) => {
+                self.view = View::Log;
+                self.focus = Focus::Commits;
+                self.search = Some(Search { q, typing: true, mode: SearchMode::Text, content_hits: None });
+                self.finish_search();
+            }
+            Act::Grep(q) => {
+                self.view = View::Log;
+                self.focus = Focus::Commits;
+                self.search = Some(Search { q, typing: true, mode: SearchMode::Content, content_hits: None });
+                self.finish_search();
+            }
+            Act::CompareWith(name) => {
+                let target = self.data.refs.iter().find(|r| r.name == name).map(|r| r.target);
+                let head = self.data.head_id.and_then(|h| self.data.index.get(&h).copied());
+                match (target.and_then(|t| self.data.index.get(&t).copied()), head) {
+                    (Some(t), Some(h)) => {
+                        self.view = View::Log;
+                        self.compare_a = Some(h);
+                        self.select_commit_idx(t);
+                        self.focus = Focus::Files;
+                        self.toast(format!("Compare {} → {name}", self.head_name()));
+                    }
+                    _ => self.toast("That ref is older than the loaded history"),
+                }
+            }
+            Act::ToggleCompare => {
+                if self.compare_a.take().is_none() {
+                    self.compare_a = Some(self.sel);
+                    self.toast("A marked — now pick commit B");
+                } else {
+                    self.toast("Exited compare");
+                }
+            }
+            Act::RangeLog => {
+                self.range_log = if self.range_log.is_some() { None } else { Some(self.sel) };
+            }
+            Act::FileTree => self.toggle_tree(),
+            Act::Blame => self.open_blame(),
+            Act::History => self.open_history(),
+            Act::OpenEditor(p, l) => self.open_editor = Some((p, l)),
+            // ---- remote
+            Act::Fetch => self.fetch(),
+            Act::Pull { rebase } => self.pull(rebase, None),
+            Act::PullThenPush { rebase, branch, tags } => self.pull(rebase, Some((branch, false, tags))),
+            Act::PullForm => self.pull_form(),
+            Act::Push { branch, force, tags } => match branch.or_else(|| self.data.head_branch.clone()) {
+                Some(b) => self.push_branch(&b, force, tags, false),
+                None => self.toast("Detached HEAD — check out a branch first"),
+            },
+            Act::PushForm(b) => self.push_form(b),
+            Act::OpenPr(b) => self.open_pr(b),
+            Act::OpenCommitWeb(id) => match self.forge.clone() {
+                Some(f) => self.open_url(&f.commit_url(&id.to_string())),
+                None => self.toast("No GitHub / GitLab / Gitea / Bitbucket remote"),
+            },
+            // ---- refs
+            Act::Checkout(n) => self.checkout(&n),
+            Act::CheckoutCommit(id, label) => self.checkout_commit(id, &label),
+            Act::StashAndCheckout(n) => self.stash_and_checkout(&n),
+            Act::NewBranchForm(at) => self.new_branch_form(at),
+            Act::RenameBranchForm(n) => {
+                let f = Form::new(format!("Rename branch {n}"), vec![text("v", "New name", &n, "")], "Rename", FormKind::RenameBranch { old: n });
+                self.popups.push(Popup::Form(f));
+            }
+            Act::DeleteBranch(n) => {
+                if self.data.head_branch.as_deref() == Some(n.as_str()) {
+                    return self.toast("Can't delete the checked-out branch");
+                }
+                self.delete_branch(&n, false)
+            }
+            Act::ForceDeleteBranch(n) => self.delete_branch(&n, true),
+            Act::DeleteRemoteBranch(n) => {
+                let (remote, b) = n.split_once('/').map(|(r, b)| (r.to_string(), b.to_string())).unwrap_or(("origin".into(), n.clone()));
+                self.spawn_job(vec!["push".into(), remote, "--delete".into(), b], "deleting remote branch…", crate::ops::After::Simple { ok_msg: format!("Deleted {n}") });
+            }
+            Act::TagForm(at) => {
+                let mut f = Form::new(
+                    format!("New tag at {}", at.to_hex_with_len(7)),
+                    vec![text("n", "Tag name", "", "v0.3.0"), text("m", "Message (empty = lightweight tag)", "", ""), check("p", "Push tag to origin", false, "")],
+                    "Create",
+                    FormKind::Tag { at },
+                );
+                f.width = 64;
+                self.popups.push(Popup::Form(f));
+            }
+            Act::DeleteTag(n) => {
+                if self.git_logged(&["tag", "-d", &n]).is_some() {
+                    self.toast(format!("Deleted tag {n}"));
+                }
+                self.reload();
+            }
+            Act::PushTag(n) => self.spawn_job(vec!["push".into(), "origin".into(), n.clone()], "pushing tag…", crate::ops::After::Simple { ok_msg: format!("Pushed tag {n}") }),
+            Act::MergeForm(pre) => self.merge_form(pre),
+            Act::RebaseForm(pre) => self.rebase_form(pre),
+            Act::RebaseOnto(n) => self.rebase_onto(&n),
+            Act::IRebase(base) => self.open_irebase(base),
+            Act::OpMenu => self.op_menu(),
+            Act::OpContinue => self.op_cmd("--continue"),
+            Act::OpSkip => self.op_cmd("--skip"),
+            Act::OpAbort => self.op_cmd("--abort"),
+            // ---- commits
+            Act::Reword(id) => {
+                let (s, b) = self.data.index.get(&id).and_then(|&i| self.data.commits.get(i)).map(|c| (c.summary.clone(), c.body.clone())).unwrap_or_default();
+                let f = Form::new(format!("Edit message · {}", id.to_hex_with_len(7)), vec![text("s", "Commit message", &s, ""), area("d", "Description", &b)], "Save", FormKind::Reword { id });
+                self.popups.push(Popup::Form(f));
+            }
+            Act::Squash(id, fixup) => self.do_squash(id, fixup),
+            Act::Drop(id) => self.do_drop(id),
+            Act::MoveCommit(id, d) => self.do_move(id, d),
+            Act::AmendInto(id) => self.do_amend_into(id),
+            Act::CherryPick(ids) => self.cherry_pick(ids),
+            Act::Revert(ids) => self.revert(ids),
+            Act::ResetForm(id) => {
+                let c = self.data.index.get(&id).and_then(|&i| self.data.commits.get(i)).map(|c| c.summary.clone()).unwrap_or_default();
+                let mut f = Form::new(
+                    format!("Reset {} to {}", self.head_name(), id.to_hex_with_len(7)),
+                    vec![radio(
+                        "m",
+                        "Mode",
+                        vec![
+                            ("soft".into(), "Soft".into(), "keep changes, staged".into()),
+                            ("mixed".into(), "Mixed".into(), "keep changes, unstaged (default)".into()),
+                            ("hard".into(), "Hard".into(), "WIPE uncommitted changes — they can't be brought back".into()),
+                        ],
+                        1,
+                    )],
+                    "Reset",
+                    FormKind::Reset { id },
+                );
+                f.desc = vec![c];
+                self.popups.push(Popup::Form(f));
+            }
+            Act::Reset(id, m) => self.reset(id, &m),
+            Act::BisectStart(id) => self.bisect_start(id),
+            Act::BisectMark(good) => self.bisect_mark(good),
+            Act::BisectReset => {
+                if self.git_logged(&["bisect", "reset"]).is_some() {
+                    self.toast("Exited bisect — HEAD is back where it was");
+                }
+                self.reload();
+                self.select_head();
+            }
+            Act::Copy(t) => {
+                let ok = sys::copy(&t);
+                self.toast(if ok { format!("Copied: {}", t.chars().take(60).collect::<String>()) } else { "Couldn't reach the clipboard".to_string() });
+            }
+            Act::RestoreFile(p, id) => {
+                if self.git_logged(&["checkout", &id.to_string(), "--", &p]).is_some() {
+                    self.toast(format!("Restored {p} from {}", id.to_hex_with_len(7)));
+                }
+                self.refresh_status();
+            }
+            // ---- changes
+            Act::Stage(p) => self.stage_paths(&p),
+            Act::Unstage(p) => self.unstage_paths(&p),
+            Act::StageAll => {
+                if self.git_logged(&["add", "-A"]).is_some() {
+                    self.toast("Staged everything");
+                }
+                self.refresh_status();
+            }
+            Act::UnstageAll => {
+                let ok = if self.data.head_id.is_some() { self.git_logged(&["reset", "-q"]) } else { self.git_logged(&["rm", "--cached", "-r", "-q", "."]) };
+                if ok.is_some() {
+                    self.toast("Unstaged everything");
+                }
+                self.refresh_status();
+            }
+            Act::Discard(p) => self.discard_paths(&p),
+            Act::DiscardMenu => self.discard_menu(),
+            Act::DiscardAllUnstaged => {
+                self.git_logged(&["checkout", "--", "."]);
+                self.toast("Discarded all unstaged changes to tracked files");
+                self.refresh_status();
+            }
+            Act::DiscardUntracked => {
+                self.git_logged(&["clean", "-f", "-d", "-q"]);
+                self.toast("Deleted untracked files");
+                self.refresh_status();
+            }
+            Act::DiscardEverything => {
+                self.git_logged(&["reset", "--hard", "-q"]);
+                self.git_logged(&["clean", "-f", "-d", "-q"]);
+                self.toast("Working tree is clean");
+                self.refresh_status();
+            }
+            Act::Ignore(p) => self.ignore_path(&p),
+            Act::CommitForm(amend) => self.open_commit(amend),
+            Act::CommitStageAll(amend) => {
+                self.git_logged(&["add", "-A"]);
+                self.refresh_status();
+                self.open_commit(amend);
+            }
+            Act::QuickCommit(m) => {
+                self.refresh_status();
+                if self.status.staged().next().is_none() && self.status.op.is_none() {
+                    if self.status.entries.is_empty() {
+                        return self.toast("Nothing to commit");
+                    }
+                    return self.exec(confirm("Nothing staged", vec!["Stage everything and commit?".into()], "Stage all", false, Act::QuickCommitAll(m)));
+                }
+                self.commit(&m, "", false, false);
+            }
+            Act::StageLines => self.apply_lines(false, false),
+            Act::StageHunk => self.apply_lines(true, false),
+            Act::DiscardLines => self.apply_lines(false, true),
+            Act::LineRange => self.vstart = if self.vstart.is_some() { None } else { Some(self.dcur) },
+            Act::ChangesRange => {
+                let side = self.last_side;
+                let cur = self.cur_item(side);
+                self.range_f = match (&self.range_f, cur) {
+                    (Some((s, _)), _) if *s == side => None,
+                    (_, Some(it)) => Some((side, it.key().to_string())),
+                    _ => None,
+                };
+            }
+            Act::StashForm => self.stash_form(),
+            Act::StashPush { msg, untracked, keep_index, staged } => self.stash_push(&msg, untracked, keep_index, staged),
+            Act::StashFiles(p) => self.stash_files(&p),
+            Act::StashApply(i, pop) => self.stash_apply(i, pop),
+            Act::StashDrop(i) => {
+                if self.git_logged(&["stash", "drop", &format!("stash@{{{i}}}")]).is_some() {
+                    self.toast("Stash dropped");
+                }
+                self.stash_commit = None;
+                self.reload();
+            }
+            Act::StashRenameForm(i) => {
+                let m = self.stashes.get(i).map(|s| s.msg.clone()).unwrap_or_default();
+                let f = Form::new(format!("Rename stash@{{{i}}}"), vec![text("m", "Message", &m, "")], "Rename", FormKind::StashRename { index: i });
+                self.popups.push(Popup::Form(f));
+            }
+            Act::StashView(i) => self.view_stash(i),
+            Act::Resolve(p, ours) => self.resolve_whole(&p, ours),
+            Act::MarkResolved(p) => self.mark_resolved(&p),
+            Act::KeepDeleted(p, keep) => self.keep_deleted(&p, keep),
+            // ---- repo
+            Act::Undo => self.do_undo(),
+            Act::Redo => self.do_redo(),
+            Act::Reflog => self.reflog_info(),
+            Act::RecentRepos => self.recent_menu(),
+            Act::OpenRepo(p) => self.switch_repo(p),
+            Act::WorktreeForm => self.worktree_form(),
+            Act::WorktreeOpen(p) => self.switch_repo(p),
+            Act::WorktreeRemove(p, force) => {
+                let ps = p.display().to_string();
+                let out = if force { self.git_out(&["worktree", "remove", "--force", &ps]) } else { self.git_out(&["worktree", "remove", &ps]) };
+                if out.ok {
+                    self.toast(format!("Removed worktree {ps}"));
+                } else if out.text().contains("modified or untracked") || out.text().contains("--force") {
+                    self.exec(confirm("Worktree has changes", vec![format!("{ps} has uncommitted changes."), "Remove it anyway (they are lost)?".into()], "Remove", true, Act::WorktreeRemove(p, true)));
+                } else {
+                    self.toast(out.error_line());
+                }
+                self.reload();
+            }
+            Act::SubUpdate(p) => {
+                let mut args: Vec<String> = vec!["submodule".into(), "update".into(), "--init".into(), "--recursive".into()];
+                if let Some(p) = p {
+                    args.push("--".into());
+                    args.push(p);
+                }
+                self.spawn_job(args, "updating submodules…", crate::ops::After::SubUpdate);
+            }
+            Act::SubAddForm => {
+                let f = Form::new("Add submodule", vec![text("u", "Repository URL", "", "https://github.com/owner/repo.git"), text("p", "Put in folder", "", "vendor/repo")], "Add", FormKind::SubmoduleAdd);
+                self.popups.push(Popup::Form(f));
+            }
+            Act::SubRemove(p) => {
+                if self.git_logged(&["rm", "-f", "--", &p]).is_some() {
+                    // also forget it locally, so it can be added again
+                    self.git_out(&["config", "--remove-section", &format!("submodule.{p}")]);
+                    let _ = std::fs::remove_dir_all(self.data.git_dir.join("modules").join(&p));
+                    self.toast(format!("Removed submodule {p} — commit to finish"));
+                }
+                self.reload();
+            }
+            Act::DeleteRemoteTag(n) => self.spawn_job(vec!["push".into(), "origin".into(), "--delete".into(), format!("refs/tags/{n}")], "deleting remote tag…", crate::ops::After::Simple { ok_msg: format!("Deleted tag {n} on origin") }),
+            Act::QuickCommitAll(m) => {
+                self.git_logged(&["add", "-A"]);
+                self.refresh_status();
+                self.commit(&m, "", false, false);
+            }
+            Act::SubOpen(p) => {
+                let full = self.data.workdir.join(&p);
+                self.switch_repo(full);
+            }
+        }
+    }
+
+    fn view_stash(&mut self, i: usize) {
+        let Some(st) = self.stashes.get(i).cloned() else { return };
+        let fmt = "--format=%H%x00%P%x00%an%x00%ae%x00%ct%x00%s%x00%b";
+        let Ok(s) = git::ok(&self.data.workdir, &["log", "-1", fmt, &st.id.to_string()]) else { return };
+        let f: Vec<&str> = s.splitn(7, '\0').collect();
+        if f.len() < 7 {
+            return;
+        }
+        let all: Vec<ObjectId> = f[1].split_whitespace().filter_map(|p| ObjectId::from_hex(p.as_bytes()).ok()).collect();
+        // `stash -u` keeps untracked files in a third parent
+        self.stash_untracked = all.get(2).copied();
+        let parents: Vec<ObjectId> = all.into_iter().take(1).collect();
+        self.stash_commit = Some(crate::repo::CommitInfo {
+            id: st.id,
+            short: format!("stash@{{{i}}}"),
+            parents,
+            summary: st.msg.clone(),
+            body: f[6].trim().to_string(),
+            author: f[2].into(),
+            email: f[3].into(),
+            time: f[4].trim().parse().unwrap_or(0),
+            tz: 0,
+        });
+        self.view = View::Log;
+        self.focus = Focus::Files;
+        self.file_sel = 0;
+        self.diff_off = 0;
+    }
+
+    // ---------------------------------------------------------------- forms
+
+    pub fn new_branch_form(&mut self, at: Option<ObjectId>) {
+        let at = at.or_else(|| self.sel_commit()).or(self.data.head_id);
+        let label = at.map(|a| a.to_hex_with_len(7).to_string()).unwrap_or_else(|| "HEAD".into());
+        let mut f = Form::new(format!("New branch at {label}"), vec![text("n", "Branch name", "", "feature/login"), check("c", "Switch to it", true, "")], "Create", FormKind::NewBranch { at });
+        f.width = 60;
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn ref_options(&self, pre: Option<String>, tags: bool) -> (Vec<(String, String, String)>, usize) {
+        let mut kinds = vec![RefKind::Local, RefKind::Remote];
+        if tags {
+            kinds.push(RefKind::Tag);
+        }
+        let cur = self.data.head_branch.clone().unwrap_or_default();
+        let mut opts: Vec<(String, String, String)> = self.branch_names(&kinds).into_iter().filter(|(n, _)| *n != cur).map(|(n, d)| (n.clone(), n, d)).collect();
+        if let Some(p) = &pre
+            && !opts.iter().any(|o| o.0 == *p)
+        {
+            opts.insert(0, (p.clone(), p.chars().take(12).collect(), "commit".into()));
+        }
+        let sel = pre
+            .as_ref()
+            .and_then(|p| opts.iter().position(|o| o.0 == *p))
+            .or_else(|| opts.iter().position(|o| o.0 == "main" || o.0 == "master"))
+            .unwrap_or(0);
+        (opts, sel)
+    }
+
+    fn merge_form(&mut self, pre: Option<String>) {
+        let (opts, sel) = self.ref_options(pre, false);
+        if opts.is_empty() {
+            return self.toast("No other branch to merge");
+        }
+        let mut f = Form::new(
+            format!("Merge into {}", self.head_name()),
+            vec![
+                radio("b", "Merge branch", opts, sel),
+                radio(
+                    "m",
+                    "Merge mode",
+                    vec![
+                        ("ff".into(), "Fast-forward if possible".into(), "git default".into()),
+                        ("noff".into(), "Always create a merge commit".into(), "--no-ff".into()),
+                        ("squash".into(), "Squash".into(), "--squash, combine into 1 commit".into()),
+                    ],
+                    0,
+                ),
+            ],
+            "Merge",
+            FormKind::Merge,
+        );
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn rebase_form(&mut self, pre: Option<String>) {
+        if self.data.head_branch.is_none() {
+            return self.toast("Check out a branch before rebasing");
+        }
+        let (opts, sel) = self.ref_options(pre, false);
+        if opts.is_empty() {
+            return self.toast("No other branch to rebase onto");
+        }
+        let mut f = Form::new(
+            format!("Rebase {}", self.head_name()),
+            vec![radio("o", "Rebase onto", opts, sel), check("i", "Interactive (pick / squash / reword / drop…)", false, "")],
+            "Continue",
+            FormKind::Rebase,
+        );
+        f.desc = vec!["Replays your commits on top of the target (rewrites history).".into(), "If the branch was pushed, push with force-with-lease afterwards.".into()];
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn pull_form(&mut self) {
+        let Some(b) = self.data.head_branch.clone() else { return self.toast("Detached HEAD — check out a branch first") };
+        let f = Form::new(format!("Pull into {b}"), vec![check("rb", "Rebase instead of merge", false, "--rebase"), note("Local changes are stashed and re-applied automatically (--autostash).")], "Pull", FormKind::Pull);
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn push_form(&mut self, pre: Option<String>) {
+        let cur = pre.or_else(|| self.data.head_branch.clone());
+        let opts: Vec<(String, String, String)> = self
+            .data
+            .refs
+            .iter()
+            .filter(|r| r.kind == RefKind::Local)
+            .map(|r| {
+                let d = match self.data.ahead_behind(&r.name) {
+                    None if !self.data.has_upstream(&r.name) => "(no upstream yet → -u)".to_string(),
+                    Some((a, b)) => format!("↑{a} ↓{b}"),
+                    None => String::new(),
+                };
+                (r.name.clone(), r.name.clone(), d)
+            })
+            .collect();
+        if opts.is_empty() {
+            return self.toast("No local branch");
+        }
+        let sel = cur.and_then(|c| opts.iter().position(|o| o.0 == c)).unwrap_or(0);
+        let mut f = Form::new(
+            "Push",
+            vec![radio("b", "Local branch → remote", opts, sel), check("f", "Force with lease", false, "--force-with-lease (after a rebase)"), check("t", "Push tags too", false, "--tags")],
+            "Push",
+            FormKind::Push,
+        );
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn stash_form(&mut self) {
+        if self.status.entries.is_empty() {
+            return self.toast("No changes to stash");
+        }
+        let mut f = Form::new(
+            "Stash changes",
+            vec![
+                text("m", "Message", "", &format!("WIP on {}", self.head_name())),
+                check("u", "Include untracked files", true, "-u"),
+                check("k", "Keep staged changes", false, "--keep-index"),
+                check("st", "Stash staged changes only", false, "--staged"),
+            ],
+            "Stash",
+            FormKind::Stash,
+        );
+        f.desc = vec!["Put changes aside to do something else (switch branch, pull…).".into()];
+        self.popups.push(Popup::Form(f));
+    }
+
+    fn worktree_form(&mut self) {
+        let repo = self.data.workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into());
+        let f = Form::new(
+            "New worktree",
+            vec![
+                text("b", "Branch (existing, or a new name)", "", "feature/x"),
+                text("p", "Folder", "", &format!("../{repo}-<branch>")),
+                note("A worktree is a second folder with another branch checked out — no stash needed."),
+            ],
+            "Create",
+            FormKind::WorktreeNew,
+        );
+        self.popups.push(Popup::Form(f));
+    }
+
+    pub fn submit_form(&mut self, f: Form) {
+        let reopen = |a: &mut App, f: Form, msg: &str| {
+            a.toast(msg.to_string());
+            a.popups.push(Popup::Form(f));
+        };
+        match f.kind.clone() {
+            FormKind::Commit { amend } => {
+                let s = f.get("s");
+                if s.trim().is_empty() {
+                    return reopen(self, f, "Enter a commit message");
+                }
+                self.commit(&s, &f.get("d"), amend, f.flag("p"));
+            }
+            FormKind::NewBranch { at } => {
+                let n = f.get("n").trim().to_string();
+                if n.is_empty() || !git::run(&self.data.workdir, &["check-ref-format", "--branch", &n]).ok {
+                    return reopen(self, f, "Not a valid branch name");
+                }
+                if self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == n) {
+                    return reopen(self, f, "That branch already exists");
+                }
+                let at_s = at.map(|a| a.to_string());
+                let switch = f.flag("c");
+                let mut failed: Option<String> = None;
+                self.undoable(&format!("new branch {n}"), |a| {
+                    let mut args = if switch { vec!["checkout", "-b", &n] } else { vec!["branch", &n] };
+                    if let Some(x) = &at_s {
+                        args.push(x);
+                    }
+                    let out = a.git_out(&args);
+                    if out.ok {
+                        a.toast(format!("Created {n}{}", if switch { " and switched to it" } else { "" }));
+                    } else {
+                        failed = Some(out.error_line());
+                    }
+                });
+                if let Some(e) = failed {
+                    // e.g. "feature" exists and "feature/x" can't (or the other way round)
+                    return reopen(self, f, &e);
+                }
+                self.reload();
+                if switch {
+                    self.select_head();
+                }
+            }
+            FormKind::RenameBranch { old } => {
+                let n = f.get("v").trim().to_string();
+                if n.is_empty() || n == old {
+                    return;
+                }
+                if !git::run(&self.data.workdir, &["check-ref-format", "--branch", &n]).ok {
+                    return reopen(self, f, "Not a valid branch name");
+                }
+                self.undoable("rename branch", |a| {
+                    if a.git_logged(&["branch", "-m", &old, &n]).is_some() {
+                        a.toast(format!("Renamed {old} → {n}"));
+                    }
+                });
+                self.reload();
+            }
+            FormKind::Tag { at } => {
+                let n = f.get("n").trim().to_string();
+                if n.is_empty() || !git::run(&self.data.workdir, &["check-ref-format", &format!("refs/tags/{n}")]).ok {
+                    return reopen(self, f, "Not a valid tag name");
+                }
+                if self.data.refs.iter().any(|r| r.kind == RefKind::Tag && r.name == n) {
+                    return reopen(self, f, "That tag already exists");
+                }
+                let m = f.get("m");
+                let ats = at.to_string();
+                let ok = if m.trim().is_empty() { self.git_logged(&["tag", &n, &ats]) } else { self.git_logged(&["tag", "-a", &n, "-m", &m, &ats]) };
+                if ok.is_some() {
+                    self.toast(format!("Created tag {n}"));
+                    if f.flag("p") {
+                        self.exec(Act::PushTag(n));
+                    }
+                }
+                self.reload();
+            }
+            FormKind::Merge => {
+                let mode = match f.get("m").as_str() {
+                    "noff" => MergeMode::NoFf,
+                    "squash" => MergeMode::Squash,
+                    _ => MergeMode::FastForward,
+                };
+                self.merge(&f.get("b"), mode);
+            }
+            FormKind::Rebase => {
+                let o = f.get("o");
+                if f.flag("i") {
+                    let id = git::ok(&self.data.workdir, &["rev-parse", &o]).ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok());
+                    match id {
+                        Some(id) => self.open_irebase(id),
+                        None => self.toast("Unknown target"),
+                    }
+                } else {
+                    self.rebase_onto(&o);
+                }
+            }
+            FormKind::Reset { id } => self.reset(id, &f.get("m")),
+            FormKind::Reword { id } => {
+                let s = f.get("s");
+                if s.trim().is_empty() {
+                    return reopen(self, f, "The message can't be empty");
+                }
+                let d = f.get("d");
+                let msg = if d.trim().is_empty() { s.trim().to_string() } else { format!("{}\n\n{}", s.trim(), d.trim()) };
+                self.do_reword(id, msg);
+            }
+            FormKind::Stash => {
+                if f.flag("k") && f.flag("st") {
+                    return reopen(self, f, "Pick either \"keep staged\" or \"staged only\"");
+                }
+                self.stash_push(&f.get("m"), f.flag("u"), f.flag("k"), f.flag("st"))
+            }
+            FormKind::StashRename { index } => self.stash_rename(index, &f.get("m")),
+            FormKind::Pull => self.pull(f.flag("rb"), None),
+            FormKind::Push => self.push_branch(&f.get("b"), f.flag("f"), f.flag("t"), false),
+            FormKind::WorktreeNew => {
+                let b = f.get("b").trim().to_string();
+                if b.is_empty() {
+                    return reopen(self, f, "Enter a branch name");
+                }
+                let mut p = f.get("p").trim().to_string();
+                if p.is_empty() {
+                    let repo = self.data.workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                    p = format!("../{repo}-{}", b.replace('/', "-"));
+                }
+                let exists = self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == b);
+                // a remote branch: "origin/x" typed, or only origin/x exists → tracking branch x
+                let remote = self
+                    .data
+                    .refs
+                    .iter()
+                    .find(|r| r.kind == RefKind::Remote && (r.name == b || r.name.split_once('/').is_some_and(|(_, n)| n == b)))
+                    .map(|r| r.name.clone());
+                let ok = if exists {
+                    self.git_logged(&["worktree", "add", &p, &b])
+                } else if let Some(rb) = remote {
+                    let local = if rb == b { rb.split_once('/').map(|(_, n)| n.to_string()).unwrap_or(b.clone()) } else { b.clone() };
+                    if self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == local) {
+                        self.git_logged(&["worktree", "add", &p, &local])
+                    } else {
+                        self.git_logged(&["worktree", "add", "--track", "-b", &local, &p, &rb])
+                    }
+                } else {
+                    self.git_logged(&["worktree", "add", "-b", &b, &p])
+                };
+                if ok.is_some() {
+                    self.toast(format!("Created worktree {p} — open it from WORKTREES in the sidebar"));
+                }
+                self.reload();
+            }
+            FormKind::SubmoduleAdd => {
+                let (u, p) = (f.get("u").trim().to_string(), f.get("p").trim().to_string());
+                if u.is_empty() {
+                    return reopen(self, f, "Enter the repository URL");
+                }
+                // a local path / file:// URL needs file transport allowed (git blocks it by default)
+                let local = u.starts_with("file:") || u.starts_with('/') || u.starts_with('.') || u.starts_with('~') || u.as_bytes().get(1) == Some(&b':');
+                let mut args: Vec<String> = if local { vec!["-c".into(), "protocol.file.allow=always".into()] } else { vec![] };
+                args.extend(["submodule".to_string(), "add".into(), u]);
+                if !p.is_empty() {
+                    args.push(p);
+                }
+                self.spawn_job(args, "adding submodule…", crate::ops::After::Simple { ok_msg: "Submodule added — commit to finish".into() });
+            }
+            FormKind::IRebaseReword { index } => {
+                let d = f.get("d");
+                let m = if d.trim().is_empty() { f.get("m") } else { format!("{}\n\n{}", f.get("m").trim(), d.trim_end()) };
+                if let Some(Popup::IRebase(ir)) = self.popups.iter_mut().rev().find(|p| matches!(p, Popup::IRebase(_)))
+                    && let Some(it) = ir.items.get_mut(index)
+                    && !m.trim().is_empty()
+                {
+                    it.action = RAction::Reword;
+                    it.msg = Some(m.trim().to_string());
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- popup keys
+
+    pub fn popup_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let Some(top) = self.popups.pop() else { return };
+        match top {
+            Popup::Menu(mut m) => match k.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    m.step(1);
+                    self.popups.push(Popup::Menu(m));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    m.step(-1);
+                    self.popups.push(Popup::Menu(m));
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Enter => {
+                    if let Some(Some(it)) = m.items.get(m.sel) {
+                        if let Some(d) = &it.dis {
+                            self.toast(d.clone());
+                            self.popups.push(Popup::Menu(m));
+                        } else {
+                            self.exec(it.act.clone());
+                        }
+                    }
+                }
+                _ => {
+                    let name = match k.code {
+                        KeyCode::Char(' ') => "Space".to_string(),
+                        KeyCode::Char(c) => c.to_string(),
+                        _ => String::new(),
+                    };
+                    let hit = m.items.iter().flatten().find(|it| !name.is_empty() && it.key == name).cloned();
+                    match hit {
+                        Some(it) if it.dis.is_none() => self.exec(it.act),
+                        Some(it) => {
+                            self.toast(it.dis.unwrap_or_default());
+                            self.popups.push(Popup::Menu(m));
+                        }
+                        None => self.popups.push(Popup::Menu(m)),
+                    }
+                }
+            },
+            Popup::Confirm(c) => match k.code {
+                KeyCode::Char('y') | KeyCode::Enter => self.exec(c.act),
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {}
+                _ => self.popups.push(Popup::Confirm(c)),
+            },
+            Popup::Info(mut i) => {
+                let max = i.lines.len().saturating_sub(self.info_vis.max(1));
+                i.off = i.off.min(max);
+                match k.code {
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
+                KeyCode::Down | KeyCode::Char('j') => {
+                    i.off += 1;
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    i.off = i.off.saturating_sub(1);
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    i.off = 0;
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    i.off = i.lines.len();
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::PageDown | KeyCode::Char(' ') => {
+                    i.off += 10;
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::Char('d') if ctrl => {
+                    i.off += 10;
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::PageUp => {
+                    i.off = i.off.saturating_sub(10);
+                    self.popups.push(Popup::Info(i));
+                }
+                KeyCode::Char('u') if ctrl => {
+                    i.off = i.off.saturating_sub(10);
+                    self.popups.push(Popup::Info(i));
+                }
+                _ => self.popups.push(Popup::Info(i)),
+                }
+                if let Some(Popup::Info(x)) = self.popups.last_mut() {
+                    x.off = x.off.min(max);
+                }
+            }
+            Popup::Ask(mut a) => match k.code {
+                KeyCode::Esc => {
+                    let _ = a.reply.send(None);
+                }
+                KeyCode::Enter => {
+                    let _ = a.reply.send(Some(a.input.value()));
+                }
+                _ => {
+                    a.input.key(&k);
+                    self.popups.push(Popup::Ask(a));
+                }
+            },
+            Popup::IRebase(mut ir) => {
+                let n = ir.items.len();
+                match k.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Enter => return self.run_irebase(ir),
+                    KeyCode::Down | KeyCode::Char('j') => ir.sel = (ir.sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up | KeyCode::Char('k') => ir.sel = ir.sel.saturating_sub(1),
+                    KeyCode::Char('J') => {
+                        if ir.sel + 1 < n {
+                            ir.items.swap(ir.sel, ir.sel + 1);
+                            ir.sel += 1;
+                        }
+                    }
+                    KeyCode::Char('K') => {
+                        if ir.sel > 0 {
+                            ir.items.swap(ir.sel, ir.sel - 1);
+                            ir.sel -= 1;
+                        }
+                    }
+                    KeyCode::Char('p') => ir.items[ir.sel].action = RAction::Pick,
+                    KeyCode::Char('s') => ir.items[ir.sel].action = RAction::Squash,
+                    KeyCode::Char('f') => ir.items[ir.sel].action = RAction::Fixup,
+                    KeyCode::Char('d') => ir.items[ir.sel].action = RAction::Drop,
+                    KeyCode::Char('r') => {
+                        let it = &ir.items[ir.sel];
+                        // the whole message: subject + description
+                        let full = it.msg.clone().unwrap_or_else(|| {
+                            git::ok(&self.data.workdir, &["log", "-1", "--format=%B", &it.id.to_string()]).map(|s| s.trim_end().to_string()).unwrap_or_else(|_| it.summary.clone())
+                        });
+                        let (subj, body) = match full.split_once('\n') {
+                            Some((a, b)) => (a.to_string(), b.trim_start_matches('\n').to_string()),
+                            None => (full.clone(), String::new()),
+                        };
+                        let index = ir.sel;
+                        self.popups.push(Popup::IRebase(ir));
+                        let f = Form::new("Reword", vec![text("m", "Commit message", &subj, ""), area("d", "Description", &body)], "OK", FormKind::IRebaseReword { index });
+                        self.popups.push(Popup::Form(f));
+                        return;
+                    }
+                    _ => {}
+                }
+                self.popups.push(Popup::IRebase(ir));
+            }
+            Popup::Form(mut f) => {
+                let submit = (k.code == KeyCode::Char('s') && ctrl) || (k.code == KeyCode::Enter && alt);
+                if k.code == KeyCode::Esc {
+                    // keep a half-written commit message
+                    if let FormKind::Commit { amend: false } = f.kind {
+                        self.draft_msg = (f.get("s"), f.get("d"));
+                    }
+                    return;
+                }
+                if submit {
+                    return self.submit_form(f);
+                }
+                let fi = f.fi;
+                let is_area = matches!(f.fields.get(fi).map(|x| &x.kind), Some(FieldKind::Area(_)));
+                let used = match f.fields.get_mut(fi).map(|x| &mut x.kind) {
+                    Some(FieldKind::Text(t)) => !matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter) && t.key(&k),
+                    Some(FieldKind::Area(t)) => !matches!(k.code, KeyCode::Tab | KeyCode::BackTab) && t.key(&k),
+                    Some(FieldKind::Check(b)) => {
+                        if k.code == KeyCode::Char(' ') {
+                            *b = !*b;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Some(FieldKind::Radio(o, i)) => {
+                        let len = o.len().max(1);
+                        match k.code {
+                            KeyCode::Down | KeyCode::Char('j') | KeyCode::Right | KeyCode::Char(' ') => {
+                                *i = (*i + 1) % len;
+                                true
+                            }
+                            KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+                                *i = (*i + len - 1) % len;
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+                if !used {
+                    match k.code {
+                        KeyCode::Tab | KeyCode::Down => f.step(1),
+                        KeyCode::BackTab | KeyCode::Up => f.step(-1),
+                        KeyCode::Enter if !is_area => return self.submit_form(f),
+                        _ => {}
+                    }
+                }
+                self.popups.push(Popup::Form(f));
+            }
+        }
+    }
+
+    pub fn paste(&mut self, s: &str) {
+        if let Some(p) = &mut self.palette {
+            p.input.insert_str(s);
+            p.base = None;
+            p.sel = None;
+            return;
+        }
+        match self.popups.last_mut() {
+            Some(Popup::Form(f)) => {
+                if let Some(FieldKind::Text(t) | FieldKind::Area(t)) = f.fields.get_mut(f.fi).map(|x| &mut x.kind) {
+                    t.insert_str(s);
+                }
+            }
+            Some(Popup::Ask(a)) => a.input.insert_str(s),
+            _ => {
+                if let Some(sr) = &mut self.search
+                    && sr.typing
+                {
+                    sr.q.push_str(&s.replace('\n', " "));
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- palette
+
+    pub fn open_palette(&mut self) {
+        let mut input = TextInput::new("");
+        input.multiline = false;
+        self.palette = Some(PaletteState { input, sel: None, base: None, off: 0 });
+    }
+
+    pub fn palette_rows(&mut self) -> Vec<Row> {
+        let tree = self.cmd_tree();
+        let ctx = self.cmd_context();
+        let Some(p) = &self.palette else { return vec![] };
+        let q = p.base.clone().unwrap_or_else(|| p.input.value());
+        palette::candidates(&tree, &q, &ctx, &self.cmd_hist)
+    }
+
+    fn palette_run(&mut self, input: &str) -> bool {
+        let tree = self.cmd_tree();
+        match palette::run(&tree, input) {
+            Ok(act) => {
+                self.palette = None;
+                let t = input.trim().to_string();
+                self.cmd_hist.retain(|h| *h != t);
+                self.cmd_hist.insert(0, t);
+                self.cmd_hist.truncate(8);
+                sys::save_command_history(&self.cmd_hist);
+                self.exec(act);
+                true
+            }
+            Err(e) => {
+                self.toast(e);
+                false
+            }
+        }
+    }
+
+    fn palette_accept(&mut self, row: &Row) {
+        let Row::Item { fill, dis, more, .. } = row else { return };
+        if let Some(d) = dis {
+            return self.toast(d.clone());
+        }
+        if let Some(p) = &mut self.palette {
+            p.input.set(fill);
+            p.sel = None;
+            p.base = None;
+            p.off = 0;
+        }
+        if !more {
+            let f = fill.clone();
+            self.palette_run(&f);
+        }
+    }
+
+    pub fn palette_key(&mut self, k: KeyEvent) {
+        let rows = self.palette_rows();
+        let idx: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].selectable()).collect();
+        let tree = self.cmd_tree();
+        let Some(p) = &mut self.palette else { return };
+        match k.code {
+            KeyCode::Esc => self.palette = None,
+            KeyCode::Tab | KeyCode::BackTab => {
+                if idx.is_empty() {
+                    return;
+                }
+                let d: isize = if k.code == KeyCode::BackTab { -1 } else { 1 };
+                if p.base.is_none() {
+                    if let Some(fill) = palette::exact(&tree, &p.input.value()) {
+                        p.input.set(&fill);
+                        return;
+                    }
+                    if idx.len() == 1 {
+                        // complete only — Enter runs it (Tab must never run a command)
+                        if let Row::Item { fill, dis: None, .. } = &rows[idx[0]] {
+                            p.input.set(fill);
+                        }
+                        return;
+                    }
+                    if let Some(c) = palette::complete_common(&tree, &p.input.value()) {
+                        p.input.set(&c);
+                        return;
+                    }
+                    p.base = Some(p.input.value());
+                    p.sel = Some(if d > 0 { idx[0] } else { idx[idx.len() - 1] });
+                } else {
+                    let j = p.sel.and_then(|s| idx.iter().position(|&i| i == s)).unwrap_or(0) as isize;
+                    p.sel = Some(idx[(j + d).rem_euclid(idx.len() as isize) as usize]);
+                }
+                if let Some(Row::Item { fill, .. }) = p.sel.and_then(|s| rows.get(s)) {
+                    p.input.set(fill);
+                }
+            }
+            KeyCode::Down | KeyCode::Up => {
+                if idx.is_empty() {
+                    return;
+                }
+                let d: isize = if k.code == KeyCode::Down { 1 } else { -1 };
+                p.sel = Some(match p.sel.and_then(|s| idx.iter().position(|&i| i == s)) {
+                    None => {
+                        if d > 0 {
+                            idx[0]
+                        } else {
+                            idx[idx.len() - 1]
+                        }
+                    }
+                    Some(j) => idx[(j as isize + d).rem_euclid(idx.len() as isize) as usize],
+                });
+            }
+            KeyCode::Right if p.input.cur == p.input.text.len() => {
+                if let Some((_, fill)) = palette::ghost(&tree, &p.input.value()) {
+                    p.input.set(&fill);
+                    p.base = None;
+                    p.sel = None;
+                }
+            }
+            KeyCode::Enter => {
+                if let Some(s) = p.sel
+                    && let Some(r) = rows.get(s).filter(|r| r.selectable()).cloned()
+                {
+                    return self.palette_accept(&r);
+                }
+                let q = p.input.value();
+                // nothing typed and nothing highlighted: Enter does nothing
+                if q.trim().is_empty() {
+                    return;
+                }
+                if palette::run(&tree, &q).is_ok() {
+                    self.palette_run(&q);
+                    return;
+                }
+                // not complete yet: only fill in (never run something the user didn't pick)
+                if let Some(fill) = palette::exact(&tree, &q) {
+                    p.input.set(&fill);
+                    return;
+                }
+                let first = idx.iter().map(|&i| rows[i].clone()).find(|r| matches!(r, Row::Item { dis: None, .. }));
+                match first {
+                    Some(Row::Item { fill, .. }) if fill != q => {
+                        p.input.set(&fill);
+                        p.base = None;
+                        p.sel = None;
+                    }
+                    _ => {
+                        self.palette_run(&q);
+                    }
+                }
+            }
+            _ => {
+                if p.input.key(&k) {
+                    p.base = None;
+                    p.sel = None;
+                    p.off = 0;
+                }
+            }
+        }
+    }
+
+    /// Things to do with the selection, shown first in the command bar.
+    pub fn cmd_context(&mut self) -> Vec<Row> {
+        let mut out = Vec::new();
+        let add = |out: &mut Vec<Row>, fill: &str, key: &str, desc: &str| {
+            out.push(Row::Item { label: fill.trim().to_string(), fill: fill.to_string(), desc: desc.to_string(), key: key.to_string(), dis: None, more: fill.ends_with(' ') });
+        };
+        let head = self.head_name();
+        if self.view == View::Log
+            && matches!(self.focus, Focus::Commits | Focus::Files | Focus::Diff)
+            && let Some(id) = self.sel_commit()
+        {
+            let summary = self.data.commits.get(self.sel).map(|c| c.summary.chars().take(46).collect::<String>()).unwrap_or_default();
+            out.push(Row::Header(format!("For the selected commit  {}  {summary}", id.to_hex_with_len(7))));
+            add(&mut out, "reword", "r", "Edit its message");
+            add(&mut out, "squash", "s", "Squash into the commit below");
+            add(&mut out, "fixup", "F", "Squash, drop its message");
+            add(&mut out, "drop", "d", "Remove it from the branch");
+            add(&mut out, "cherry-pick", "C", &format!("Copy it onto {head}"));
+            add(&mut out, "revert", "R", "Create an undo commit");
+            add(&mut out, "reset ", "g", &format!("Move {head} here (soft / mixed / hard)"));
+            add(&mut out, "branch new", "b", "Create a branch here");
+            add(&mut out, "tag new", "T", "Tag it");
+            add(&mut out, "bisect start", "B", "It is broken — find where it started");
+        }
+        if let Some((n, kind)) = self.sel_ref() {
+            out.push(Row::Header(format!("For the selected {}  {n}", match kind {
+                RefKind::Local => "branch",
+                RefKind::Remote => "remote branch",
+                RefKind::Tag => "tag",
+            })));
+            if self.data.head_branch.as_deref() != Some(n.as_str()) {
+                add(&mut out, &format!("checkout {n}"), "Space", "Switch to it");
+                add(&mut out, &format!("merge {n}"), "m", &format!("Merge it into {head}"));
+                add(&mut out, &format!("rebase {n}"), "r", &format!("Replay {head} on top of it"));
+                add(&mut out, &format!("compare {n}"), "=", &format!("What differs from {head}"));
+            }
+            if kind == RefKind::Local {
+                let abbr = self.forge.as_ref().map(|f| f.req()).unwrap_or("Pull Request");
+                add(&mut out, &format!("pr {n}"), "o", &format!("Create / open its {abbr}"));
+                add(&mut out, &format!("branch rename {n}"), "R", "Rename it");
+                if self.data.head_branch.as_deref() != Some(n.as_str()) {
+                    add(&mut out, &format!("branch delete {n}"), "d", "Delete it");
+                }
+            }
+        }
+        if self.view == View::Changes {
+            let side = self.last_side;
+            if let Some(CItem::File { entry, .. }) = self.cur_item(side)
+                && let Some(e) = self.status.entries.get(entry).cloned()
+                && !e.conflict
+            {
+                out.push(Row::Header(format!("For the selected file  {}", e.path)));
+                if side == Side::Unstaged {
+                    add(&mut out, &format!("stage {}", e.path), "Space", "Stage it");
+                    add(&mut out, &format!("discard {}", e.path), "d", "Throw away its changes");
+                } else {
+                    add(&mut out, &format!("unstage {}", e.path), "Space", "Unstage it");
+                }
+            }
+            out.push(Row::Header("Changes".into()));
+            add(&mut out, "commit ", "c", "Type a message, Enter to commit");
+            add(&mut out, "stage all", "a", "Stage everything");
+            add(&mut out, "stash push ", "s", "Put everything aside");
+        }
+        out
+    }
+
+    /// The command tree of the `:` bar. Keys shown are the same shortcuts as everywhere else.
+    pub fn cmd_tree(&self) -> Vec<Cmd> {
+        let h = self.sel_commit();
+        let need = |c: Cmd| match h {
+            Some(_) => c,
+            None => c.dis(Some("Select a commit in the graph first".into())),
+        };
+        let hid = h.unwrap_or_else(|| ObjectId::null(gix::hash::Kind::Sha1));
+        let head = self.head_name();
+        let others = |tags: bool| {
+            let mut k = vec![RefKind::Local, RefKind::Remote];
+            if tags {
+                k.push(RefKind::Tag);
+            }
+            self.branch_names(&k).into_iter().filter(|(n, _)| *n != head).collect::<Vec<_>>()
+        };
+        let locals = self.branch_names(&[RefKind::Local]);
+        let unstaged: Vec<(String, String)> = self.status.unstaged().filter(|e| !e.conflict).map(|e| (e.path.clone(), crate::changes::status_label(e.letter(false)).to_string())).collect();
+        let staged: Vec<(String, String)> = self.status.staged().map(|e| (e.path.clone(), crate::changes::status_label(e.letter(true)).to_string())).collect();
+        let stashes: Vec<(String, String)> = self.stashes.iter().map(|s| (format!("stash@{{{}}}", s.index), s.msg.clone())).collect();
+        let stash_idx = |a: &[String]| a.first().map(|v| v.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).unwrap_or(0);
+        let wts: Vec<(String, String)> = self.worktrees.iter().filter(|w| !w.current).map(|w| (w.path.display().to_string(), w.branch.clone().unwrap_or_else(|| "detached".into()))).collect();
+        let tags: Vec<(String, String)> = self.branch_names(&[RefKind::Tag]);
+        let abbr = self.forge.as_ref().map(|f| f.req()).unwrap_or("Pull Request");
+        let host = self.forge.as_ref().map(|f| f.name()).unwrap_or("the web");
+        let bis = self.status.bisecting;
+        let mut all_stage = vec![("all".to_string(), "everything".to_string())];
+        all_stage.extend(unstaged.clone());
+        let mut all_unstage = vec![("all".to_string(), "everything".to_string())];
+        all_unstage.extend(staged);
+        vec![
+            Cmd::act("fetch", "f", "Download new commits from the remote", Act::Fetch),
+            Cmd::new("pull", "p", "Fetch + merge from the remote (instant)", |a, _| match a.first().map(String::as_str) {
+                Some("--rebase") => Act::Pull { rebase: true },
+                Some("options") => Act::PullForm,
+                _ => Act::Pull { rebase: false },
+            })
+            .choice(true, vec![("--rebase".into(), "rebase instead of merge".into()), ("options".into(), "pick options in a dialog".into())]),
+            Cmd::new("push", "P", "Upload the current branch (instant)", |a, _| match a.first().map(String::as_str) {
+                Some("--force-with-lease") => Act::Push { branch: None, force: true, tags: false },
+                Some("--tags") => Act::Push { branch: None, force: false, tags: true },
+                Some("options") => Act::PushForm(None),
+                _ => Act::Push { branch: None, force: false, tags: false },
+            })
+            .choice(true, vec![("--force-with-lease".into(), "overwrite the remote, only after a rebase".into()), ("--tags".into(), "also push tags".into()), ("options".into(), "pick branch & options in a dialog".into())]),
+            Cmd::new("commit", "c", "Commit staged changes — type a message, or Enter for the commit dialog", |_, t| if t.is_empty() { Act::CommitForm(false) } else { Act::QuickCommit(t.into()) })
+                .text(true, "<message>  (optional — empty opens the commit dialog)"),
+            Cmd::act("amend", "A", "Amend the last commit", Act::CommitForm(true)),
+            Cmd::new("stage", "Space", "Stage a file, or everything", |a, _| if a[0] == "all" { Act::StageAll } else { Act::Stage(vec![a[0].clone()]) }).choice(false, all_stage),
+            Cmd::new("unstage", "Space", "Unstage a file, or everything", |a, _| if a[0] == "all" { Act::UnstageAll } else { Act::Unstage(vec![a[0].clone()]) }).choice(false, all_unstage),
+            Cmd::new("discard", "d", "Throw away unstaged changes of a file", |a, _| confirm("Discard changes?", vec![format!("Unstaged changes in {} will be deleted permanently.", a[0])], "Discard", true, Act::Discard(vec![a[0].clone()])))
+                .choice(false, unstaged),
+            Cmd::new("checkout", "Space", "Switch to a branch or tag", |a, _| Act::Checkout(a[0].clone())).alias(&["co", "switch"]).choice(false, others(true)),
+            Cmd::group(
+                "branch",
+                "Create / delete / rename branches",
+                vec![
+                    Cmd::new("new", "b", "Create a branch at the selected commit and switch to it", move |_, _| Act::NewBranchForm(h)),
+                    Cmd::new("delete", "d", "Delete a branch", |a, _| Act::DeleteBranch(a[0].clone())).choice(false, locals.clone()),
+                    Cmd::new("rename", "R", "Rename a branch", |a, _| Act::RenameBranchForm(a[0].clone())).choice(false, locals.clone()),
+                ],
+            )
+            .alias(&["br"]),
+            Cmd::new("merge", "m", format!("Merge a branch into {head}"), |a, _| Act::MergeForm(Some(a[0].clone()))).choice(false, others(false)),
+            Cmd::new("rebase", "r", format!("Replay {head} on top of another branch"), |a, _| Act::RebaseOnto(a[0].clone())).choice(false, others(false)),
+            need(Cmd::act("reword", "r", "Edit the selected commit message", Act::Reword(hid))),
+            need(Cmd::act("squash", "s", "Squash the selected commit into the one below", Act::Squash(hid, false))),
+            need(Cmd::act("fixup", "F", "Like squash, but drop its message", Act::Squash(hid, true))),
+            need(Cmd::act("drop", "d", "Remove the selected commit from the branch", confirm("Drop commit?", vec![format!("{} will be removed from the branch (undo brings it back).", hid.to_hex_with_len(7))], "Drop", true, Act::Drop(hid)))),
+            need(Cmd::act("cherry-pick", "C", format!("Copy the selected commit onto {head}"), Act::CherryPick(vec![hid])).alias(&["cp", "pick"])),
+            need(Cmd::act("revert", "R", "Create a commit that undoes the selected commit", Act::Revert(vec![hid]))),
+            need(Cmd::new("reset", "g", format!("Move {head} to the selected commit"), move |a, _| {
+                if a[0] == "hard" {
+                    confirm("Hard reset?", vec!["Uncommitted changes are wiped and can't be brought back.".into()], "Reset", true, Act::Reset(hid, "hard".into()))
+                } else {
+                    Act::Reset(hid, a[0].clone())
+                }
+            })
+            .choice(
+                false,
+                vec![("soft".into(), "keep changes, staged".into()), ("mixed".into(), "keep changes, unstaged".into()), ("hard".into(), "WIPE local changes".into())],
+            )),
+            Cmd::group(
+                "stash",
+                "Put changes aside temporarily",
+                vec![
+                    Cmd::new("push", "s", "Stash all changes", |_, t| Act::StashPush { msg: t.into(), untracked: true, keep_index: false, staged: false }).text(true, "<message>  (optional)"),
+                    Cmd::act("pop", "S", "Bring back the latest stash and remove it", Act::StashApply(0, true)).dis(if self.stashes.is_empty() { Some("No stash".into()) } else { None }),
+                    Cmd::new("apply", "Space", "Bring back a stash, keep it", move |a, _| Act::StashApply(stash_idx(a), false)).choice(false, stashes.clone()),
+                    Cmd::new("drop", "d", "Delete a stash", move |a, _| {
+                        let i = stash_idx(a);
+                        confirm(format!("Drop stash@{{{i}}}?"), vec!["Deleted permanently.".into()], "Drop", true, Act::StashDrop(i))
+                    })
+                    .choice(false, stashes.clone()),
+                    Cmd::new("rename", "R", "Rename a stash", move |a, _| Act::StashRenameForm(stash_idx(a))).choice(false, stashes.clone()),
+                ],
+            ),
+            Cmd::group(
+                "tag",
+                "Create / delete tags",
+                vec![
+                    need(Cmd::act("new", "T", "Tag the selected commit", Act::TagForm(hid))),
+                    Cmd::new("delete", "d", "Delete a tag", |a, _| confirm(format!("Delete tag {}?", a[0]), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(a[0].clone()))).choice(false, tags),
+                ],
+            ),
+            Cmd::new("compare", "=", format!("See what differs between {head} and …"), |a, _| Act::CompareWith(a[0].clone())).choice(false, others(true)),
+            Cmd::new("pr", "o", format!("Create / open a {abbr} on {host}"), |a, _| Act::OpenPr(a.first().cloned())).alias(&["mr"]).choice(true, locals.clone()),
+            Cmd::group(
+                "bisect",
+                "Find the commit that broke something",
+                vec![
+                    need(Cmd::act("start", "B", "The selected commit is BROKEN", Act::BisectStart(hid))),
+                    Cmd::act("good", "G", "The selected commit works", Act::BisectMark(true)).dis(if bis { None } else { Some("Start a bisect first".into()) }),
+                    Cmd::act("bad", "B", "The selected commit is broken", Act::BisectMark(false)).dis(if bis { None } else { Some("Start a bisect first".into()) }),
+                    Cmd::act("reset", "", "Exit bisect", Act::BisectReset).dis(if bis { None } else { Some("No bisect running".into()) }),
+                ],
+            ),
+            Cmd::group(
+                "worktree",
+                "Work on another branch in its own folder",
+                vec![
+                    Cmd::act("add", "n", "Create a worktree", Act::WorktreeForm),
+                    Cmd::new("open", "Enter", "Open a worktree", |a, _| Act::WorktreeOpen(a[0].clone().into())).choice(false, wts.clone()),
+                    Cmd::new("remove", "d", "Remove a worktree", |a, _| Act::WorktreeRemove(a[0].clone().into(), false)).choice(false, wts),
+                ],
+            )
+            .alias(&["wt"]),
+            Cmd::group(
+                "submodule",
+                "Manage submodules",
+                vec![Cmd::act("update", "u", "Init + update all submodules", Act::SubUpdate(None)), Cmd::act("add", "n", "Add a submodule", Act::SubAddForm)],
+            )
+            .alias(&["sub"]),
+            Cmd::new("search", "/", "Find commits by message / author / SHA", |_, t| Act::Search(t.into())).text(false, "<text>"),
+            Cmd::new("grep", "", "Find commits whose code added/removed <text>  (git log -S)", |_, t| Act::Grep(t.into())).text(false, "<code text>  e.g. todo!"),
+            Cmd::new("review", "+", "Big diff for reviewing (+ bigger, _ smaller, Esc exit)", |a, _| match a.first().map(String::as_str) {
+                Some("off") => Act::Zoom(0),
+                Some("big") => Act::Zoom(1),
+                _ => Act::Zoom(2),
+            })
+            .alias(&["zoom"])
+            .choice(true, vec![("big".into(), "file list + big diff".into()), ("full".into(), "full screen, all files on one page".into()), ("off".into(), "back to normal".into())]),
+            Cmd::act("undo", "z", "Undo the last action", Act::Undo),
+            Cmd::act("redo", "Z", "Redo", Act::Redo),
+            Cmd::act("reflog", "", "History of actions (what undo can restore)", Act::Reflog),
+            Cmd::act("discard-all", "D", "Discard options (unstaged / untracked / everything)", Act::DiscardMenu),
+            Cmd::group(
+                "view",
+                "Switch view",
+                vec![Cmd::act("log", "3", "Graph + commit details", Act::ViewLog), Cmd::act("changes", "2", "Stage & commit", Act::ViewChanges)],
+            ),
+            Cmd::group(
+                "diff",
+                "Diff display",
+                vec![
+                    Cmd::act("split", "|", "Side by side", Act::SetSplit(true)),
+                    Cmd::act("unified", "|", "One column", Act::SetSplit(false)),
+                    Cmd::act("whitespace", "w", "Toggle ignoring whitespace-only changes", Act::ToggleWs),
+                ],
+            ),
+            Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),
+            Cmd::act("repo", "^R", "Switch to a recent repo", Act::RecentRepos),
+            Cmd::act("sidebar", "\\", "Show / hide the sidebar", Act::ToggleSidebar),
+            Cmd::act("gitlog", "@", "Show / hide the git command log", Act::ToggleCmdLog),
+            Cmd::act("help", "?", "All keyboard shortcuts", Act::Help),
+            Cmd::act("quit", "q", "Quit vegit", Act::Quit),
+        ]
+    }
+
+    // ---------------------------------------------------------------- menus (x / right click)
+
+    pub fn open_menu(&mut self) {
+        let n = self.popups.len();
+        self.open_menu_inner();
+        if self.popups.len() == n && self.msg.is_none() {
+            self.toast("No actions for this item");
+        }
+    }
+
+    fn open_menu_inner(&mut self) {
+        match self.focus {
+            Focus::Refs => self.ref_menu(),
+            Focus::Commits => self.commit_menu(),
+            Focus::Files | Focus::Diff => self.file_menu(),
+            Focus::Unstaged | Focus::Staged => self.changes_menu(),
+            Focus::CDiff => self.cdiff_menu(),
+        }
+    }
+
+    fn ref_menu(&mut self) {
+        let head = self.head_name();
+        let Some(item_) = self.side.get(self.side_sel).cloned() else { return };
+        let m = match item_ {
+            SideItem::Ref { idx, .. } => {
+                let r = self.data.refs[idx].clone();
+                let n = r.name.clone();
+                let is_cur = self.data.head_branch.as_deref() == Some(n.as_str());
+                let cur_or = |k: &str, l: String, a: Act| if is_cur { disabled(k, l, "This is the current branch") } else { item(k, l, a) };
+                match r.kind {
+                    RefKind::Local => {
+                        let f = self.forge.clone();
+                        let pr_label = match (self.prs.get(&n), &f) {
+                            (Some(p), Some(f)) => format!("Open {} {}{} on {}", f.abbr(), f.num(), p.number, f.name()),
+                            (_, Some(f)) => format!("Create {} on {}", f.req(), f.name()),
+                            _ => "Create Pull Request".into(),
+                        };
+                        Menu::new(
+                            format!("Branch {n}"),
+                            vec![
+                                cur_or("Space", "Checkout".into(), Act::Checkout(n.clone())),
+                                SEP,
+                                cur_or("m", format!("Merge '{n}' into '{head}'…"), Act::MergeForm(Some(n.clone()))),
+                                cur_or("r", format!("Rebase '{head}' onto '{n}'"), Act::RebaseOnto(n.clone())),
+                                SEP,
+                                item("P", "Push", Act::Push { branch: Some(n.clone()), force: false, tags: false }),
+                                if is_cur { item("p", "Pull", Act::Pull { rebase: false }) } else { disabled("p", "Pull", "Check the branch out to pull into it") },
+                                item("O", "Push with options… (force, tags)", Act::PushForm(Some(n.clone()))),
+                                if is_cur { item("L", "Pull with options… (rebase)", Act::PullForm) } else { disabled("L", "Pull with options…", "Check the branch out first") },
+                                item("o", pr_label, Act::OpenPr(Some(n.clone()))),
+                                SEP,
+                                cur_or("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
+                                SEP,
+                                item("b", "New branch from here…", Act::NewBranchForm(Some(r.target))),
+                                item("R", "Rename…", Act::RenameBranchForm(n.clone())),
+                                if is_cur { disabled("d", "Delete…", "Can't delete the checked-out branch") } else { danger("d", "Delete", Act::DeleteBranch(n.clone())) },
+                                SEP,
+                                item("y", "Copy branch name", Act::Copy(n.clone())),
+                            ],
+                        )
+                    }
+                    RefKind::Remote => Menu::new(
+                        format!("Remote {n}"),
+                        vec![
+                            item("Space", "Checkout (create tracking branch)", Act::Checkout(n.clone())),
+                            SEP,
+                            item("m", format!("Merge into '{head}'…"), Act::MergeForm(Some(n.clone()))),
+                            item("r", format!("Rebase '{head}' onto '{n}'"), Act::RebaseOnto(n.clone())),
+                            item("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
+                            SEP,
+                            danger("d", "Delete remote branch…", confirm("Delete remote branch?", vec![remote_delete_cmd(&n), "This affects everyone using the remote.".into()], "Delete", true, Act::DeleteRemoteBranch(n.clone()))),
+                            item("y", "Copy name", Act::Copy(n.clone())),
+                        ],
+                    ),
+                    RefKind::Tag => Menu::new(
+                        format!("Tag {n}"),
+                        vec![
+                            item("Space", "Checkout tag (detached)", Act::Checkout(n.clone())),
+                            item("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
+                            item("P", "Push tag to origin", Act::PushTag(n.clone())),
+                            danger("d", "Delete tag…", confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n.clone()))),
+                            danger("D", "Delete tag on origin…", confirm(format!("Delete tag {n} on origin?"), vec![format!("git push origin --delete refs/tags/{n}"), "This affects everyone using the remote.".into()], "Delete", true, Act::DeleteRemoteTag(n.clone()))),
+                            item("y", "Copy name", Act::Copy(n.clone())),
+                        ],
+                    ),
+                }
+            }
+            SideItem::Stash(i) => Menu::new(
+                format!("stash@{{{i}}}"),
+                vec![
+                    item("Space", "Apply", Act::StashApply(i, false)),
+                    item("g", "Pop (apply + drop)", Act::StashApply(i, true)),
+                    item("v", "View contents", Act::StashView(i)),
+                    item("R", "Rename…", Act::StashRenameForm(i)),
+                    danger("d", "Drop…", confirm(format!("Drop stash@{{{i}}}?"), vec![self.stashes.get(i).map(|s| s.msg.clone()).unwrap_or_default(), "Deleted permanently.".into()], "Drop", true, Act::StashDrop(i))),
+                ],
+            ),
+            SideItem::Worktree(i) => {
+                let Some(w) = self.worktrees.get(i).cloned() else { return };
+                Menu::new(
+                    format!("Worktree {}", w.path.display()),
+                    vec![
+                        if w.current { disabled("o", "Open this worktree", "You are in it") } else { item("o", "Open this worktree", Act::WorktreeOpen(w.path.clone())) },
+                        item("n", "New worktree…", Act::WorktreeForm),
+                        item("y", "Copy path", Act::Copy(w.path.display().to_string())),
+                        SEP,
+                        if w.main || w.current {
+                            disabled("d", "Remove worktree…", "Can't remove the main / current worktree")
+                        } else {
+                            danger("d", "Remove worktree…", confirm("Remove worktree?", vec![w.path.display().to_string()], "Remove", true, Act::WorktreeRemove(w.path.clone(), false)))
+                        },
+                    ],
+                )
+            }
+            SideItem::Submodule(i) => {
+                let Some(s) = self.submodules.get(i).cloned() else { return };
+                Menu::new(
+                    format!("Submodule {}", s.path),
+                    vec![
+                        item("o", "Open it in vegit", Act::SubOpen(s.path.clone())),
+                        item("u", if s.state == '-' { "Init + download (git submodule update --init)" } else { "Update to the recorded commit" }, Act::SubUpdate(Some(s.path.clone()))),
+                        item("y", "Copy path", Act::Copy(s.path.clone())),
+                        SEP,
+                        danger("d", "Remove submodule…", confirm("Remove submodule?", vec![s.path.clone(), "git rm + remove from .gitmodules".into()], "Remove", true, Act::SubRemove(s.path.clone()))),
+                    ],
+                )
+            }
+            SideItem::Header { key, .. } if key == "sec:worktrees" => Menu::new("Worktrees", vec![item("n", "New worktree…", Act::WorktreeForm)]),
+            SideItem::Header { key, .. } if key == "sec:subs" => Menu::new("Submodules", vec![item("n", "Add submodule…", Act::SubAddForm), item("u", "Update all (git submodule update --init --recursive)", Act::SubUpdate(None))]),
+            _ => return,
+        };
+        self.popups.push(Popup::Menu(m));
+    }
+
+    fn commit_menu(&mut self) {
+        let Some(c) = self.data.commits.get(self.sel).cloned() else { return };
+        let head = self.head_name();
+        let h = c.id;
+        if let Some(a) = self.range_log {
+            let ids = self.range_ids(a);
+            let n = ids.len();
+            let shas: Vec<String> = ids.iter().map(|i| i.to_hex_with_len(7).to_string()).collect();
+            self.popups.push(Popup::Menu(Menu::new(
+                format!("{n} commits selected"),
+                vec![
+                    item("C", format!("Cherry-pick {n} commits into '{head}'"), Act::CherryPick(ids.clone())),
+                    item("R", format!("Revert {n} commits"), Act::Revert(ids)),
+                    item("y", "Copy SHAs", Act::Copy(shas.join(" "))),
+                    SEP,
+                    item("c", "Clear selection", Act::RangeLog),
+                ],
+            )));
+            return;
+        }
+        if self.status.bisecting {
+            self.popups.push(Popup::Menu(Menu::new(
+                "Bisect",
+                vec![item("G", "The selected commit WORKS (good)", Act::BisectMark(true)), item("B", "The selected commit is BROKEN (bad)", Act::BisectMark(false)), SEP, danger("e", "Exit bisect (git bisect reset)", Act::BisectReset)],
+            )));
+            return;
+        }
+        let is_head = Some(h) == self.data.head_id;
+        let hs = |k: &str, l: &str, a: Act| if is_head { disabled(k, l, "This is HEAD") } else { item(k, l, a) };
+        let short = c.short.clone();
+        let host = self.forge.as_ref().map(|f| f.name()).unwrap_or("the web").to_string();
+        // history rewriting only works for commits of the checked-out branch
+        let why = if self.data.head_branch.is_none() {
+            Some("HEAD is detached")
+        } else if self.status.op.is_some() {
+            Some("A merge / rebase is in progress")
+        } else if !git::run(&self.data.workdir, &["merge-base", "--is-ancestor", &h.to_string(), "HEAD"]).ok {
+            Some("Not on the current branch")
+        } else {
+            None
+        };
+        let rw = |k: &str, l: &str, a: Act| match why {
+            Some(w) => disabled(k, l, w),
+            None => item(k, l, a),
+        };
+        self.popups.push(Popup::Menu(Menu::new(
+            format!("{short} · {}", c.summary.chars().take(40).collect::<String>()),
+            vec![
+                item("Space", "Checkout commit (detached HEAD)", confirm(format!("Checkout commit {short}?"), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(h, short.clone()))),
+                item("b", "New branch here…", Act::NewBranchForm(Some(h))),
+                item("T", "New tag here…", Act::TagForm(h)),
+                SEP,
+                rw("r", "Edit message (reword)…", Act::Reword(h)),
+                rw("s", "Squash into commit below", Act::Squash(h, false)),
+                rw("F", "Fixup into commit below (drop message)", Act::Squash(h, true)),
+                rw("J", "Move commit down", Act::MoveCommit(h, 1)),
+                rw("K", "Move commit up", Act::MoveCommit(h, -1)),
+                rw("A", "Amend staged changes into this commit", Act::AmendInto(h)),
+                if why.is_some() { rw("d", "Drop commit…", Act::None) } else { danger("d", "Drop commit…", confirm("Drop commit?", vec![format!("{short} {} will be removed from the branch (undo brings it back).", c.summary)], "Drop", true, Act::Drop(h))) },
+                SEP,
+                hs("m", &format!("Merge into '{head}'…"), Act::MergeForm(self.ctx_ref())),
+                hs("i", "Interactive rebase from here…", Act::IRebase(h)),
+                hs("C", &format!("Cherry-pick into '{head}'"), Act::CherryPick(vec![h])),
+                item("R", "Revert commit", Act::Revert(vec![h])),
+                SEP,
+                item("=", if self.compare_a.is_some() { "Exit compare".to_string() } else { "Compare: use this commit as A".to_string() }, Act::ToggleCompare),
+                item("v", "Select multiple commits (start here)", Act::RangeLog),
+                item("B", "Bisect: start, this commit is BROKEN", Act::BisectStart(h)),
+                SEP,
+                if is_head { disabled("g", format!("Reset '{head}' to here…"), "This is HEAD") } else { danger("g", format!("Reset '{head}' to here…"), Act::ResetForm(h)) },
+                SEP,
+                item("y", "Copy SHA", Act::Copy(h.to_string())),
+                item("o", format!("Open commit on {host}"), Act::OpenCommitWeb(h)),
+            ],
+        )));
+    }
+
+    pub fn range_ids(&self, anchor: usize) -> Vec<ObjectId> {
+        let (a, b) = (anchor.min(self.sel), anchor.max(self.sel));
+        (a..=b).filter_map(|i| self.data.commits.get(i).map(|c| c.id)).collect()
+    }
+
+    fn file_menu(&mut self) {
+        let path = if let Some(t) = &self.tree {
+            t.ft.file_at(t.sel).cloned()
+        } else {
+            match self.selected_diff().as_deref() {
+                Some(Ok(f)) => f.get(self.file_sel).map(|f| f.path.clone()),
+                _ => None,
+            }
+        };
+        let Some(p) = path else { return };
+        let rev = self.sel_commit();
+        let restore = match rev {
+            Some(id) if self.compare_a.is_none() => item(
+                "u",
+                "Restore file to this commit's version",
+                confirm("Restore file?", vec![format!("{p} in your working tree will be replaced by the version in {}.", id.to_hex_with_len(7))], "Restore", true, Act::RestoreFile(p.clone(), id)),
+            ),
+            _ => disabled("u", "Restore file to this commit's version", "Select a single commit"),
+        };
+        self.popups.push(Popup::Menu(Menu::new(
+            p.clone(),
+            vec![
+                item("B", "Blame", Act::Blame),
+                item("H", "File history (filter commits)", Act::History),
+                restore,
+                item("t", if self.tree.is_some() { "Back to changed files" } else { "Browse repo file tree at this commit" }, Act::FileTree),
+                SEP,
+                item("e", "Open in $EDITOR", Act::OpenEditor(p.clone(), 1)),
+                item("y", "Copy path", Act::Copy(p)),
+            ],
+        )));
+    }
+
+    fn changes_menu(&mut self) {
+        let side = self.last_side;
+        let un = side == Side::Unstaged;
+        if matches!(&self.range_f, Some((s, _)) if *s == side) {
+            let paths = self.range_paths(side);
+            let n = paths.len();
+            self.popups.push(Popup::Menu(Menu::new(
+                format!("{n} files selected"),
+                vec![
+                    item("Space", format!("{} all selected", if un { "Stage" } else { "Unstage" }), if un { Act::Stage(paths.clone()) } else { Act::Unstage(paths.clone()) }),
+                    item("s", "Stash selected files", Act::StashFiles(paths.clone())),
+                    if un { danger("d", "Discard selected…", confirm("Discard changes?", vec![format!("Unstaged changes in {n} files will be deleted permanently.")], "Discard", true, Act::Discard(paths))) } else { SEP },
+                    SEP,
+                    item("c", "Clear selection", Act::ChangesRange),
+                ],
+            )));
+            return;
+        }
+        let Some(it) = self.cur_item(side) else { return };
+        let paths = it.paths(&self.status);
+        let m = match it {
+            CItem::Dir { path, closed, files, .. } => {
+                let (st, _) = crate::changes::dir_status(&self.status, &path, &files, side);
+                let mut items = vec![
+                    item("Space", format!("{} whole folder ({} files)", if un { "Stage" } else { "Unstage" }, files.len()), if un { Act::Stage(paths.clone()) } else { Act::Unstage(paths.clone()) }),
+                    item("f", if closed { "Expand folder" } else { "Collapse folder" }, Act::Key(KeyCode::Enter)),
+                ];
+                if un {
+                    items.push(danger("d", "Discard whole folder…", confirm("Discard folder?", vec![format!("All unstaged changes in {path}/ ({} files) will be deleted permanently.", files.len())], "Discard", true, Act::Discard(paths.clone()))));
+                }
+                items.push(item("s", "Stash this folder only", Act::StashFiles(paths.clone())));
+                items.push(if st == '?' { item("i", "Add folder to .gitignore", Act::Ignore(format!("{path}/"))) } else { disabled("i", "Add folder to .gitignore", "Only for untracked folders") });
+                items.push(SEP);
+                items.push(item("`", "Toggle view: tree / flat list", Act::ToggleChangesTree));
+                items.push(item("y", "Copy path", Act::Copy(format!("{path}/"))));
+                Menu::new(format!("{path}/"), items)
+            }
+            CItem::File { entry, .. } => {
+                let e = self.status.entries[entry].clone();
+                if e.conflict {
+                    Menu::new(
+                        e.path.clone(),
+                        vec![
+                            item("r", "Open conflict resolver", Act::Key(KeyCode::Enter)),
+                            item("o", "Use ours for the whole file", Act::Resolve(e.path.clone(), true)),
+                            item("t", "Use theirs for the whole file", Act::Resolve(e.path.clone(), false)),
+                            item("Space", "Mark as resolved (git add)", Act::MarkResolved(e.path.clone())),
+                            SEP,
+                            item("M", "Continue / abort…", Act::OpMenu),
+                        ],
+                    )
+                } else {
+                    let mut items = vec![item("Space", if un { "Stage" } else { "Unstage" }, if un { Act::Stage(paths.clone()) } else { Act::Unstage(paths.clone()) })];
+                    if un {
+                        items.push(danger("d", "Discard changes…", confirm("Discard changes?", vec![format!("Unstaged changes in {} will be deleted permanently.", e.path)], "Discard", true, Act::Discard(paths.clone()))));
+                    }
+                    items.push(item("s", "Stash this file only", Act::StashFiles(paths.clone())));
+                    items.push(if e.untracked { item("i", "Add to .gitignore", Act::Ignore(e.path.clone())) } else { disabled("i", "Add to .gitignore", "Only for untracked files") });
+                    items.push(SEP);
+                    items.push(item("`", "Toggle view: tree / flat list", Act::ToggleChangesTree));
+                    items.push(item("e", "Open in $EDITOR", Act::OpenEditor(e.path.clone(), 1)));
+                    items.push(item("y", "Copy path", Act::Copy(e.path.clone())));
+                    Menu::new(e.path.clone(), items)
+                }
+            }
+        };
+        self.popups.push(Popup::Menu(m));
+    }
+
+    fn cdiff_menu(&mut self) {
+        let Some((side, e)) = self.cdiff_file() else { return };
+        if e.conflict {
+            return self.changes_menu();
+        }
+        let st = side.staged();
+        let mut items = vec![
+            item("Space", if st { "Unstage line / selection" } else { "Stage line / selection" }, Act::StageLines),
+            item("a", if st { "Unstage whole hunk" } else { "Stage whole hunk" }, Act::StageHunk),
+            item("v", "Start / clear range selection", Act::LineRange),
+        ];
+        if !st {
+            items.push(danger("d", "Discard line / selection…", confirm("Discard lines?", vec!["The selected changed lines will be thrown away.".into(), "This can't be undone.".into()], "Discard", true, Act::DiscardLines)));
+        }
+        items.push(SEP);
+        items.push(item("e", "Open in $EDITOR", Act::OpenEditor(e.path.clone(), self.cdiff_line())));
+        self.popups.push(Popup::Menu(Menu::new("Diff", items)));
+    }
+
+    fn discard_menu(&mut self) {
+        if self.status.entries.is_empty() {
+            return self.toast("Nothing to discard");
+        }
+        self.popups.push(Popup::Menu(Menu::new(
+            "Discard options",
+            vec![
+                danger("u", "Discard all unstaged changes (keep staged, keep new files)", confirm("Discard unstaged changes?", vec!["All unstaged changes to tracked files are lost.".into()], "Discard", true, Act::DiscardAllUnstaged)),
+                danger("n", "Delete all untracked files", confirm("Delete untracked files?", vec!["New files that were never added are deleted (git clean -fd).".into()], "Delete", true, Act::DiscardUntracked)),
+                danger("a", "Discard everything (git reset --hard + clean)", confirm("Discard EVERYTHING?", vec!["Staged, unstaged and new files are all lost.".into(), "Your commits are not touched.".into()], "Discard all", true, Act::DiscardEverything)),
+            ],
+        )));
+    }
+
+    fn op_menu(&mut self) {
+        let Some(op) = self.status.op.clone() else { return self.toast("No merge / rebase in progress") };
+        use crate::status::OpKind;
+        let unres = self.status.conflicts() > 0;
+        let cont = |l: &str| if unres { disabled("c", l, "Resolve the conflicted files first") } else { item("c", l, Act::OpContinue) };
+        let m = match op.kind {
+            OpKind::Rebase => Menu::new(
+                "Rebase in progress",
+                vec![
+                    cont("Continue (git rebase --continue)"),
+                    item("s", "Skip this commit (git rebase --skip)", Act::OpSkip),
+                    SEP,
+                    danger("a", "Abort — go back to before the rebase", confirm("Abort rebase?", vec!["Everything goes back to before the rebase.".into()], "Abort", true, Act::OpAbort)),
+                ],
+            ),
+            OpKind::Merge => Menu::new(
+                "Merge in progress",
+                vec![cont("Commit the merge (finish)"), SEP, danger("a", "Abort merge", confirm("Abort merge?", vec!["Go back to the state before the merge.".into()], "Abort", true, Act::OpAbort))],
+            ),
+            OpKind::SquashMerge => Menu::new(
+                "Squash merge in progress",
+                vec![cont("Commit the squashed changes"), SEP, danger("a", "Abort squash merge", confirm("Abort squash merge?", vec!["The merged changes are removed again (git reset --merge).".into()], "Abort", true, Act::OpAbort))],
+            ),
+            OpKind::CherryPick | OpKind::Revert => {
+                let w = if op.kind == OpKind::CherryPick { "Cherry-pick" } else { "Revert" };
+                Menu::new(
+                    format!("{w} in progress"),
+                    vec![cont("Continue"), item("s", "Skip this commit", Act::OpSkip), SEP, danger("a", format!("Abort {w}"), confirm(format!("Abort {w}?"), vec![], "Abort", true, Act::OpAbort))],
+                )
+            }
+        };
+        self.popups.push(Popup::Menu(m));
+    }
+
+    fn recent_menu(&mut self) {
+        let cur = self.data.workdir.clone();
+        let repos: Vec<_> = sys::recent_repos().into_iter().filter(|p| *p != cur).take(12).collect();
+        if repos.is_empty() {
+            return self.toast("No other recent repos yet — open one with: vegit <path>");
+        }
+        let keys = "123456789abc";
+        // name first: long paths would hide it
+        let items = repos
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                item(&keys[i..i + 1], format!("{name:<20}  {}", crate::ui::home_path(p)), Act::OpenRepo(p.clone()))
+            })
+            .collect();
+        self.popups.push(Popup::Menu(Menu::new("Recent repos", items)));
+    }
+
+    fn reflog_info(&mut self) {
+        let s = git::ok(&self.data.workdir, &["reflog", "-n", "60", "--format=%h%x00%gd%x00%cr%x00%gs"]).unwrap_or_default();
+        let mut lines: Vec<Vec<(String, Tone)>> = Vec::new();
+        if !self.undo.is_empty() {
+            lines.push(vec![("Undo in this session (z):".into(), Tone::Title)]);
+            for u in self.undo.iter().rev() {
+                lines.push(vec![("  • ".into(), Tone::Dim), (u.label.clone(), Tone::Normal)]);
+            }
+            lines.push(vec![]);
+        }
+        lines.push(vec![("git reflog (where HEAD has been):".into(), Tone::Title)]);
+        for l in s.lines() {
+            let f: Vec<&str> = l.split('\0').collect();
+            if f.len() == 4 {
+                lines.push(vec![(format!("{} ", f[0]), Tone::Warn), (format!("{:<10} ", f[1]), Tone::Dim), (format!("{:<16} ", f[2]), Tone::Dim), (f[3].to_string(), Tone::Normal)]);
+            }
+        }
+        self.popups.push(Popup::Info(Info { title: "Reflog — action history".into(), lines, off: 0, width: 100 }));
+    }
+}
+
+/// The command a remote-branch delete really runs.
+pub fn remote_delete_cmd(n: &str) -> String {
+    match n.split_once('/') {
+        Some((r, b)) => format!("git push {r} --delete {b}"),
+        None => format!("git push --delete {n}"),
+    }
+}
+
+pub fn help() -> Info {
+    let t = |s: &str| vec![(s.to_string(), Tone::Title)];
+    let k = |key: &str, d: &str| vec![(format!(" {key:<14}"), Tone::Key), (d.to_string(), Tone::Normal)];
+    let sy = |c: &str, tone: Tone, d: &str| vec![("   ".to_string(), Tone::Normal), (c.to_string(), tone), (format!("  {d}"), Tone::Normal)];
+    let lines = vec![
+        t("GENERAL"),
+        k("?", "this screen"),
+        k(": or Ctrl+P", "command bar — Tab completes, like your shell"),
+        k("1 2 3 4 5", "jump to panel: Refs · Changes · Commits · Files · Diff  (2 again: Unstaged ↔ Staged)"),
+        k("Tab ← → h l", "switch panel"),
+        k("↑ ↓ j k", "move · PgUp/PgDn ^u ^d: page · Home/End: top/bottom"),
+        k("x", "action menu for the selected item (= right click)"),
+        k("z / Z", "undo / redo"),
+        k("Ctrl+R", "recent repos"),
+        k("@", "show / hide the git command log"),
+        k("\\", "show / hide the sidebar"),
+        k("| / w", "diff unified-split / ignore whitespace"),
+        k("q", "quit"),
+        vec![],
+        t("REMOTE & BRANCHES"),
+        k("f / p / P", "fetch / pull / push — instant (options: x on a branch, or :push / :pull)"),
+        k("o", "create / open a Pull Request (GitHub · Gitea · Bitbucket) or Merge Request (GitLab)"),
+        k("b", "new branch"),
+        k("m / r", "merge / rebase"),
+        k("M", "merge / rebase in progress: continue / skip / abort"),
+        k("s / S", "stash / pop the latest stash"),
+        vec![],
+        t("REFS (sidebar)"),
+        k("Space", "checkout branch · apply stash"),
+        k("Enter", "jump to commit · open a group / worktree · view stash"),
+        k("=", "compare the current branch → this branch"),
+        k("d", "delete branch / tag / stash / worktree"),
+        k("R", "rename branch / stash"),
+        k("g", "pop stash"),
+        k("n / u", "new worktree · add submodule / update submodule"),
+        vec![],
+        t("COMMITS (graph)"),
+        k("Enter", "show the commit's files"),
+        k("/  n N", "search · next / prev result (Tab: search code content -S)"),
+        k("a", "all branches / current branch only"),
+        k("r", "edit message (reword)"),
+        k("s / F", "squash / fixup into the commit below"),
+        k("J / K", "move commit down / up"),
+        k("A", "amend staged changes into this commit"),
+        k("d", "drop commit"),
+        k("v", "multi-select commits → C cherry-pick · R revert"),
+        k("=", "compare: pick A, then go to B"),
+        k("B / G", "bisect: bad / good"),
+        k("Space", "checkout commit"),
+        k("b / T", "new branch / tag at the commit"),
+        k("C / R", "cherry-pick / revert"),
+        k("i", "interactive rebase from here"),
+        k("g", "reset to here"),
+        k("y", "copy SHA"),
+        vec![],
+        t("REVIEW (big diff)"),
+        k("+ / _", "bigger / smaller: normal → big diff → full screen"),
+        k("Enter", "in a diff: zoom in → full screen → open the file in $EDITOR"),
+        k("] / [", "next / previous file"),
+        k("} / {", "older / newer commit"),
+        k("Esc", "exit review"),
+        vec![],
+        t("FILES / DIFF"),
+        k("t", "repo file tree at the commit"),
+        k("B / H", "blame / file history"),
+        vec![],
+        t("CHANGES"),
+        k("Space", "stage / unstage file or whole folder"),
+        k("v", "multi-select files"),
+        k("`", "tree view / flat list"),
+        k("Enter", "expand / collapse folder · open the file diff"),
+        k("a", "stage / unstage all"),
+        k("d / D", "discard / discard options"),
+        k("i", "add to .gitignore"),
+        k("c / A", "commit / amend"),
+        k("e", "open in $EDITOR"),
+        vec![],
+        t("DIFF IN CHANGES"),
+        k("Space", "stage / unstage the line (or range)"),
+        k("v", "start selecting a range of lines"),
+        k("a", "stage / unstage the whole hunk"),
+        k("d", "discard line / range"),
+        vec![],
+        t("CONFLICT"),
+        k("o / t", "use Ours / Theirs for the block"),
+        k("b / B", "use both (ours first / theirs first)"),
+        k("u", "undo the choice"),
+        k("Space", "mark the file resolved"),
+        k("M", "continue / skip / abort"),
+        vec![],
+        t("STATUS SYMBOLS (files & folders, leftmost column)"),
+        sy("?", Tone::Good, "new, untracked"),
+        sy("A", Tone::Good, "new, staged"),
+        sy("M", Tone::Warn, "modified"),
+        sy("D", Tone::Bad, "deleted (name struck through)"),
+        sy("R", Tone::Title, "renamed (← old name)"),
+        sy("U", Tone::Bad, "conflicted"),
+        sy(" ", Tone::Normal, "(blank) folder still exists, only files inside changed"),
+        vec![],
+        t("SIDEBAR SYMBOLS"),
+        sy("✓", Tone::Good, "current branch"),
+        sy("↑2", Tone::Good, "2 commits to push"),
+        sy("↓1", Tone::Warn, "1 commit to pull"),
+        sy("#12✓", Tone::Good, "open Pull Request #12 (GitLab: Merge Request !12) — ✓ CI passed · ✗ failed · … running"),
+        sy("⌂", Tone::Key, "branch is open in another worktree"),
+        sy("⇅", Tone::Dim, "(graph) local branch = remote, nothing to push or pull"),
+        vec![],
+        t("MOUSE"),
+        vec![("  click = select · double-click = main action · right click = menu · wheel = scroll".into(), Tone::Dim)],
+    ];
+    Info { title: "Keyboard shortcuts — vegit".into(), lines, off: 0, width: 118 }
+}

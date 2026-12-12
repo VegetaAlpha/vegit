@@ -1,0 +1,1342 @@
+//! Executing actions: every git write operation, background network jobs, undo / redo.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use gix::ObjectId;
+
+use crate::app::{App, Focus, View};
+use crate::changes::Side;
+use crate::forge;
+use crate::git::{self, Out};
+use crate::popup::*;
+use crate::repo::RefKind;
+use crate::sys;
+
+/// What to do when a background job finishes.
+#[derive(Clone, Debug)]
+pub enum After {
+    Fetch,
+    Pull { then_push: Option<(String, bool, bool)>, snap: Box<Snap> },
+    Push { branch: String, tags: bool, force: bool, open_pr: bool },
+    Simple { ok_msg: String },
+    SubUpdate,
+}
+
+/// Branch positions, for undo / redo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snap {
+    /// How to move HEAD back: `--soft` when the action only moved HEAD (commit / amend / reword /
+    /// reset --soft: the committed changes come back staged), `--mixed` for `reset --mixed`,
+    /// `--keep` when the action changed files (merge, rebase, pull…).
+    pub mode: &'static str,
+    /// Staged changes to put back after undoing (amend into an older commit).
+    pub restage: Option<String>,
+    /// Upstream of each branch, so a deleted branch comes back tracking it.
+    pub upstreams: HashMap<String, String>,
+    pub head_branch: Option<String>,
+    pub head_id: Option<ObjectId>,
+    pub branches: HashMap<String, ObjectId>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrInfo {
+    pub number: u64,
+    pub draft: bool,
+    /// 'ok' / 'fail' / 'run' / ''
+    pub ci: &'static str,
+}
+
+impl App {
+    // ---------------------------------------------------------------- running git
+
+    pub fn log_cmd(&mut self, cmdline: &str, out: &Out) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.cmd_log.push((t, cmdline.to_string(), out.text(), out.ok));
+        if self.cmd_log.len() > 300 {
+            self.cmd_log.remove(0);
+        }
+    }
+
+    /// Run git, log it, toast the error. `Some(stdout)` on success.
+    pub fn git_logged(&mut self, args: &[&str]) -> Option<String> {
+        let out = git::run(&self.data.workdir, args);
+        self.log_cmd(&format!("git {}", args.join(" ")), &out);
+        if out.ok {
+            Some(out.stdout)
+        } else {
+            self.toast(out.error_line());
+            None
+        }
+    }
+
+    /// Run git, log it, give back the whole output (for callers that inspect failures).
+    pub fn git_out(&mut self, args: &[&str]) -> Out {
+        let out = git::run(&self.data.workdir, args);
+        self.log_cmd(&format!("git {}", args.join(" ")), &out);
+        out
+    }
+
+    pub fn spawn_job(&mut self, args: Vec<String>, busy: &str, after: After) {
+        self.job_seq += 1;
+        let id = self.job_seq;
+        self.job_after.insert(id, after);
+        self.busy.push(busy.to_string());
+        git::spawn(&self.data.workdir, args, id, self.job_tx.clone());
+    }
+
+    pub fn job_done(&mut self, done: git::JobDone) {
+        self.log_cmd(&done.cmdline, &done.out);
+        if !self.busy.is_empty() {
+            self.busy.remove(0);
+        }
+        let Some(after) = self.job_after.remove(&done.id) else { return };
+        let out = done.out;
+        match after {
+            After::Fetch => {
+                if out.ok {
+                    let news = out.stderr.lines().filter(|l| l.contains("->")).count();
+                    self.toast(if news == 0 { "Fetched — nothing new".to_string() } else { format!("Fetched — {news} ref(s) updated") });
+                } else {
+                    self.toast(format!("Fetch failed: {}", out.error_line()));
+                }
+                self.reload();
+            }
+            After::Pull { then_push, snap } => {
+                self.reload();
+                if out.ok {
+                    self.push_undo(*snap, "pull");
+                    let t = out.text();
+                    self.toast(if t.contains("Already up to date") { "Already up to date".to_string() } else { "Pulled".to_string() });
+                    if let Some((b, force, tags)) = then_push {
+                        self.push_branch(&b, force, tags, false);
+                    }
+                } else if self.status.op.is_some() {
+                    self.toast("Pull stopped on conflicts — resolve them, then continue");
+                    self.goto_conflicts();
+                } else {
+                    self.toast(format!("Pull failed: {}", out.error_line()));
+                }
+            }
+            After::Push { branch, tags, force, open_pr } => {
+                let text = out.text();
+                if out.ok {
+                    self.toast(if text.contains("Everything up-to-date") { "Everything up-to-date".to_string() } else { format!("Pushed {branch}") });
+                    self.reload();
+                    if open_pr {
+                        self.open_pr(Some(branch));
+                    }
+                } else if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
+                    let items = vec![
+                        item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }),
+                        item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }),
+                        danger("f", "Force with lease (overwrite origin — only after a rebase)", Act::Push { branch: Some(branch.clone()), force: true, tags }),
+                        SEP,
+                        item("Esc", "Cancel", Act::None),
+                    ];
+                    let _ = force;
+                    self.popups.push(Popup::Menu(Menu::new("Push rejected — origin has commits you don't have", items)));
+                } else {
+                    self.toast(format!("Push failed: {}", out.error_line()));
+                }
+            }
+            After::Simple { ok_msg } => {
+                if out.ok {
+                    self.toast(ok_msg);
+                } else {
+                    self.toast(out.error_line());
+                }
+                self.reload();
+            }
+            After::SubUpdate => {
+                self.toast(if out.ok { "Submodules updated".to_string() } else { out.error_line() });
+                self.reload();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- undo / redo
+
+    pub fn snap(&self, label: &str) -> Snap {
+        let w = &self.data.workdir;
+        let head_branch = git::ok(w, &["symbolic-ref", "-q", "--short", "HEAD"]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let head_id = git::ok(w, &["rev-parse", "-q", "--verify", "HEAD"]).ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok());
+        let mut branches = HashMap::new();
+        if let Ok(s) = git::ok(w, &["for-each-ref", "refs/heads", "--format=%(objectname) %(refname:short)"]) {
+            for l in s.lines() {
+                if let Some((id, name)) = l.split_once(' ')
+                    && let Ok(id) = ObjectId::from_hex(id.as_bytes())
+                {
+                    branches.insert(name.to_string(), id);
+                }
+            }
+        }
+        let upstreams = self.data.upstreams.iter().map(|(b, u)| (b.clone(), u.short.clone())).collect();
+        Snap { mode: "--keep", restage: None, upstreams, head_branch, head_id, branches, label: label.into() }
+    }
+
+    pub fn push_undo(&mut self, mut before: Snap, label: &str) {
+        let now = self.snap(label);
+        if now.head_branch == before.head_branch && now.head_id == before.head_id && now.branches == before.branches {
+            return;
+        }
+        before.label = label.into();
+        before.mode = undo_mode(label);
+        self.undo.push(before);
+        self.redo.clear();
+    }
+
+    /// Run `f` and record an undo step if branches moved.
+    pub fn undoable(&mut self, label: &str, f: impl FnOnce(&mut App)) {
+        let before = self.snap(label);
+        f(self);
+        self.push_undo(before, label);
+    }
+
+    fn restore(&mut self, target: &Snap, mode: &str) -> bool {
+        let cur = self.snap("");
+        let track = |a: &mut App, b: &str| {
+            if let Some(up) = target.upstreams.get(b) {
+                a.git_out(&["branch", "--set-upstream-to", up, b]);
+            }
+        };
+        // 1. every branch except the checked-out one goes back to its old position
+        for (b, id) in &target.branches {
+            if cur.head_branch.as_deref() == Some(b.as_str()) || cur.branches.get(b) == Some(id) {
+                continue;
+            }
+            let ids = id.to_string();
+            if self.git_logged(&["branch", "-f", b, &ids]).is_none() {
+                return false;
+            }
+            if !cur.branches.contains_key(b) {
+                track(self, b);
+            }
+        }
+        // 2. HEAD
+        match (&target.head_branch, target.head_id) {
+            (Some(b), Some(id)) if cur.head_branch.as_deref() == Some(b.as_str()) => {
+                if cur.head_id != Some(id) && self.git_logged(&["reset", mode, &id.to_string()]).is_none() {
+                    return false;
+                }
+            }
+            // undoing the very first commit: the branch didn't exist yet
+            (Some(b), None) if cur.head_branch.as_deref() == Some(b.as_str()) => {
+                if cur.head_id.is_some() && self.git_logged(&["update-ref", "-d", &format!("refs/heads/{b}")]).is_none() {
+                    return false;
+                }
+            }
+            (Some(b), _) => {
+                // carry local changes over (they may come from a stash that was popped)
+                let out = self.git_out(&["checkout", b]);
+                if !out.ok {
+                    let out2 = self.git_out(&["checkout", "-m", b]);
+                    if !out2.ok {
+                        self.toast(out.error_line());
+                        return false;
+                    }
+                }
+            }
+            (None, Some(id)) => {
+                if self.git_logged(&["checkout", "--detach", &id.to_string()]).is_none() {
+                    return false;
+                }
+            }
+            (None, None) => {}
+        }
+        // 3. the branch we left: back to its old position, or gone if it didn't exist
+        if let Some(old) = &cur.head_branch
+            && target.head_branch.as_deref() != Some(old.as_str())
+        {
+            match target.branches.get(old) {
+                Some(id) if cur.branches.get(old) != Some(id) => {
+                    let ids = id.to_string();
+                    self.git_logged(&["branch", "-f", old, &ids]);
+                }
+                None => {
+                    self.git_logged(&["branch", "-D", old]);
+                }
+                _ => {}
+            }
+        }
+        // 4. staged changes that went into a rewritten commit
+        if let Some(p) = &target.restage {
+            let mut c = git::command(&self.data.workdir, &["apply", "--index", "--binary", "--whitespace=nowarn", "-"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            let out = git::run_with(c, Some(p));
+            self.log_cmd("git apply --index (restore staged changes)", &out);
+        }
+        // 5. branches created since
+        for b in cur.branches.keys() {
+            if !target.branches.contains_key(b) && cur.head_branch.as_deref() != Some(b.as_str()) && target.head_branch.as_deref() != Some(b.as_str()) {
+                self.git_logged(&["branch", "-D", b]);
+            }
+        }
+        true
+    }
+
+    pub fn do_undo(&mut self) {
+        if self.status.op.is_some() {
+            return self.toast("Finish or abort the merge / rebase first");
+        }
+        let Some(target) = self.undo.pop() else {
+            // nothing from this session: offer the last reflog step
+            let r = git::ok(&self.data.workdir, &["reflog", "-n", "1", "--format=%gs"]).unwrap_or_default();
+            let r = r.trim().to_string();
+            if r.is_empty() {
+                return self.toast("Nothing to undo");
+            }
+            // only simple, whole steps can be undone from the reflog (not the middle of a rebase)
+            if r.starts_with("rebase") || r.starts_with("cherry-pick") || r.starts_with("bisect") {
+                return self.toast("Nothing to undo in this session — the last git step was part of a rebase; see :reflog");
+            }
+            return self.exec(confirm(
+                "Undo the last git action?",
+                vec![format!("Last action (reflog): {r}"), "This moves HEAD back with git reset --keep HEAD@{1}.".into()],
+                "Undo",
+                false,
+                Act::Reset(ObjectId::null(gix::hash::Kind::Sha1), "undo-reflog".into()),
+            ));
+        };
+        let label = target.label.clone();
+        let mut now = self.snap(&label);
+        now.label = label.clone();
+        now.mode = target.mode;
+        // a step that changes nothing any more (e.g. its rebase was aborted): skip it
+        if now.head_branch == target.head_branch && now.head_id == target.head_id && now.branches == target.branches && target.restage.is_none() {
+            self.reload();
+            return self.do_undo();
+        }
+        if self.restore(&target, target.mode) {
+            self.redo.push(now);
+            self.toast(format!("Undid: {label}"));
+        } else {
+            self.undo.push(target);
+        }
+        self.reload();
+    }
+
+    pub fn do_redo(&mut self) {
+        let Some(target) = self.redo.pop() else { return self.toast("Nothing to redo") };
+        let label = target.label.clone();
+        let mut now = self.snap(&label);
+        now.label = label.clone();
+        now.mode = target.mode;
+        let mut t = target.clone();
+        t.restage = None;
+        if self.restore(&t, target.mode) {
+            self.undo.push(now);
+            self.toast(format!("Redid: {label}"));
+        } else {
+            self.redo.push(target);
+        }
+        self.reload();
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    pub fn head_name(&self) -> String {
+        match (&self.data.head_branch, self.data.head_id) {
+            (Some(b), _) => b.clone(),
+            (None, Some(id)) => format!("HEAD@{}", id.to_hex_with_len(7)),
+            _ => "HEAD".into(),
+        }
+    }
+
+    fn remote_for(&self, branch: &str) -> String {
+        self.data
+            .upstreams
+            .get(branch)
+            .map(|u| u.remote.clone())
+            .or_else(|| {
+                let rs = git::ok(&self.data.workdir, &["remote"]).ok()?;
+                let rs: Vec<String> = rs.lines().map(str::to_string).collect();
+                if rs.iter().any(|r| r == "origin") { Some("origin".into()) } else { rs.first().cloned() }
+            })
+            .unwrap_or_else(|| "origin".into())
+    }
+
+    fn has_upstream(&self, branch: &str) -> bool {
+        self.data.upstreams.contains_key(branch) || git::run(&self.data.workdir, &["rev-parse", "--abbrev-ref", &format!("{branch}@{{upstream}}")]).ok
+    }
+
+    pub fn goto_conflicts(&mut self) {
+        self.view = View::Changes;
+        self.last_side = Side::Unstaged;
+        if let Some(e) = self.status.entries.iter().find(|e| e.conflict) {
+            self.sel_u = e.path.clone();
+            self.focus = Focus::CDiff;
+        } else {
+            self.focus = Focus::Unstaged;
+        }
+    }
+
+    /// After a merge / rebase / cherry-pick / revert: conflicts → Changes view.
+    fn after_op(&mut self, out: &Out, ok_msg: &str) {
+        self.reload();
+        if out.ok {
+            self.toast(ok_msg.to_string());
+        } else if self.status.op.is_some() || self.status.conflicts() > 0 {
+            let n = self.status.conflicts();
+            self.toast(if n > 0 { format!("Stopped on {n} conflicted file(s) — pick Ours / Theirs, then mark resolved") } else { "Stopped — continue or abort from the banner menu".to_string() });
+            self.goto_conflicts();
+        } else {
+            self.toast(out.error_line());
+        }
+    }
+
+    fn short(id: &ObjectId) -> String {
+        id.to_hex_with_len(7).to_string()
+    }
+
+    fn commit_of(&self, id: &ObjectId) -> Option<crate::repo::CommitInfo> {
+        if let Some(&i) = self.data.index.get(id) {
+            return self.data.commits.get(i).cloned();
+        }
+        None
+    }
+
+    fn parent_of(&self, id: &ObjectId) -> Option<ObjectId> {
+        if let Some(c) = self.commit_of(id) {
+            return c.parents.first().copied();
+        }
+        git::ok(&self.data.workdir, &["rev-parse", "-q", "--verify", &format!("{id}^")]).ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok())
+    }
+
+    fn is_merge(&self, id: &ObjectId) -> bool {
+        self.commit_of(id).is_some_and(|c| c.parents.len() > 1)
+    }
+
+    fn on_head_chain(&self, id: &ObjectId) -> bool {
+        git::run(&self.data.workdir, &["merge-base", "--is-ancestor", &id.to_string(), "HEAD"]).ok
+    }
+
+    // ---------------------------------------------------------------- history rewriting
+
+    /// Commits `base..HEAD`, oldest first (`base == None`: the whole branch).
+    fn chain(&self, base: Option<ObjectId>) -> Vec<ObjectId> {
+        let range = match base {
+            Some(b) => format!("{b}..HEAD"),
+            None => "HEAD".into(),
+        };
+        git::ok(&self.data.workdir, &["rev-list", "--reverse", &range])
+            .map(|s| s.lines().filter_map(|l| ObjectId::from_hex(l.trim().as_bytes()).ok()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Run `git rebase -i` with our plan (action per commit, oldest first).
+    fn rewrite(&mut self, label: &str, base: Option<ObjectId>, plan: Vec<(RAction, ObjectId)>, msgs: Vec<(ObjectId, String)>, autosquash: bool) {
+        if !autosquash && let Some(why) = self.rewrite_blocker(base, None) {
+            return self.toast(why);
+        }
+        let plan_text: String = plan.iter().map(|(a, id)| format!("{} {id}\n", a.word())).collect();
+        let msgs_text: String = msgs.iter().map(|(id, m)| format!("{id}\0{m}\0")).collect();
+        // the messages live in the git dir: still there if vegit restarts while the rebase is stopped
+        let mf_path = self.data.git_dir.join("vegit-rebase-msgs");
+        let mf_ok = std::fs::write(&mf_path, &msgs_text).map(|_| mf_path);
+        let (Ok(pf), Ok(mf)) = (git::temp_file("plan", &plan_text), mf_ok) else {
+            return self.toast("Couldn't write a temp file");
+        };
+        let base_s = base.map(|b| b.to_string());
+        // cleanup=whitespace + our editor removing only git's own template lines: commit messages
+        // keep lines that start with '#' (issue refs like "#42")
+        let mut args = vec!["-c", "commit.cleanup=whitespace", "rebase", "-i", "--autostash"];
+        if autosquash {
+            args.push("--autosquash");
+        }
+        match &base_s {
+            Some(b) => args.push(b),
+            None => args.push("--root"),
+        }
+        let mut c = git::command(&self.data.workdir, &args);
+        c.env("GIT_SEQUENCE_EDITOR", format!("{} --sequence-editor", git::self_cmd()));
+        if !autosquash || !plan.is_empty() {
+            c.env("VEGIT_PLAN", &pf);
+        }
+        c.env("VEGIT_MSGS", &mf).env("VEGIT_GIT_DIR", &self.data.git_dir).env("VEGIT_STRIP_TEMPLATE", "1");
+        let before = self.snap(label);
+        let out = git::run_with(c, None);
+        let _ = std::fs::remove_file(pf);
+        // stopped on a conflict: the reword messages are still needed when it continues
+        if self.data.git_dir.join("rebase-merge").exists() {
+            self.rebase_msgs = Some(mf);
+        } else {
+            let _ = std::fs::remove_file(mf);
+        }
+        if out.text().contains("Applying autostash resulted in conflicts") {
+            self.log_cmd(&format!("git {}", args.join(" ")), &out);
+            self.push_undo(before, label);
+            self.reload();
+            self.toast("Done, but your local changes conflicted when put back — they are kept in STASHES");
+            return;
+        }
+        self.log_cmd(&format!("git {}", args.join(" ")), &out);
+        self.push_undo(before, label);
+        let pushed = self.data.head_branch.as_ref().is_some_and(|b| self.data.has_upstream(b));
+        let msg = format!("{label}{}", if pushed { " · already pushed? push with force-with-lease" } else { "" });
+        self.after_op(&out, &msg);
+        if out.ok {
+            self.select_head();
+        }
+    }
+
+    fn rewrite_one(&mut self, id: ObjectId, label: &str, f: impl Fn(&mut Vec<(RAction, ObjectId)>, usize) -> bool, msgs: Vec<(ObjectId, String)>, base_of: Option<ObjectId>) {
+        if self.status.op.is_some() {
+            return self.toast("A merge / rebase is in progress — finish or abort it first");
+        }
+        if !self.on_head_chain(&id) {
+            return self.toast("That commit isn't on the current branch");
+        }
+        let base = base_of;
+        let mut plan: Vec<(RAction, ObjectId)> = self.chain(base).into_iter().map(|c| (RAction::Pick, c)).collect();
+        let Some(i) = plan.iter().position(|(_, c)| *c == id) else { return self.toast("Commit not found in the branch") };
+        if !f(&mut plan, i) {
+            return;
+        }
+        self.rewrite(label, base, plan, msgs, false);
+    }
+
+    pub fn do_squash(&mut self, id: ObjectId, fixup: bool) {
+        let Some(p) = self.parent_of(&id) else { return self.toast("No commit below to squash into") };
+        if self.is_merge(&id) || self.is_merge(&p) {
+            return self.toast("Can't squash with a merge commit");
+        }
+        let base = self.parent_of(&p);
+        let a = if fixup { RAction::Fixup } else { RAction::Squash };
+        self.rewrite_one(id, if fixup { "Fixup into the commit below" } else { "Squashed into the commit below" }, move |plan, i| {
+            plan[i].0 = a;
+            i > 0
+        }, vec![], base);
+    }
+
+    pub fn do_drop(&mut self, id: ObjectId) {
+        if self.is_merge(&id) {
+            return self.toast("Can't drop a merge commit");
+        }
+        let base = self.parent_of(&id);
+        self.rewrite_one(id, "Dropped commit", |plan, i| {
+            plan[i].0 = RAction::Drop;
+            true
+        }, vec![], base);
+    }
+
+    pub fn do_move(&mut self, id: ObjectId, dir: isize) {
+        if self.is_merge(&id) {
+            return self.toast("Can't move a merge commit");
+        }
+        if dir < 0 && Some(id) == self.data.head_id {
+            return self.toast("Already the newest commit");
+        }
+        // keep the selection on the moved commit
+        let pos = (self.sel as isize + dir).max(0) as usize;
+        self.do_move_inner(id, dir);
+        if self.status.op.is_none() {
+            self.select_commit_idx(pos);
+        }
+    }
+
+    fn do_move_inner(&mut self, id: ObjectId, dir: isize) {
+        if dir > 0 {
+            // down = swap with its parent
+            let Some(p) = self.parent_of(&id) else { return self.toast("Already the first commit") };
+            let base = self.parent_of(&p);
+            self.rewrite_one(id, "Moved commit down", |plan, i| {
+                if i == 0 {
+                    return false;
+                }
+                plan.swap(i, i - 1);
+                true
+            }, vec![], base);
+        } else {
+            let base = self.parent_of(&id);
+            self.rewrite_one(id, "Moved commit up", |plan, i| {
+                if i + 1 >= plan.len() {
+                    return false;
+                }
+                plan.swap(i, i + 1);
+                true
+            }, vec![], base);
+        }
+    }
+
+    pub fn do_reword(&mut self, id: ObjectId, msg: String) {
+        if Some(id) == self.data.head_id {
+            let Ok(f) = git::temp_file("msg", &msg) else { return };
+            let fs = f.display().to_string();
+            self.undoable("reword", |a| {
+                if a.git_logged(&["commit", "--amend", "--only", "--allow-empty", "-F", &fs]).is_some() {
+                    a.toast("Message updated");
+                }
+            });
+            let _ = std::fs::remove_file(f);
+            self.reload();
+            self.select_head();
+            return;
+        }
+        let base = self.parent_of(&id);
+        self.rewrite_one(id, "Message updated", |plan, i| {
+            plan[i].0 = RAction::Reword;
+            true
+        }, vec![(id, msg)], base);
+    }
+
+    pub fn do_amend_into(&mut self, id: ObjectId) {
+        if self.status.staged().next().is_none() {
+            return self.toast("Nothing staged to amend into this commit");
+        }
+        if Some(id) == self.data.head_id {
+            self.undoable("amend", |a| {
+                if a.git_logged(&["commit", "--amend", "--no-edit"]).is_some() {
+                    a.toast("Amended the last commit");
+                }
+            });
+            self.reload();
+            return;
+        }
+        let base = self.parent_of(&id);
+        // check everything *before* making the fixup commit
+        if let Some(why) = self.rewrite_blocker(base, Some(id)) {
+            return self.toast(why);
+        }
+        let staged = git::run(&self.data.workdir, &["diff", "--cached", "--binary"]).stdout;
+        let mut before = self.snap("amend into commit");
+        before.restage = Some(staged);
+        if self.git_logged(&["commit", "--no-verify", &format!("--fixup={id}")]).is_none() {
+            return;
+        }
+        let n = self.undo.len();
+        self.rewrite("Amended staged changes into the commit", base, vec![], vec![], true);
+        // one undo step for both commands, which also puts the staged changes back
+        self.undo.truncate(n);
+        before.mode = "--keep";
+        self.undo.push(before);
+        self.redo.clear();
+        if self.status.op.is_some() {
+            self.toast("Stopped on a conflict — resolve and continue; aborting puts your staged changes back");
+        }
+    }
+
+    /// Why history from `base` to HEAD can't be rewritten (or None).
+    fn rewrite_blocker(&self, base: Option<ObjectId>, target: Option<ObjectId>) -> Option<String> {
+        if self.status.op.is_some() {
+            return Some("A merge / rebase is in progress — finish or abort it first".into());
+        }
+        if self.data.head_branch.is_none() {
+            return Some("Check out a branch first (HEAD is detached)".into());
+        }
+        if let Some(t) = target
+            && !self.on_head_chain(&t)
+        {
+            return Some("That commit isn't on the current branch".into());
+        }
+        let range = match base {
+            Some(b) => format!("{b}..HEAD"),
+            None => "HEAD".into(),
+        };
+        let merges = git::ok(&self.data.workdir, &["rev-list", "--merges", &range]).unwrap_or_default();
+        if !merges.trim().is_empty() {
+            return Some("There are merge commits in between — vegit only rewrites straight history".into());
+        }
+        // the oldest rewritten commit must not be shared with another local branch
+        let first = git::ok(&self.data.workdir, &["rev-list", "--reverse", &range]).unwrap_or_default();
+        if let Some(c) = first.lines().next() {
+            let others = git::ok(&self.data.workdir, &["for-each-ref", "--contains", c, "--format=%(refname:short)", "refs/heads"]).unwrap_or_default();
+            let cur = self.data.head_branch.clone().unwrap_or_default();
+            if let Some(o) = others.lines().find(|b| *b != cur) {
+                return Some(format!("Those commits are also on '{o}' — rewriting them here would duplicate them"));
+            }
+        }
+        None
+    }
+
+    pub fn open_irebase(&mut self, base: ObjectId) {
+        if self.data.head_branch.is_none() {
+            return self.toast("Check out a branch first");
+        }
+        let chain = self.chain(Some(base));
+        if chain.is_empty() {
+            return self.toast("No commits after this one on the current branch");
+        }
+        let items = chain
+            .iter()
+            .rev()
+            .map(|id| IRItem {
+                id: *id,
+                summary: self.commit_of(id).map(|c| c.summary).unwrap_or_else(|| Self::short(id)),
+                action: RAction::Pick,
+                msg: None,
+            })
+            .collect();
+        self.popups.push(Popup::IRebase(IRebase { base, label: Self::short(&base), items, sel: 0 }));
+    }
+
+    pub fn run_irebase(&mut self, ir: IRebase) {
+        let plan: Vec<(RAction, ObjectId)> = ir.items.iter().rev().map(|i| (i.action, i.id)).collect();
+        let msgs: Vec<(ObjectId, String)> = ir.items.iter().filter_map(|i| i.msg.clone().map(|m| (i.id, m))).collect();
+        // squash / fixup need a kept commit before them (dropped ones don't count)
+        let mut kept = false;
+        for (a, _) in &plan {
+            match a {
+                RAction::Squash | RAction::Fixup if !kept => return self.toast("squash / fixup needs a kept (picked) commit below it"),
+                RAction::Drop => {}
+                _ => kept = true,
+            }
+        }
+        self.rewrite("Interactive rebase done", Some(ir.base), plan, msgs, false);
+    }
+
+    // ---------------------------------------------------------------- remote
+
+    pub fn fetch(&mut self) {
+        self.spawn_job(vec!["fetch".into(), "--all".into(), "--prune".into()], "fetching…", After::Fetch);
+    }
+
+    pub fn pull(&mut self, rebase: bool, then_push: Option<(String, bool, bool)>) {
+        let Some(b) = self.data.head_branch.clone() else { return self.toast("Detached HEAD — check out a branch first") };
+        if !self.has_upstream(&b) {
+            return self.toast(format!("'{b}' has no upstream yet — push it first"));
+        }
+        let snap = self.snap("pull");
+        let mode = if rebase { "--rebase" } else { "--no-rebase" };
+        self.spawn_job(vec!["pull".into(), mode.into(), "--autostash".into()], "pulling…", After::Pull { then_push, snap: Box::new(snap) });
+    }
+
+    pub fn push_branch(&mut self, branch: &str, force: bool, tags: bool, open_pr: bool) {
+        let remote = self.remote_for(branch);
+        let mut args: Vec<String> = vec!["push".into()];
+        if force {
+            args.push("--force-with-lease".into());
+        }
+        if !self.has_upstream(branch) {
+            args.push("-u".into());
+        }
+        if tags {
+            args.push("--tags".into());
+        }
+        args.push(remote);
+        // push to the configured upstream branch (it may have another name)
+        match self.data.upstreams.get(branch) {
+            Some(u) if !u.merge.is_empty() => args.push(format!("refs/heads/{branch}:{}", u.merge)),
+            _ => args.push(branch.into()),
+        }
+        self.spawn_job(args, &format!("pushing {branch}…"), After::Push { branch: branch.into(), tags, force, open_pr });
+    }
+
+    pub fn open_pr(&mut self, branch: Option<String>) {
+        let Some(b) = branch.or_else(|| self.data.head_branch.clone()) else { return self.toast("No branch to open a pull request for") };
+        let Some(f) = self.forge.clone() else { return self.toast("No GitHub / GitLab / Gitea / Bitbucket remote found") };
+        if let Some(pr) = self.prs.get(&b) {
+            let url = f.pr_url(pr.number);
+            return self.open_url(&url);
+        }
+        let remote = self.remote_for(&b);
+        // the branch name on the remote (upstream may differ)
+        let remote_b = self.data.upstreams.get(&b).map(|u| u.merge.trim_start_matches("refs/heads/").to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| b.clone());
+        if !self.data.refs.iter().any(|r| r.kind == RefKind::Remote && r.name == format!("{remote}/{remote_b}")) {
+            self.toast(format!("Pushing {b} first…"));
+            return self.push_branch(&b, false, false, true);
+        }
+        let target = git::ok(&self.data.workdir, &["symbolic-ref", "--short", &format!("refs/remotes/{remote}/HEAD")])
+            .ok()
+            .map(|s| s.trim().trim_start_matches(&format!("{remote}/")).to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if self.data.refs.iter().any(|r| r.name == "main") { "main".into() } else { "master".into() });
+        if remote_b == target {
+            return self.toast(format!("'{b}' is the target branch — open a {} from a feature branch", f.abbr()));
+        }
+        let url = f.new_pr_url(&remote_b, &target);
+        self.open_url(&url);
+    }
+
+    pub fn open_url(&mut self, url: &str) {
+        // tests: show the URL instead of opening a browser
+        if std::env::var_os("VEGIT_NO_BROWSER").is_some() {
+            return self.toast(format!("Would open {url}"));
+        }
+        match sys::open_url(url) {
+            Ok(()) => self.toast(format!("Opened {}", url.trim_start_matches("https://"))),
+            Err(e) => self.toast(format!("Couldn't open the browser: {e}")),
+        }
+    }
+
+    /// GitHub: open PRs per branch via the `gh` CLI, in the background.
+    pub fn load_prs(&mut self) {
+        let Some(f) = &self.forge else { return };
+        if f.kind != forge::Kind::GitHub || !sys::has_program("gh") {
+            return;
+        }
+        let tx = self.pr_tx.clone();
+        let dir = self.data.workdir.clone();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("gh")
+                .current_dir(dir)
+                .args(["pr", "list", "--state", "open", "--limit", "100", "--json", "number,headRefName,isDraft,statusCheckRollup"])
+                .stdin(std::process::Stdio::null())
+                .output();
+            if let Ok(o) = out
+                && o.status.success()
+            {
+                let _ = tx.send(parse_prs(&String::from_utf8_lossy(&o.stdout)));
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- refs
+
+    pub fn checkout(&mut self, name: &str) {
+        let is_local = self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == name);
+        let is_tag = self.data.refs.iter().any(|r| r.kind == RefKind::Tag && r.name == name);
+        let args: Vec<String> = if is_local {
+            vec!["checkout".into(), name.into()]
+        } else if let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Remote && r.name == name) {
+            let local = r.name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_else(|| r.name.clone());
+            if self.data.refs.iter().any(|x| x.kind == RefKind::Local && x.name == local) {
+                vec!["checkout".into(), local]
+            } else {
+                vec!["checkout".into(), "--track".into(), name.into()]
+            }
+        } else if is_tag {
+            vec!["checkout".into(), "--detach".into(), name.into()]
+        } else {
+            vec!["checkout".into(), name.into()]
+        };
+        let before = self.snap("checkout");
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = self.git_out(&a);
+        if out.ok {
+            self.push_undo(before, &format!("checkout {name}"));
+            let shown = args.last().map(|a| a.trim_start_matches("origin/").to_string()).unwrap_or_else(|| name.to_string());
+            self.toast(format!("Switched to {shown}"));
+            self.reload();
+            self.select_head();
+        } else if out.text().contains("would be overwritten") {
+            self.popups.push(Popup::Menu(Menu::new(
+                "Your local changes would be overwritten by checkout",
+                vec![item("s", "Stash changes, checkout, then bring them back", Act::StashAndCheckout(name.into())), SEP, item("Esc", "Cancel", Act::None)],
+            )));
+        } else {
+            self.toast(out.error_line());
+        }
+    }
+
+    pub fn stash_and_checkout(&mut self, name: &str) {
+        if self.git_logged(&["stash", "push", "-u", "-m", &format!("vegit: auto-stash before checkout {name}")]).is_none() {
+            return;
+        }
+        let target = name.to_string();
+        self.checkout(&target);
+        let out = self.git_out(&["stash", "pop"]);
+        if !out.ok {
+            self.toast("Checked out, but the stash didn't apply cleanly — it's kept in STASHES");
+        }
+        self.reload();
+    }
+
+    pub fn checkout_commit(&mut self, id: ObjectId, label: &str) {
+        let before = self.snap("checkout");
+        if self.git_logged(&["checkout", "--detach", &id.to_string()]).is_some() {
+            self.push_undo(before, &format!("checkout {label}"));
+            self.toast(format!("Detached HEAD at {label} — create a branch (b) to commit here"));
+        }
+        self.reload();
+        self.select_head();
+    }
+
+    pub fn delete_branch(&mut self, name: &str, force: bool) {
+        let before = self.snap("delete branch");
+        let out = self.git_out(&["branch", if force { "-D" } else { "-d" }, name]);
+        if out.ok {
+            self.push_undo(before, &format!("delete branch {name}"));
+            self.toast(format!("Deleted {name}"));
+            self.reload();
+        } else if out.text().contains("not fully merged") {
+            self.exec(confirm(
+                format!("'{name}' is not fully merged"),
+                vec!["Its commits aren't in any other branch.".into(), "Delete anyway? (z can bring it back while vegit is open)".into()],
+                "Delete",
+                true,
+                Act::ForceDeleteBranch(name.into()),
+            ));
+        } else {
+            self.toast(out.error_line());
+        }
+    }
+
+    pub fn merge(&mut self, name: &str, mode: MergeMode) {
+        if self.status.op.is_some() {
+            return self.toast("A merge / rebase is in progress — finish or abort it first");
+        }
+        let mut args = vec!["merge"];
+        match mode {
+            MergeMode::NoFf => args.push("--no-ff"),
+            MergeMode::Squash => args.push("--squash"),
+            MergeMode::FastForward => {}
+        }
+        args.push(name);
+        let before = self.snap("merge");
+        let out = self.git_out(&args);
+        self.push_undo(before, &format!("merge {name}"));
+        if out.ok && mode == MergeMode::Squash {
+            self.reload();
+            self.toast(format!("Squashed {name} — now commit it"));
+            return self.open_commit(false);
+        }
+        let msg = if out.text().contains("Already up to date") { "Already up to date".to_string() } else { format!("Merged {name} into {}", self.head_name()) };
+        self.after_op(&out, &msg);
+    }
+
+    pub fn rebase_onto(&mut self, name: &str) {
+        if self.status.op.is_some() {
+            return self.toast("A merge / rebase is in progress — finish or abort it first");
+        }
+        if self.data.head_branch.is_none() {
+            return self.toast("Check out a branch before rebasing");
+        }
+        let before = self.snap("rebase");
+        let out = self.git_out(&["rebase", "--autostash", name]);
+        self.push_undo(before, &format!("rebase onto {name}"));
+        let msg = if out.text().contains("is up to date") { "Already on top of it".to_string() } else { format!("Rebased {} onto {name}", self.head_name()) };
+        self.after_op(&out, &msg);
+        self.select_head();
+    }
+
+    pub fn op_cmd(&mut self, what: &str) {
+        let Some(op) = self.status.op.clone() else { return self.toast("Nothing in progress") };
+        use crate::status::OpKind::*;
+        let verb = match op.kind {
+            Merge | SquashMerge => "merge",
+            Rebase => "rebase",
+            CherryPick => "cherry-pick",
+            Revert => "revert",
+        };
+        if what == "--continue" {
+            if self.status.conflicts() > 0 {
+                return self.toast("Resolve the conflicted files first");
+            }
+            if op.kind == Merge {
+                let out = self.git_out(&["commit", "--no-edit"]);
+                return self.after_op(&out, "Merge committed");
+            }
+        }
+        if what == "--skip" && matches!(op.kind, Merge | SquashMerge) {
+            return self.toast("A merge can't skip — abort it instead");
+        }
+        if op.kind == SquashMerge {
+            if what == "--continue" {
+                return self.open_commit(false);
+            }
+            let out = self.git_out(&["reset", "--merge"]);
+            let _ = std::fs::remove_file(self.data.git_dir.join("SQUASH_MSG"));
+            return self.after_op(&out, "Squash merge aborted");
+        }
+        let out = if op.kind == Rebase && what != "--abort" {
+            let mut c = git::command(&self.data.workdir, &["-c", "commit.cleanup=whitespace", "rebase", what]);
+            c.env("VEGIT_GIT_DIR", &self.data.git_dir).env("VEGIT_STRIP_TEMPLATE", "1");
+            if let Some(m) = &self.rebase_msgs {
+                c.env("VEGIT_MSGS", m);
+            }
+            let o = git::run_with(c, None);
+            self.log_cmd(&format!("git rebase {what}"), &o);
+            o
+        } else {
+            self.git_out(&[verb, what])
+        };
+        if !self.data.git_dir.join("rebase-merge").exists()
+            && let Some(m) = self.rebase_msgs.take()
+        {
+            let _ = std::fs::remove_file(m);
+        }
+        // an empty cherry-pick (already on the branch): skip it instead of getting stuck
+        if op.kind == CherryPick && what == "--continue" && out.text().contains("now empty") {
+            let o = self.git_out(&["cherry-pick", "--skip"]);
+            return self.after_op(&o, "That commit was already on the branch — skipped");
+        }
+        // aborting the rebase of "amend into commit": also drop the fixup commit it made
+        if what == "--abort"
+            && out.ok
+            && self.undo.last().is_some_and(|u| u.label == "amend into commit")
+            && git::ok(&self.data.workdir, &["log", "-1", "--format=%s"]).is_ok_and(|s| s.starts_with("fixup! "))
+        {
+            self.reload();
+            self.do_undo();
+            self.toast("Amend aborted — your staged changes are back");
+            self.view = View::Changes;
+            self.focus = Focus::Staged;
+            return;
+        }
+        let msg = match what {
+            "--abort" => format!("{verb} aborted — back to before it started"),
+            "--skip" => "Skipped that commit".to_string(),
+            _ => format!("{verb} continued"),
+        };
+        self.after_op(&out, &msg);
+        if self.status.op.is_none() {
+            self.view = View::Log;
+            self.focus = Focus::Commits;
+            self.select_head();
+        }
+    }
+
+    pub fn cherry_pick(&mut self, ids: Vec<ObjectId>) {
+        let mut list: Vec<ObjectId> = ids.into_iter().filter(|id| !self.is_merge(id) && Some(*id) != self.data.head_id).collect();
+        if list.is_empty() {
+            return self.toast("Nothing to cherry-pick (it is already here, or a merge commit)");
+        }
+        // oldest first
+        list.sort_by_key(|id| std::cmp::Reverse(self.data.index.get(id).copied().unwrap_or(0)));
+        let mut args: Vec<String> = vec!["cherry-pick".into()];
+        args.extend(list.iter().map(|i| i.to_string()));
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let before = self.snap("cherry-pick");
+        let mut out = self.git_out(&a);
+        // commits that are already on the branch become empty: drop them and go on
+        while !out.ok && out.text().contains("now empty") {
+            out = self.git_out(&["cherry-pick", "--skip"]);
+        }
+let before_head = before.head_id;
+        self.push_undo(before, "cherry-pick");
+        let moved = self.snap("").head_id != before_head;
+        let msg = if moved { format!("Cherry-picked {} commit(s) into {}", list.len(), self.head_name()) } else { "Nothing new — those changes are already on the branch".to_string() };
+        self.after_op(&out, &msg);
+        self.range_log = None;
+        self.select_head();
+    }
+
+    pub fn revert(&mut self, ids: Vec<ObjectId>) {
+        let before = self.snap("revert");
+        if !ids.iter().any(|i| self.is_merge(i)) {
+            // newest first, as one sequence: after a conflict, continue reverts the rest
+            let mut list = ids.clone();
+            list.sort_by_key(|id| self.data.index.get(id).copied().unwrap_or(0));
+            let mut args: Vec<String> = vec!["revert".into(), "--no-edit".into()];
+            args.extend(list.iter().map(|i| i.to_string()));
+            let a: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = self.git_out(&a);
+            self.push_undo(before, "revert");
+            self.range_log = None;
+            self.after_op(&out, &format!("Created {} revert commit(s)", list.len()));
+            self.select_head();
+            return;
+        }
+        let mut n = 0;
+        for id in ids {
+            let ids = id.to_string();
+            let args: Vec<&str> = if self.is_merge(&id) { vec!["revert", "--no-edit", "-m", "1", &ids] } else { vec!["revert", "--no-edit", &ids] };
+            let out = self.git_out(&args);
+            if !out.ok {
+                self.push_undo(before, "revert");
+                return self.after_op(&out, "");
+            }
+            n += 1;
+        }
+        self.push_undo(before, "revert");
+        self.range_log = None;
+        self.reload();
+        self.toast(format!("Created {n} revert commit(s)"));
+        self.select_head();
+    }
+
+    pub fn reset(&mut self, id: ObjectId, mode: &str) {
+        if mode == "undo-reflog" {
+            let r = git::ok(&self.data.workdir, &["reflog", "-n", "1", "--format=%gs"]).unwrap_or_default();
+            if let Some(rest) = r.trim().strip_prefix("checkout: moving from ")
+                && let Some((from, _)) = rest.split_once(" to ")
+            {
+                let from = from.to_string();
+                self.git_logged(&["checkout", &from]);
+            } else {
+                self.git_logged(&["reset", "--keep", "HEAD@{1}"]);
+            }
+            self.reload();
+            return;
+        }
+        let before = self.snap("reset");
+        if self.git_logged(&["reset", &format!("--{mode}"), &id.to_string()]).is_some() {
+            self.push_undo(before, &format!("reset --{mode}"));
+            self.toast(format!("Reset ({mode}) → {}", Self::short(&id)));
+        }
+        self.reload();
+        self.select_head();
+    }
+
+    // ---------------------------------------------------------------- bisect
+
+    pub fn bisect_start(&mut self, bad: ObjectId) {
+        if self.status.bisecting {
+            return self.bisect_mark(false);
+        }
+        if self.git_logged(&["bisect", "start"]).is_none() {
+            return;
+        }
+        self.git_logged(&["bisect", "bad", &bad.to_string()]);
+        self.reload();
+        self.toast("Bisect started — now mark a commit that works as good");
+    }
+
+    pub fn bisect_mark(&mut self, good: bool) {
+        if !self.status.bisecting {
+            return self.toast("Start a bisect first (B on a broken commit)");
+        }
+        let Some(c) = self.data.commits.get(self.sel).map(|c| c.id) else { return };
+        let out = self.git_out(&["bisect", if good { "good" } else { "bad" }, &c.to_string()]);
+        let text = out.text();
+        self.reload();
+        if let Some(line) = text.lines().find(|l| l.contains("is the first bad commit")) {
+            let sha = line.split_whitespace().next().unwrap_or("").to_string();
+            let mut lines = vec![vec![(format!("{sha} is the first bad commit"), Tone::Bad)], vec![]];
+            lines.extend(text.lines().skip_while(|l| !l.contains("is the first bad commit")).skip(1).take(12).map(|l| vec![(l.to_string(), Tone::Normal)]));
+            lines.push(vec![]);
+            lines.push(vec![("Run :bisect reset (or x → Exit bisect) to go back.".into(), Tone::Dim)]);
+            self.popups.push(Popup::Info(Info { title: "Bisect found it".into(), lines, off: 0, width: 90 }));
+            if let Ok(id) = ObjectId::from_hex(sha.as_bytes())
+                && let Some(&i) = self.data.index.get(&id)
+            {
+                self.select_commit_idx(i);
+            }
+        } else if out.ok {
+            let steps = text.lines().find(|l| l.starts_with("Bisecting:")).unwrap_or("").to_string();
+            self.toast(if steps.is_empty() { "Marked".to_string() } else { steps });
+            self.select_head();
+        } else {
+            self.toast(out.error_line());
+        }
+    }
+
+    // ---------------------------------------------------------------- stash
+
+    pub fn stash_push(&mut self, msg: &str, untracked: bool, keep_index: bool, staged: bool) {
+        let mut args = vec!["stash", "push"];
+        if staged {
+            args.push("--staged");
+        } else if untracked {
+            args.push("-u");
+        }
+        if keep_index {
+            args.push("--keep-index");
+        }
+        let m = if msg.trim().is_empty() { None } else { Some(msg.trim().to_string()) };
+        if let Some(m) = &m {
+            args.extend(["-m", m]);
+        }
+        match self.git_logged(&args) {
+            Some(out) if out.contains("No local changes to save") => self.toast("Nothing to stash with these options"),
+            Some(_) => self.toast("Stashed — see STASHES in the sidebar"),
+            None => {}
+        }
+        self.reload();
+    }
+
+    pub fn stash_files(&mut self, paths: &[String]) {
+        let mut args = vec!["stash", "push", "-u", "-m"];
+        let msg = format!("{} file(s)", paths.len());
+        args.push(&msg);
+        args.push("--");
+        args.extend(paths.iter().map(String::as_str));
+        if self.git_logged(&args).is_some() {
+            self.toast(format!("Stashed {}", if paths.len() == 1 { paths[0].clone() } else { msg.clone() }));
+        }
+        self.range_f = None;
+        self.reload();
+    }
+
+    pub fn stash_apply(&mut self, i: usize, pop: bool) {
+        if self.stashes.get(i).is_none() {
+            return self.toast("No stash");
+        }
+        let r = format!("stash@{{{i}}}");
+        // --index brings staged changes back staged; if git can't, fall back to a plain apply
+        let mut out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, "--index", &r]);
+        if !out.ok && self.status.conflicts() == 0 && !out.text().contains("CONFLICT") {
+            out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, &r]);
+        }
+        self.reload();
+        if out.ok {
+            self.toast(if pop { "Stash popped" } else { "Stash applied (kept in STASHES)" });
+        } else if self.status.conflicts() > 0 {
+            self.toast("The stash conflicts with your changes — resolve, then mark resolved");
+            self.goto_conflicts();
+        } else {
+            self.toast(out.error_line());
+        }
+    }
+
+    /// git has no "rename stash": drop stash@{0..=i} and store them back in the same order, the
+    /// renamed one with its new message (keeping the "On <branch>:" prefix).
+    pub fn stash_rename(&mut self, i: usize, msg: &str) {
+        let list: Vec<(String, String)> = self.stashes.iter().take(i + 1).map(|s| (s.id.to_string(), s.branch.clone())).collect();
+        if list.len() != i + 1 {
+            return self.toast("No such stash");
+        }
+        let full = |s: &crate::gitcli::StashInfo| {
+            let raw = git::ok(&self.data.workdir, &["log", "-1", "--format=%gs", "-g", &format!("stash@{{{}}}", s.index)]).unwrap_or_default();
+            raw.trim().to_string()
+        };
+        let msgs: Vec<String> = self.stashes.iter().take(i + 1).map(full).collect();
+        for _ in 0..=i {
+            if self.git_logged(&["stash", "drop", "-q", "stash@{0}"]).is_none() {
+                return self.reload();
+            }
+        }
+        for k in (0..=i).rev() {
+            let m = if k == i {
+                let b = &list[k].1;
+                if b.is_empty() { msg.to_string() } else { format!("On {b}: {msg}") }
+            } else {
+                msgs[k].clone()
+            };
+            self.git_logged(&["stash", "store", "-m", &m, &list[k].0]);
+        }
+        self.toast("Stash renamed");
+        self.reload();
+    }
+
+    // ---------------------------------------------------------------- worktrees / submodules / repos
+
+    pub fn switch_repo(&mut self, path: PathBuf) {
+        match crate::repo::open(&path) {
+            Ok(data) => {
+                sys::remember_repo(&data.workdir);
+                self.reset_with(data);
+                self.toast(format!("Opened {}", path.display()));
+            }
+            Err(e) => self.toast(format!("Couldn't open: {e}")),
+        }
+    }
+
+    // ---------------------------------------------------------------- commit
+
+    pub fn open_commit(&mut self, amend: bool) {
+        if amend && self.data.head_id.is_none() {
+            return self.toast("Nothing to amend yet — make the first commit");
+        }
+        if let Some(op) = &self.status.op
+            && op.kind == crate::status::OpKind::Rebase
+        {
+            return self.op_cmd("--continue");
+        }
+        if self.status.conflicts() > 0 {
+            return self.toast("Resolve the conflicted files first");
+        }
+        let staged = self.status.staged().count();
+        let merging = self.status.op.as_ref().is_some_and(|o| o.kind == crate::status::OpKind::Merge);
+        if staged == 0 && !amend && !merging {
+            if self.status.entries.is_empty() {
+                return self.toast("Nothing to commit");
+            }
+            return self.exec(confirm("Nothing staged", vec!["Stage everything and commit?".into()], "Stage all", false, Act::CommitStageAll(false)));
+        }
+        let (subj, body) = if amend {
+            let c = self.data.head_id.and_then(|h| self.commit_of(&h));
+            c.map(|c| (c.summary, c.body)).unwrap_or_default()
+        } else if merging || staged > 0 {
+            let m = std::fs::read_to_string(self.data.git_dir.join(if merging { "MERGE_MSG" } else { "SQUASH_MSG" })).unwrap_or_default();
+            let m: Vec<&str> = m.lines().filter(|l| !l.starts_with('#')).collect();
+            let s = m.first().map(|s| s.to_string()).unwrap_or_default();
+            let b = m.get(1..).map(|r| r.join("\n").trim().to_string()).unwrap_or_default();
+            if s.is_empty() { (self.draft_msg.0.clone(), self.draft_msg.1.clone()) } else { (s, b) }
+        } else {
+            (self.draft_msg.0.clone(), self.draft_msg.1.clone())
+        };
+        let title = if merging {
+            "Commit merge".to_string()
+        } else if amend {
+            format!("Amend commit {}", self.data.head_id.map(|h| Self::short(&h)).unwrap_or_default())
+        } else {
+            format!("Commit to {}", self.head_name())
+        };
+        let mut f = Form::new(
+            title,
+            vec![
+                text("s", "Summary (subject)", &subj, "e.g. Add line-by-line staging"),
+                area("d", "Description (optional)", &body),
+                check("p", "Push right after committing", false, ""),
+            ],
+            if amend { "Amend" } else { "Commit" },
+            FormKind::Commit { amend },
+        );
+        f.desc = vec![format!("{staged} file(s) staged")];
+        self.popups.push(Popup::Form(f));
+    }
+
+    pub fn commit(&mut self, subject: &str, body: &str, amend: bool, push: bool) {
+        // keep the description's own indentation (only blank lines around it go)
+        let body = body.trim_end().trim_start_matches(['\n', '\r']);
+        let msg = if body.trim().is_empty() { subject.trim().to_string() } else { format!("{}\n\n{body}", subject.trim()) };
+        let Ok(f) = git::temp_file("commit", &msg) else { return self.toast("Couldn't write a temp file") };
+        let fs = f.display().to_string();
+        let mut args = vec!["commit", "-F", &fs];
+        if amend {
+            args.push("--amend");
+        }
+        let merging = self.status.op.as_ref().is_some_and(|o| o.kind == crate::status::OpKind::Merge);
+        let before = self.snap("commit");
+        let out = self.git_out(&args);
+        let _ = std::fs::remove_file(&f);
+        if out.ok {
+            // undoing a merge commit goes back to before the merge (not to "changes staged")
+            self.push_undo(before, if amend { "amend" } else if merging { "merge" } else { "commit" });
+            self.draft_msg = (String::new(), String::new());
+            let first = out.stdout.lines().next().unwrap_or("").to_string();
+            self.toast(if first.is_empty() { "Committed".to_string() } else { first });
+            self.reload();
+            self.select_head();
+            if push && let Some(b) = self.data.head_branch.clone() {
+                self.push_branch(&b, false, false, false);
+            }
+        } else {
+            // keep what was typed for the next try
+            self.draft_msg = (subject.into(), body.into());
+            let e = out.error_line();
+            self.toast(if e.contains("gpg") || e.contains("sign") { format!("Signing failed: {e}") } else { e });
+            self.reload();
+        }
+    }
+}
+
+/// How undo moves HEAD back for an action (see `Snap::mode`).
+fn undo_mode(label: &str) -> &'static str {
+    match label {
+        "commit" | "amend" | "reword" | "reset --soft" => "--soft",
+        "reset --mixed" => "--mixed",
+        _ => "--keep",
+    }
+}
+
+pub fn parse_prs(json: &str) -> HashMap<String, PrInfo> {
+    let mut m = HashMap::new();
+    let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(json) else { return m };
+    for pr in arr {
+        let (Some(n), Some(b)) = (pr.get("number").and_then(|v| v.as_u64()), pr.get("headRefName").and_then(|v| v.as_str())) else { continue };
+        let draft = pr.get("isDraft").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut ci = "";
+        if let Some(checks) = pr.get("statusCheckRollup").and_then(|v| v.as_array())
+            && !checks.is_empty()
+        {
+            let word = |c: &serde_json::Value, k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or("").to_uppercase();
+            let failed = checks.iter().any(|c| matches!(word(c, "conclusion").as_str(), "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED") || matches!(word(c, "state").as_str(), "FAILURE" | "ERROR"));
+            let running = checks.iter().any(|c| {
+                let st = word(c, "status");
+                let s2 = word(c, "state");
+                (!st.is_empty() && st != "COMPLETED") || s2 == "PENDING" || s2 == "EXPECTED"
+            });
+            ci = if failed { "fail" } else if running { "run" } else { "ok" };
+        }
+        m.insert(b.to_string(), PrInfo { number: n, draft, ci });
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_gh_pr_list() {
+        let j = r#"[{"number":12,"headRefName":"feature/x","isDraft":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]},
+                   {"number":13,"headRefName":"wip","isDraft":true,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":""}]},
+                   {"number":14,"headRefName":"bad","isDraft":false,"statusCheckRollup":[{"state":"FAILURE"}]}]"#;
+        let m = super::parse_prs(j);
+        assert_eq!((m["feature/x"].number, m["feature/x"].ci), (12, "ok"));
+        assert!(m["wip"].draft && m["wip"].ci == "run");
+        assert_eq!(m["bad"].ci, "fail");
+    }
+}

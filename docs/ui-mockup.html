@@ -1,0 +1,1339 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>GitView — Mockup giao diện (review)</title>
+<style>
+:root{--sbw:250px;--listh:340px;--filesw:330px;--chlw:400px}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden}
+body{font:13px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",sans-serif;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+body.dark{--bg:#1c1d20;--panel:#232428;--panel2:#2a2c31;--panel3:#33353b;--border:#3a3c43;--text:#dcdee3;--muted:#8d929c;--faint:#5f646d;--accent:#4c8dff;--accent-weak:rgba(76,141,255,.16);--sel:#2b4473;--hover:rgba(255,255,255,.05);--add:#3fb950;--del:#f85149;--add-bg:rgba(46,160,67,.14);--del-bg:rgba(248,81,73,.14);--add-strong:rgba(46,160,67,.38);--del-strong:rgba(248,81,73,.38);--warn:#d29922;--shadow:0 12px 34px rgba(0,0,0,.55)}
+body.light{--bg:#eceef1;--panel:#ffffff;--panel2:#f6f7f9;--panel3:#eceef2;--border:#dcdfe4;--text:#1f2328;--muted:#656d76;--faint:#a0a7af;--accent:#2f6fec;--accent-weak:rgba(47,111,236,.12);--sel:#d6e4ff;--hover:rgba(0,0,0,.04);--add:#1a7f37;--del:#cf222e;--add-bg:#e6ffec;--del-bg:#ffebe9;--add-strong:#abf2bc;--del-strong:#ffc1bc;--warn:#9a6700;--shadow:0 12px 34px rgba(0,0,0,.18)}
+.mono,code,kbd{font-family:"SF Mono",ui-monospace,Menlo,Consolas,monospace;font-size:12px}
+code{background:var(--panel3);padding:0 4px;border-radius:4px}
+button{font:inherit;color:inherit}
+input,textarea,select{font:inherit;color:var(--text);background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:5px 8px;outline:none}
+input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-weak)}
+input:disabled{opacity:.7}
+.btn{background:var(--panel3);border:1px solid var(--border);border-radius:6px;padding:4px 11px;cursor:pointer;white-space:nowrap}
+.btn:hover{filter:brightness(1.12)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.danger{background:var(--del);border-color:var(--del);color:#fff}
+.btn.sm{padding:1px 8px;font-size:12px}
+.btn:disabled{opacity:.45;cursor:default;filter:none}
+.muted{color:var(--muted)}
+mark{background:#f5c518;color:#111;border-radius:2px}
+::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:var(--panel3);border-radius:6px;border:2px solid transparent;background-clip:padding-box}
+body.dragging{cursor:grabbing;user-select:none}
+
+#app{display:grid;grid-template-rows:38px 58px minmax(0,1fr) auto 24px;height:100vh}
+/* titlebar + tabs */
+#titlebar{display:flex;align-items:flex-end;gap:2px;padding:0 10px;background:var(--panel2);border-bottom:1px solid var(--border);user-select:none}
+.lights{display:flex;gap:8px;align-self:center;margin-right:16px}
+.lights i{width:12px;height:12px;border-radius:50%;display:block}
+.tab{display:flex;align-items:center;gap:8px;padding:6px 14px;border-radius:8px 8px 0 0;color:var(--muted);cursor:pointer;border:1px solid transparent;border-bottom:none}
+.tab.active{background:var(--panel);color:var(--text);border-color:var(--border);margin-bottom:-1px}
+.tab .x{opacity:0;font-size:11px}.tab:hover .x{opacity:.6}
+.tab-add{padding:6px 10px;color:var(--muted);cursor:pointer}
+/* toolbar */
+#toolbar{display:flex;align-items:center;gap:2px;padding:0 10px;background:var(--panel);border-bottom:1px solid var(--border);user-select:none}
+.tb{position:relative;display:flex;flex-direction:column;align-items:center;gap:2px;min-width:54px;padding:5px 6px;border-radius:7px;cursor:pointer;background:none;border:none;color:var(--text)}
+.tb:hover{background:var(--hover)}
+.tb svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.tb span{font-size:11px;color:var(--muted)}
+.tbb{position:absolute;top:1px;right:7px;font-size:10px;background:var(--accent);color:#fff;border-radius:8px;padding:0 5px;font-weight:600;line-height:15px}
+.tbb:empty{display:none}
+.tb-sep{width:1px;height:34px;background:var(--border);margin:0 6px}
+.tb-sp{flex:1}
+.palbtn{display:flex;align-items:center;gap:8px;width:300px;background:var(--panel2);border:1px solid var(--border);border-radius:7px;padding:6px 10px;color:var(--muted);cursor:pointer}
+.palbtn kbd{margin-left:auto;opacity:.7}
+.spin svg{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+/* layout */
+#main{display:grid;grid-template-columns:var(--sbw) 5px minmax(0,1fr);min-height:0}
+.split-v{cursor:col-resize;background:linear-gradient(var(--border),var(--border)) center/1px 100% no-repeat}
+.split-h{cursor:row-resize;background:linear-gradient(var(--border),var(--border)) center/100% 1px no-repeat}
+.split-v:hover,.split-h:hover{background-color:var(--accent-weak)}
+/* sidebar */
+#sidebar{background:var(--panel2);display:flex;flex-direction:column;min-height:0;user-select:none}
+.sb-filter{padding:8px}
+.sb-filter input{width:100%}
+#sbBody{overflow:auto;flex:1;padding-bottom:20px}
+.sb-h{display:flex;align-items:center;gap:5px;padding:12px 12px 4px;font-size:11px;font-weight:700;letter-spacing:.05em;color:var(--muted);cursor:pointer}
+.sb-h .add{margin-left:auto;opacity:0;padding:0 5px;border-radius:4px;font-size:13px}
+.sb-h:hover .add{opacity:1}.sb-h .add:hover{background:var(--hover)}
+.sb-item{display:flex;align-items:center;gap:6px;padding:3px 8px 3px calc(10px + var(--d,0)*14px);cursor:pointer;border-radius:5px;margin:0 6px;white-space:nowrap}
+.sb-item:hover{background:var(--hover)}
+.sb-item.active{background:var(--sel)}
+.sb-item .ico{width:14px;text-align:center;color:var(--muted);flex:none;font-size:12px}
+.sb-item.head .ico{color:var(--add)}
+.sb-item .nm{overflow:hidden;text-overflow:ellipsis;flex:1}
+.sb-item.head .nm{font-weight:700}
+.sb-item.folder .nm{color:var(--muted)}
+.cnt{font-size:11px;background:var(--accent);color:#fff;padding:0 6px;border-radius:9px;font-weight:600}
+.ab{font-size:11px;font-family:"SF Mono",Menlo,monospace}
+.ab .up{color:var(--add)}.ab .dn{color:var(--warn)}
+.sb-empty{padding:2px 24px;color:var(--faint);font-size:12px}
+.sb-sub{font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;max-width:110px}
+/* center */
+#center{min-width:0;min-height:0;background:var(--panel);display:flex;flex-direction:column}
+.hist{display:grid;grid-template-rows:auto auto var(--listh) 5px minmax(0,1fr);height:100%;min-height:0}
+.list-tb{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border)}
+.list-tb #q{width:340px}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--accent-weak);color:var(--accent);border-radius:12px;padding:1px 10px;font-size:12px}
+.chip b{cursor:pointer}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;flex:none}
+.seg button{background:none;border:none;padding:2px 10px;cursor:pointer;font-size:12px;color:var(--muted)}
+.seg button+button{border-left:1px solid var(--border)}
+.seg button.on{background:var(--accent);color:#fff}
+.list-head,.crow{display:grid;grid-template-columns:minmax(0,1fr) 150px 128px 70px;align-items:center;padding:0 10px}
+.list-head{font-size:11px;color:var(--muted);padding-top:3px;padding-bottom:3px;border-bottom:1px solid var(--border);background:var(--panel2)}
+#clist{overflow:auto;min-height:0;user-select:none}
+.crow{height:26px;white-space:nowrap;cursor:default}
+.crow:hover{background:var(--hover)}
+.crow.sel{background:var(--sel)}
+.crow.dim{opacity:.3}
+.gm{display:flex;align-items:center;min-width:0;gap:5px}
+.gm svg{flex:none;overflow:visible}
+.msg{overflow:hidden;text-overflow:ellipsis}
+.crow.wd .msg{font-style:italic;color:var(--muted)}
+.ref{display:inline-flex;align-items:center;gap:3px;font-size:11px;padding:0 6px;height:18px;border-radius:4px;border:1px solid color-mix(in srgb,var(--c) 65%,transparent);background:color-mix(in srgb,var(--c) 20%,transparent);flex:none;font-weight:500}
+.ref.head{background:color-mix(in srgb,var(--c) 50%,transparent);font-weight:700}
+.ref.remote{border-style:dashed;background:transparent}
+.ref.tag{--c:#d4a72c}
+.ref i{font-style:normal;opacity:.75;font-size:10px}
+.c-author{display:flex;align-items:center;gap:6px;overflow:hidden;color:var(--muted)}
+.c-author span:last-child{overflow:hidden;text-overflow:ellipsis}
+.av{width:18px;height:18px;border-radius:50%;display:inline-grid;place-items:center;font-size:9px;font-weight:700;color:#fff;flex:none}
+.av.lg{width:34px;height:34px;font-size:12px}
+.c-date,.c-sha{color:var(--muted)}
+/* details */
+#details{display:grid;grid-template-columns:var(--filesw) 5px minmax(0,1fr);min-height:0}
+.det-left{overflow:auto;min-height:0}
+.det-head{padding:12px 14px;border-bottom:1px solid var(--border)}
+.det-subj{font-weight:600;font-size:14px;margin-bottom:4px}
+.det-body{white-space:pre-wrap;color:var(--muted);margin-bottom:6px;font-size:12px}
+.det-meta{display:flex;gap:10px;align-items:center;margin:8px 0}
+.kv{border-collapse:collapse;font-size:12px}
+.kv td{padding:1px 10px 1px 0;vertical-align:top}.kv td:first-child{color:var(--muted)}
+.link{color:var(--accent);cursor:pointer}.link:hover{text-decoration:underline}
+.cbtn-row{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.files-h{display:flex;align-items:center;justify-content:space-between;padding:5px 14px;font-size:11px;color:var(--muted);font-weight:700;background:var(--panel2);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:1}
+.frow{display:flex;align-items:center;gap:7px;padding:3px 12px;cursor:default;white-space:nowrap;user-select:none}
+.frow:hover{background:var(--hover)}.frow.sel{background:var(--sel)}
+.fst{width:16px;height:16px;border-radius:4px;display:inline-grid;place-items:center;font-size:10px;font-weight:800;color:#fff;flex:none}
+.st-M{background:#c58a12}.st-A{background:#2ea043}.st-D{background:#da3633}.st-R{background:#8957e5}.st-Q{background:#6e7681}.st-U{background:#e5534b}
+.fpath{overflow:hidden;text-overflow:ellipsis;flex:1}
+.fdir{color:var(--muted)}
+.fcnt{font-size:11px;font-family:"SF Mono",Menlo,monospace}.fcnt .a{color:var(--add)}.fcnt .d{color:var(--del);margin-left:4px}
+.frow .stage-btn{display:none}.frow:hover .stage-btn{display:inline-block}
+.note{margin:8px 14px;font-size:12px;color:var(--muted);background:var(--panel2);border-radius:6px;padding:6px 10px}
+/* diff */
+.diff-pane{display:flex;flex-direction:column;min-width:0;min-height:0}
+.diff-tb{display:flex;align-items:center;gap:8px;padding:6px 10px;border-bottom:1px solid var(--border);background:var(--panel2);min-height:37px}
+.diff-tb .path{font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.diff{overflow:auto;flex:1;min-height:0;font-family:"SF Mono",ui-monospace,Menlo,monospace;font-size:12px;padding-bottom:40px}
+.diff .btn{font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif}
+.hunk{margin:10px;border:1px solid var(--border);border-radius:7px;overflow:hidden}
+.hh{display:flex;align-items:center;gap:8px;padding:3px 8px 3px 10px;background:var(--panel3);color:var(--muted);font-size:11.5px;min-height:28px}
+.hh .sp{flex:1}
+.dl{display:grid;grid-template-columns:42px 42px 16px minmax(0,1fr);line-height:19px}
+.ln{color:var(--faint);text-align:right;padding-right:8px;user-select:none}
+.dm{color:var(--faint);user-select:none}
+.dc{white-space:pre-wrap;word-break:break-all;padding-right:10px}
+.dl.add,.sl.add{background:var(--add-bg)}.dl.add .dm,.sl.add .dm{color:var(--add)}
+.dl.del,.sl.del{background:var(--del-bg)}.dl.del .dm,.sl.del .dm{color:var(--del)}
+.pick{cursor:pointer}.pick:hover{filter:brightness(1.25)}
+.picked{box-shadow:inset 3px 0 0 var(--accent)}
+.dl.add.picked,.sl.add.picked{background:var(--add-strong)}.dl.del.picked,.sl.del.picked{background:var(--del-strong)}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.sl{display:grid;grid-template-columns:40px 14px minmax(0,1fr);line-height:19px;min-width:0}
+.sl:nth-child(2n){border-left:1px solid var(--border)}
+.sl.empty{background:repeating-linear-gradient(-45deg,transparent 0 4px,var(--hover) 4px 8px)}
+.diff-hint{font-size:11px;color:var(--faint);padding:4px 12px;border-top:1px solid var(--border)}
+body.dark .k{color:#c678dd}body.dark .s{color:#98c379}body.dark .c{color:#7f848e;font-style:italic}body.dark .n{color:#d19a66}body.dark .t{color:#e5c07b}
+body.light .k{color:#a626a4}body.light .s{color:#50a14f}body.light .c{color:#a0a1a7;font-style:italic}body.light .n{color:#986801}body.light .t{color:#c18401}
+.empty-state{display:grid;place-items:center;height:100%;color:var(--muted);text-align:center;padding:20px}
+.empty-state .big{font-size:30px;margin-bottom:6px}
+/* changes */
+.changes{display:grid;grid-template-columns:var(--chlw) 5px minmax(0,1fr);height:100%;min-height:0}
+.ch-left{display:flex;flex-direction:column;min-height:0}
+.ch-sec{display:flex;flex-direction:column;min-height:0;flex:1}
+.ch-h{display:flex;align-items:center;gap:8px;padding:5px 10px;font-size:11px;font-weight:700;color:var(--muted);background:var(--panel2);border-bottom:1px solid var(--border);letter-spacing:.03em}
+.ch-sec+.ch-sec .ch-h{border-top:1px solid var(--border)}
+.ch-h .sp{flex:1}
+.ch-list{overflow:auto;flex:1;min-height:40px}
+.ch-empty{color:var(--faint);padding:10px 14px;font-size:12px}
+.commit-box{border-top:1px solid var(--border);padding:10px;display:flex;flex-direction:column;gap:6px;background:var(--panel2)}
+.commit-box input[type=text],.commit-box textarea{width:100%}
+.commit-box textarea{height:60px;resize:vertical}
+.cb-row{display:flex;align-items:center;gap:8px}
+.split-btn{display:inline-flex}.split-btn .btn:first-child{border-radius:6px 0 0 6px}.split-btn .btn:last-child{border-radius:0 6px 6px 0;border-left:1px solid rgba(255,255,255,.35);padding:4px 7px}
+.banner{padding:8px 10px;background:color-mix(in srgb,var(--warn) 20%,transparent);border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;font-size:12px}
+.banner.ok{background:color-mix(in srgb,var(--add) 18%,transparent)}
+/* conflict */
+.cf{margin:10px;font-family:"SF Mono",Menlo,monospace;font-size:12px}
+.cf-ctx{padding:0 10px;white-space:pre-wrap;color:var(--muted);line-height:19px}
+.cf-block{border:1px solid var(--del);border-radius:7px;margin:6px 0;overflow:hidden}
+.cf-block.done{border-color:var(--add)}
+.cf-cols{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.cf-side{padding:6px 0 8px}
+.cf-side h5{margin:0 10px 4px;font:700 11px -apple-system,sans-serif;color:var(--muted)}
+.cf-side.ours{background:rgba(76,141,255,.09)}.cf-side.theirs{background:rgba(163,113,247,.09);border-left:1px solid var(--border)}
+.cf-line{padding:0 10px;white-space:pre-wrap;word-break:break-all;line-height:19px}
+.cf-acts{display:flex;gap:6px;padding:6px 10px;border-top:1px solid var(--border);background:var(--panel3);flex-wrap:wrap}
+.cf-res{background:var(--add-bg)}
+/* console & status */
+#console{background:var(--panel2);border-top:1px solid var(--border);height:0;overflow:hidden;display:flex;flex-direction:column}
+#console.open{height:180px}
+.con-h{display:flex;align-items:center;gap:6px;padding:4px 10px;font-size:11px;font-weight:700;color:var(--muted);border-bottom:1px solid var(--border)}
+.con-body{overflow:auto;flex:1;font-family:"SF Mono",Menlo,monospace;font-size:12px;padding:4px 10px}
+.log-row{display:flex;gap:12px;padding:2px 0}
+.log-row .tm{color:var(--faint);flex:none}.log-row .cmd{color:var(--accent)}.log-row .out{color:var(--muted);white-space:pre-wrap}
+#statusbar{display:flex;align-items:center;gap:16px;padding:0 10px;font-size:11.5px;color:var(--muted);background:var(--panel2);border-top:1px solid var(--border);white-space:nowrap;overflow:hidden}
+#statusbar .sp{flex:1}
+#statusbar .it{cursor:pointer}#statusbar .it:hover{color:var(--text)}
+/* overlays */
+.menu{position:fixed;z-index:70;min-width:230px;background:var(--panel);border:1px solid var(--border);border-radius:8px;box-shadow:var(--shadow);padding:5px;font-size:13px;user-select:none}
+.mi{display:flex;justify-content:space-between;gap:24px;padding:4px 10px;border-radius:5px;cursor:default}
+.mi:hover{background:var(--accent);color:#fff}
+.mi.danger{color:var(--del)}.mi.danger:hover{background:var(--del);color:#fff}
+.mi.dis{opacity:.4;pointer-events:none}
+.mi kbd{opacity:.6}
+.msep{height:1px;background:var(--border);margin:4px 0}
+.mh{padding:3px 10px 5px;font-size:11px;color:var(--muted);max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.4);z-index:60;display:grid;place-items:start center;padding-top:10vh}
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);width:min(500px,94vw);max-height:80vh;display:flex;flex-direction:column}
+.modal h3{margin:0;padding:16px 18px 0;font-size:15px}
+.modal .mb{padding:12px 18px;overflow:auto}
+.modal .mb p{margin:0 0 8px}
+.modal .mb ul{margin:6px 0;padding-left:20px}.modal .mb li{margin:4px 0}
+.modal .mf{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--border)}
+.field{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}.field label{font-size:12px;color:var(--muted)}
+.chk{display:flex;align-items:center;gap:8px;margin:6px 0;cursor:pointer}
+.radio-card{display:flex;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:pointer;align-items:flex-start}
+.radio-card:has(input:checked){border-color:var(--accent);background:var(--accent-weak)}
+.radio-card .muted{font-size:12px}
+.hint{font-size:12px;color:var(--muted);background:var(--panel2);border-radius:6px;padding:8px 10px;margin-top:8px}
+.keys td{padding:3px 12px 3px 0}.keys kbd{background:var(--panel3);border:1px solid var(--border);border-bottom-width:2px;border-radius:4px;padding:0 6px}
+.keys h4{margin:10px 0 4px;font-size:12px;color:var(--muted)}
+.blame{border-collapse:collapse;width:100%;font-family:"SF Mono",Menlo,monospace;font-size:12px}
+.blame td{padding:0 8px;white-space:pre;line-height:19px;vertical-align:top}
+.blame tr.bfirst td{border-top:1px solid var(--border)}
+.blame .b-sha{color:var(--accent);cursor:pointer}.blame .b-au,.blame .b-dt{color:var(--muted)}.blame .ln{color:var(--faint);text-align:right}
+.ir-row{display:flex;align-items:center;gap:8px;padding:4px 6px;border:1px solid var(--border);border-radius:6px;margin-bottom:4px;background:var(--panel2)}
+.ir-row.drop .ir-text{opacity:.45;text-decoration:line-through}
+.ir-row.squash,.ir-row.fixup{margin-left:24px}
+.ir-h{cursor:grab;color:var(--muted)}
+.ir-mv{display:flex;flex-direction:column}
+.ir-mv button{background:none;border:none;color:var(--muted);cursor:pointer;padding:0 2px;font-size:9px;line-height:10px}
+.ir-text{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ir-msg{flex:1}
+#toasts{position:fixed;bottom:40px;left:50%;transform:translateX(-50%);z-index:80;display:flex;flex-direction:column;gap:6px;align-items:center;pointer-events:none}
+.toast{background:var(--panel3);border:1px solid var(--border);box-shadow:var(--shadow);padding:8px 14px;border-radius:8px;animation:tin .2s;max-width:600px}
+.toast.ok{border-left:3px solid var(--add)}.toast.err{border-left:3px solid var(--del)}.toast.warn{border-left:3px solid var(--warn)}
+@keyframes tin{from{opacity:0;transform:translateY(8px)}}
+.pulse{animation:pulse .65s ease 4}
+@keyframes pulse{0%,100%{outline:3px solid transparent;outline-offset:-3px}50%{outline:3px solid #ff4fd8;outline-offset:-3px}}
+.pal-bg{position:fixed;inset:0;z-index:65}
+.pal{position:fixed;top:11vh;left:50%;transform:translateX(-50%);width:min(580px,92vw);background:var(--panel);border:1px solid var(--border);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.pal input{width:100%;border:none;border-bottom:1px solid var(--border);border-radius:0;padding:13px 16px;font-size:15px;background:transparent;box-shadow:none}
+.pal-list{max-height:360px;overflow:auto;padding:6px}
+.pal-it{display:flex;justify-content:space-between;padding:6px 10px;border-radius:6px;cursor:default}
+.pal-it.on{background:var(--accent);color:#fff}
+.pal-it kbd{opacity:.7}
+/* review drawer */
+#review{position:fixed;top:0;right:0;bottom:0;width:410px;background:var(--panel);border-left:1px solid var(--border);box-shadow:var(--shadow);z-index:50;transform:translateX(105%);transition:transform .2s;display:flex;flex-direction:column}
+#review.open{transform:none}
+.rv-h{padding:14px 16px;border-bottom:1px solid var(--border)}
+.rv-body{overflow:auto;flex:1;padding:4px 12px 20px}
+.rv-g{font-size:11px;font-weight:800;color:var(--muted);margin:16px 4px 6px;letter-spacing:.04em}
+.rv-it{border:1px solid var(--border);border-left-width:3px;border-radius:8px;padding:8px 10px;margin-bottom:8px}
+.rv-it.r-good{border-left-color:var(--add)}.rv-it.r-bad{border-left-color:var(--del)}.rv-it.r-meh{border-left-color:var(--warn)}
+.rv-top{display:flex;align-items:center;gap:6px}.rv-top b{flex:1}
+.rv-d{font-size:12px;color:var(--muted);margin:3px 0 6px}
+.rv-rate{display:flex;gap:4px}
+.rv-rate button{background:var(--panel2);border:1px solid var(--border);border-radius:6px;padding:1px 8px;cursor:pointer;font-size:12px}
+.rv-rate button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+.rv-it textarea,.rv-body>textarea{width:100%;height:42px;font-size:12px;resize:vertical;margin-top:6px}
+.rv-f{white-space:nowrap;padding:10px 12px;border-top:1px solid var(--border);display:flex;gap:6px;align-items:center}
+</style>
+</head>
+<body class="dark">
+<div id="app">
+  <div id="titlebar">
+    <div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+    <div class="tab active" title="Mỗi tab là một repository">📁 GitView <span class="x">✕</span></div>
+    <div class="tab" data-act="tab">📁 dotfiles <span class="x">✕</span></div>
+    <div class="tab" data-act="tab">📁 my-website <span class="x">✕</span></div>
+    <div class="tab-add" data-act="addTab" title="Mở / clone repository">＋</div>
+  </div>
+  <div id="toolbar">
+    <div id="tb-remote" style="display:flex;gap:2px">
+      <button class="tb" id="tb-fetch" data-act="fetch" title="Fetch (f) — tải thay đổi từ remote, không đụng code của bạn"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg><span>Fetch</span></button>
+      <button class="tb" data-act="pull" title="Pull (p)"><svg viewBox="0 0 24 24"><path d="M12 4v12M6 10l6 6 6-6M5 20h14"/></svg><span>Pull</span><b class="tbb" id="bPull"></b></button>
+      <button class="tb" data-act="push" title="Push (Shift+P)"><svg viewBox="0 0 24 24"><path d="M12 20V8M6 14l6-6 6 6M5 4h14"/></svg><span>Push</span><b class="tbb" id="bPush"></b></button>
+    </div>
+    <div class="tb-sep"></div>
+    <button class="tb" data-act="stash" title="Stash (s) — cất tạm thay đổi"><svg viewBox="0 0 24 24"><path d="M4 7h16v4H4zM6 11v8h12v-8M10 15h4"/></svg><span>Stash</span></button>
+    <button class="tb" data-act="pop" title="Pop stash mới nhất"><svg viewBox="0 0 24 24"><path d="M4 13h16v7H4zM12 3v8M8 7l4 4 4-4"/></svg><span>Pop</span><b class="tbb" id="bStash"></b></button>
+    <div class="tb-sep"></div>
+    <button class="tb" data-act="newBranch" title="New branch (b)"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10M18 9c0 5-12 3-12 8"/></svg><span>Branch</span></button>
+    <button class="tb" data-act="merge" title="Merge (m)"><svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="13" r="2"/><path d="M6 7v10M6 7c0 4 5 6 10 6"/></svg><span>Merge</span></button>
+    <button class="tb" data-act="rebase" title="Rebase (r)"><svg viewBox="0 0 24 24"><circle cx="6" cy="18" r="2"/><circle cx="18" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M8 18h8M18 8v8M6 16V9a3 3 0 0 1 3-3h7"/></svg><span>Rebase</span></button>
+    <div class="tb-sp"></div>
+    <button class="palbtn" data-act="palette"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>Tìm lệnh, nhánh…<kbd>⌘K</kbd></button>
+    <div class="tb-sp"></div>
+    <button class="tb" data-act="terminal" title="Mở iTerm2 tại repo"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg><span>Terminal</span></button>
+    <button class="tb" data-act="finder" title="Mở trong Finder"><svg viewBox="0 0 24 24"><path d="M3 6h6l2 2h10v11H3z"/></svg><span>Finder</span></button>
+    <div class="tb-sep"></div>
+    <button class="tb" data-act="theme" title="Đổi Dark / Light"><svg viewBox="0 0 24 24"><path d="M20 14A8 8 0 0 1 10 4a8 8 0 1 0 10 10z"/></svg><span>Theme</span></button>
+    <button class="tb" data-act="review" title="Mở bảng đánh giá mockup" style="color:#ff7ad9"><svg viewBox="0 0 24 24"><path d="M5 4h14v16H5zM8 8h8M8 12h8M8 16h5"/></svg><span style="color:#ff7ad9">Review</span></button>
+  </div>
+  <div id="main">
+    <aside id="sidebar">
+      <div class="sb-filter"><input id="sbq" placeholder="Lọc nhánh, tag, stash…"></div>
+      <div id="sbBody"></div>
+    </aside>
+    <div class="split-v" data-split="sbw"></div>
+    <section id="center"></section>
+  </div>
+  <div id="console">
+    <div class="con-h">GIT CONSOLE <span class="muted" style="font-weight:400">— thao tác ghi đều chạy lệnh <code>git</code> thật (giống lazygit); đọc dữ liệu dùng thư viện gix</span><span style="flex:1"></span><button class="btn sm" data-act="conClear">Clear</button><button class="btn sm" data-act="console">✕</button></div>
+    <div class="con-body" id="conBody"></div>
+  </div>
+  <div id="statusbar"></div>
+</div>
+<div id="review"></div>
+<div id="toasts"></div>
+
+<script>
+'use strict';
+/* ================= helpers ================= */
+const $=(s,r=document)=>r.querySelector(s), $$=(s,r=document)=>[...r.querySelectorAll(s)];
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const short=h=>h&&/^[0-9a-f]{40}$/.test(h)?h.slice(0,7):h;
+const newHash=()=>Array.from({length:40},()=>'0123456789abcdef'[Math.random()*16|0]).join('');
+const clone=o=>JSON.parse(JSON.stringify(o));
+const AU={vegeta:{name:'vegeta',email:'vegeta@macbook.local'},linh:{name:'Linh Tran',email:'linh@team.dev'},minh:{name:'Minh Le',email:'minh@team.dev'}};
+const COLORS=['#4c9aff','#f5a623','#3ecf8e','#e86bb0','#a78bfa','#f7685b','#2bc4d8','#c9b43a'];
+const LANE=15, ROWH=26;
+
+function H(t){return t.replace(/^\n/,'').split('\n').map(l=>({t:(l[0]==='+'||l[0]==='-')?l[0]:' ',s:l.slice(1)}));}
+function wf(path,st,spec,staged=false){return {path,st,hunks:spec.map(([os,ns,t])=>({os,ns,lines:H(t).map(l=>({...l,staged}))}))};}
+
+/* ================= fake repo data ================= */
+const POOL={
+lanes:['src/graph/lanes.rs','M',[[12,12,`
+ use crate::model::{Commit, Oid};
++use std::collections::HashMap;
+
+ pub struct LaneLayout {
+-    lanes: Vec<Option<String>>,
++    lanes: Vec<Option<Oid>>,
++    colors: HashMap<Oid, usize>,
+ }`],[41,43,`
+     pub fn layout(&mut self, commits: &[Commit]) -> Vec<Row> {
+         let mut rows = Vec::with_capacity(commits.len());
+         for commit in commits {
+-            let col = self.find_lane(&commit.id);
++            let col = self
++                .find_lane(&commit.id)
++                .unwrap_or_else(|| self.alloc_lane());
+             rows.push(self.place(commit, col));
+         }
+         rows`]]],
+render:['src/graph/render.rs','M',[[18,18,`
+ pub fn edge_path(from: Point, to: Point) -> Path {
+-    Path::line(from, to)
++    if from.x == to.x {
++        return Path::line(from, to);
++    }
++    let mid = (from.y + to.y) / 2.0;
++    Path::cubic(from, (from.x, mid), (to.x, mid), to)
+ }`]]],
+diffview:['src/ui/diff_view.rs','M',[[4,4,`
+ pub enum DiffMode {
+     Unified,
++    SideBySide,
+ }
+
+ impl DiffView {
+     pub fn render(&self, hunks: &[Hunk]) -> Element {
+-        self.render_unified(hunks)
++        match self.mode {
++            DiffMode::Unified => self.render_unified(hunks),
++            DiffMode::SideBySide => self.render_split(hunks),
++        }
+     }`]]],
+cargo:['Cargo.toml','M',[[7,7,`
+ [dependencies]
+-gix = "0.64"
++gix = "0.66"
+ serde = { version = "1", features = ["derive"] }
+ tauri = { version = "2", features = [] }
++syntect = "5"`]]],
+sidebar:['src/ui/sidebar.rs','M',[[22,22,`
+     fn toggle_section(&mut self, id: SectionId) {
+-        self.collapsed.insert(id);
++        if !self.collapsed.remove(&id) {
++            self.collapsed.insert(id);
++        }
++        self.save_state();
+     }`]]],
+readme:['README.md','M',[[1,1,`
+ # GitView
+
+-A git GUI.
++A fast, native git client written in Rust.
++
++## Features
++- Commit graph for all branches
++- Side-by-side diff`]]],
+paths:['src/repo/paths.rs','M',[[9,9,`
+ pub fn display_path(raw: &[u8]) -> String {
+-    String::from_utf8(raw.to_vec()).unwrap()
++    String::from_utf8_lossy(raw).into_owned()
+ }`]]],
+commitlist:['src/ui/commit_list.rs','M',[[3,3,`
+ const ROW_HEIGHT: f32 = 26.0;
++const OVERSCAN: usize = 8;
+
+ fn visible_range(&self, scroll: f32, height: f32) -> Range<usize> {
+-    0..self.commits.len()
++    let first = (scroll / ROW_HEIGHT) as usize;
++    let count = (height / ROW_HEIGHT).ceil() as usize;
++    first.saturating_sub(OVERSCAN)..(first + count + OVERSCAN).min(self.commits.len())
+ }`]]],
+theme:['src/theme.rs','M',[[1,1,`
+ pub const LANE_COLORS: [&str; 8] = [
+-    "#4c9aff", "#f5a623",
++    "#4c9aff", "#f5a623", "#3ecf8e", "#e86bb0",
++    "#a78bfa", "#f7685b", "#2bc4d8", "#d4c04a",
+ ];`]]],
+main:['src/main.rs','A',[[0,1,`
++mod app;
++mod graph;
++mod repo;
++mod ui;
++
++fn main() {
++    tauri::Builder::default()
++        .invoke_handler(tauri::generate_handler![repo::log, repo::diff])
++        .run(tauri::generate_context!())
++        .expect("error while running GitView");
++}`]]],
+log:['src/repo/log.rs','A',[[0,1,`
++use gix::Repository;
++
++pub fn log(repo: &Repository, limit: usize) -> anyhow::Result<Vec<CommitInfo>> {
++    let head = repo.head_id()?;
++    let walk = repo.rev_walk([head]).all()?;
++    walk.take(limit)
++        .map(|info| CommitInfo::from(info?.object()?))
++        .collect()
++}`]]],
+ci:['.github/workflows/ci.yml','A',[[0,1,`
++name: CI
++on: [push, pull_request]
++jobs:
++  test:
++    runs-on: macos-latest
++    steps:
++      - uses: actions/checkout@v4
++      - uses: dtolnay/rust-toolchain@stable
++      - run: cargo test --all`]]],
+gitignore:['.gitignore','A',[[0,1,`
++/target
++node_modules/
++.DS_Store`]]],
+cicache:['.github/workflows/ci.yml','M',[[7,7,`
+       - uses: actions/checkout@v4
+       - uses: dtolnay/rust-toolchain@stable
++      - uses: Swatinem/rust-cache@v2
+       - run: cargo test --all`]]],
+blame:['src/ui/blame_view.rs','A',[[0,1,`
++pub struct BlameView {
++    lines: Vec<BlameLine>,
++}
++
++impl BlameView {
++    pub fn group_by_commit(&self) -> Vec<BlameGroup> {
++        todo!("group consecutive lines")
++    }
++}`]]],
+};
+function mkFiles(keys){return keys.map(k=>{const p=POOL[k];return {path:p[0],st:p[1],hunks:p[2].map(([os,ns,t])=>({os,ns,lines:H(t)}))};});}
+
+// [id, message, author, hoursAgo, parents, files, body]
+const SEED=[
+ ['a','Add side-by-side diff mode','vegeta',2,['c'],['diffview','theme']],
+ ['b',"Merge branch 'feature/commit-graph' into develop",'vegeta',3,['d','e'],['render','lanes']],
+ ['c','Syntax highlight in diff view','vegeta',5,['g'],['cargo','diffview'],'Use syntect for Rust/TOML/YAML.\nFalls back to plain text for unknown extensions.'],
+ ['d','Fix sidebar collapse state','linh',8,['f'],['sidebar']],
+ ['e','Draw merge curves with bezier','minh',20,['h'],['render'],'Use cubic bezier for lane transitions so merges are easier to follow.\n\nCloses #12'],
+ ['f','Bump gix to 0.66','linh',26,['i'],['cargo']],
+ ['g','Diff viewer skeleton','vegeta',30,['i'],['diffview']],
+ ['h','Lane allocation algorithm','minh',44,['i'],['lanes']],
+ ['i',"Merge branch 'main' into develop",'vegeta',50,['j','k'],['paths','readme']],
+ ['j','Add repository sidebar','linh',60,['m'],['sidebar']],
+ ['k',"Merge branch 'hotfix/utf8-path'",'vegeta',70,['l','n'],['paths']],
+ ['l','Update README','vegeta',75,['o'],['readme']],
+ ['n','Fix crash on non-UTF8 paths','minh',80,['o'],['paths'],'gix returns raw bytes for paths; unwrap() panicked on Latin-1 filenames.'],
+ ['m','Commit list virtual scrolling','vegeta',96,['p'],['commitlist']],
+ ['o','Release v0.1.0','vegeta',120,['p'],['readme']],
+ ['p','Basic commit list via gix','vegeta',140,['q'],['log']],
+ ['q','Setup Tauri shell','vegeta',160,['r'],['main','cargo']],
+ ['r','Add CI workflow','linh',170,['s'],['ci']],
+ ['s','Initial commit','vegeta',190,[],['gitignore','readme']],
+];
+
+function seedWork(){return [
+ wf('src/ui/diff_view.rs','M',[[30,30,`
+     fn render_split(&self, hunks: &[Hunk]) -> Element {
+-        todo!()
++        let rows = pair_lines(hunks);
++        Element::grid(2, rows.iter().map(|r| self.cell(r)))
+     }`],[58,59,`
+     fn line_class(kind: LineKind) -> &'static str {
+         match kind {
+-            LineKind::Add => "add",
++            LineKind::Add => "diff-add",
++            LineKind::Del => "diff-del",
+             _ => "",
+         }`]]),
+ wf('src/app.rs','M',[[8,8,`
+ pub struct App {
+     repo: Repository,
++    theme: Theme,
++    diff_mode: DiffMode,
+ }`]]),
+ wf('Cargo.toml','M',[[9,9,`
+ serde = { version = "1", features = ["derive"] }
++anyhow = "1"
+ tauri = { version = "2", features = [] }`]],true),
+ wf('notes/todo.md','?',[[0,1,`
++# TODO
++- [ ] Blame view
++- [ ] Interactive rebase dialog
++- [ ] Conflict resolver`]]),
+ wf('src/legacy/old_util.rs','D',[[1,0,`
+-pub fn legacy_parse(s: &str) -> Vec<String> {
+-    s.split(',').map(String::from).collect()
+-}`]]),
+];}
+
+let S;
+function init(){
+  S={commits:{},order:[],branches:{},remotes:{},tags:{},head:{branch:'develop'},stashes:[],work:[],log:[],lastCmd:'',
+     view:'history',scope:'all',selected:null,fileSel:null,diffMode:'unified',search:'',fileFilter:null,sbFilter:'',
+     chSel:null,picked:new Set(),msg:'',body:'',amend:false,merging:null,conflictDone:false,fetched:false,sec:{},vis:[],ids:{}};
+  const now=Date.now(), id=S.ids;
+  SEED.forEach(r=>id[r[0]]=newHash());
+  SEED.forEach(([k,msg,au,hrs,ps,files,body])=>{const h=id[k];
+    S.commits[h]={hash:h,msg,body:body||'',author:au,date:now-hrs*3600e3-13*60e3,parents:ps.map(p=>id[p]),files:mkFiles(files)};S.order.push(h);});
+  S.branches={develop:id.b,main:id.k,'feature/diff-viewer':id.a,'feature/commit-graph':id.e,'hotfix/utf8-path':id.n};
+  S.remotes={'origin/develop':id.f,'origin/main':id.k,'origin/feature/commit-graph':id.e};
+  S.tags={'v0.2.0':id.k,'v0.1.0':id.o};
+  S.stashes=[{msg:'On develop: thử theme sáng',base:id.f,date:now-30*3600e3,files:[wf('src/theme.rs','M',[[3,3,`
+ pub const BG: &str =
+-    "#1c1d20";
++    "#f6f7f9";`]])]}];
+  S.work=seedWork();
+  S.selected=id.b;
+  S.log.push({t:new Date(),cmd:'(gix) open ~/Projects/GitView',out:'19 commits · 5 branches · 3 remote branches · 2 tags · 1 stash'});
+}
+
+/* ================= git model ================= */
+function reach(starts){const seen=new Set(),st=[...starts].filter(Boolean);while(st.length){const h=st.pop();if(seen.has(h)||!S.commits[h])continue;seen.add(h);st.push(...S.commits[h].parents);}return seen;}
+const headHash=()=>S.head.detached?S.head.hash:S.branches[S.head.branch];
+const headName=()=>S.head.detached?'HEAD ('+short(S.head.hash)+')':S.head.branch;
+const refHash=n=>S.branches[n]||S.remotes[n]||S.tags[n]||(S.commits[n]?n:null);
+const refLabel=n=>S.commits[n]?short(n):n;
+function ab(b){const l=S.branches[b],r=S.remotes['origin/'+b];if(!l||!r)return null;const A=reach([l]),B=reach([r]);let ahead=0,behind=0;A.forEach(h=>{if(!B.has(h))ahead++;});B.forEach(h=>{if(!A.has(h))behind++;});return {ahead,behind};}
+function newCommit({msg,body='',parents,files=[],author='vegeta',date=Date.now()}){const h=newHash();S.commits[h]={hash:h,msg,body,author,date,parents,files};S.order.unshift(h);return h;}
+function moveHead(h){if(S.head.detached)S.head.hash=h;else S.branches[S.head.branch]=h;S.selected=h;S.fileSel=null;}
+function hasChanges(){return S.work.length>0||!!S.merging;}
+function changeCount(){return S.work.length+(S.merging?S.merging.files.filter(f=>!f.resolved).length:0);}
+function rebaseChain(base){const rh=reach([headHash()]),rb=reach([base]);return S.order.filter(x=>rh.has(x)&&!rb.has(x)&&S.commits[x].parents.length<2).reverse();}
+
+/* ---- working tree model: mỗi dòng +/- có cờ staged ---- */
+function viewHunks(f,side){
+  const out=[];
+  f.hunks.forEach((h,hi)=>{let o=h.os,n=h.ns,has=false;const lines=[];
+    h.lines.forEach((l,li)=>{let t;
+      if(l.t===' ')t=' ';
+      else if(side==='all')t=l.t;
+      else if(side==='unstaged')t=l.t==='+'?(l.staged?' ':'+'):(l.staged?null:'-');
+      else t=l.t==='+'?(l.staged?'+':null):(l.staged?'-':' ');
+      if(t===null)return;
+      const r={t,s:l.s,hi,li};
+      if(t===' '){r.o=o++;r.n=n++;}else if(t==='-'){r.o=o++;has=true;r.pick=true;}else{r.n=n++;has=true;r.pick=true;}
+      lines.push(r);});
+    if(has)out.push({os:h.os,ns:h.ns,hi,lines});});
+  return out;
+}
+function stats(vh){let a=0,d=0;vh.forEach(h=>h.lines.forEach(l=>{if(l.t==='+')a++;else if(l.t==='-')d++;}));return {a,d};}
+function setStaged(path,side,filter){const f=S.work.find(x=>x.path===path);if(!f)return;const v=side==='unstaged';
+  f.hunks.forEach((h,hi)=>h.lines.forEach((l,li)=>{if(l.t!==' '&&(!filter||filter(hi,li)))l.staged=v;}));}
+function cleanup(){S.work=S.work.filter(f=>f.hunks.some(h=>h.lines.some(l=>l.t!==' ')));}
+const unstagedFiles=()=>S.work.filter(f=>viewHunks(f,'unstaged').length);
+const stagedFiles=()=>S.work.filter(f=>viewHunks(f,'staged').length);
+
+/* ================= graph layout ================= */
+function visible(){
+  const tips=S.scope==='current'?[headHash()]:[...Object.values(S.branches),...Object.values(S.remotes),...Object.values(S.tags),headHash()];
+  const r=reach(tips);
+  const list=S.order.filter(h=>r.has(h)).map(h=>S.commits[h]);
+  if(hasChanges())list.unshift({hash:'WORKDIR',pseudo:true,msg:'Uncommitted changes',parents:S.merging?[headHash(),S.merging.theirs]:[headHash()],files:[]});
+  return list;
+}
+function layout(list){
+  const set=new Set(list.map(c=>c.hash));let lanes=[],dashed=[],maxW=1;const rows=[];
+  for(const c of list){
+    const before=lanes,db=dashed;let col=before.indexOf(c.hash);
+    const after=before.slice(),da=db.slice();
+    if(col<0){col=after.indexOf(null);if(col<0)col=after.length;}
+    for(let i=0;i<after.length;i++)if(after[i]===c.hash){after[i]=null;da[i]=false;}
+    while(after.length<=col)after.push(null);
+    const pcols=[];
+    c.parents.filter(p=>set.has(p)).forEach((p,k)=>{
+      let j=after.indexOf(p);
+      if(j<0){if(k===0&&after[col]===null)j=col;else{j=after.indexOf(null);if(j<0){j=after.length;after.push(null);}}after[j]=p;da[j]=!!c.pseudo;}
+      pcols.push(j);});
+    while(after.length&&after[after.length-1]===null)after.pop();
+    rows.push({col,before,db,pcols});
+    maxW=Math.max(maxW,before.length,after.length,col+1);
+    lanes=after;dashed=da;
+  }
+  return {rows,maxW};
+}
+function graphSVG(c,r,gw,hh){
+  const x=i=>8+i*LANE,m=ROWH/2,HH=ROWH;let p='';
+  const seg=(x1,y1,x2,y2,ci,dash)=>{const d=x1===x2?`M${x1} ${y1}V${y2}`:`M${x1} ${y1}C${x1} ${(y1+y2)/2} ${x2} ${(y1+y2)/2} ${x2} ${y2}`;
+    return `<path d="${d}" stroke="${COLORS[ci%COLORS.length]}"${dash?' stroke-dasharray="3 3" opacity=".7"':''}/>`;};
+  r.before.forEach((h,i)=>{if(!h)return;if(h===c.hash)p+=seg(x(i),0,x(r.col),m,i,r.db[i]);else p+=seg(x(i),0,x(i),HH,i,r.db[i]);});
+  r.pcols.forEach(j=>{p+=seg(x(r.col),m,x(j),HH,j===r.col?r.col:j,c.pseudo);});
+  const nx=x(r.col),col=COLORS[r.col%COLORS.length];let node;
+  if(c.pseudo)node=`<circle cx="${nx}" cy="${m}" r="5" fill="var(--panel)" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="2 2"/>`;
+  else if(c.parents.length>1)node=`<circle cx="${nx}" cy="${m}" r="3.6" fill="var(--panel)" stroke="${col}" stroke-width="2"/>`;
+  else node=`<circle cx="${nx}" cy="${m}" r="4.6" fill="${col}" stroke="var(--panel)" stroke-width="1.5"/>`;
+  if(c.hash===hh)node=`<circle cx="${nx}" cy="${m}" r="7.5" fill="none" stroke="${col}" stroke-width="1.5"/>`+node;
+  return `<svg width="${gw}" height="${HH}" fill="none" stroke-width="2">${p}${node}</svg>`;
+}
+function refIndex(){const m={},add=(h,r)=>(m[h]=m[h]||[]).push(r);
+  Object.entries(S.branches).forEach(([n,h])=>add(h,{t:'branch',n,head:!S.head.detached&&S.head.branch===n,synced:S.remotes['origin/'+n]===h}));
+  Object.entries(S.remotes).forEach(([n,h])=>{if(S.branches[n.replace(/^origin\//,'')]===h)return;add(h,{t:'remote',n});});
+  Object.entries(S.tags).forEach(([n,h])=>add(h,{t:'tag',n}));
+  if(S.head.detached)add(S.head.hash,{t:'detached',n:'HEAD'});
+  const ord={detached:0,branch:1,remote:2,tag:3};
+  Object.values(m).forEach(a=>a.sort((x,y)=>(y.head?1:0)-(x.head?1:0)||ord[x.t]-ord[y.t]));return m;}
+function refBadge(x,color){
+  if(x.t==='branch')return `<span class="ref${x.head?' head':''}" style="--c:${color}" data-ctx="branch" data-ref="${esc(x.n)}" title="${x.head?'HEAD — nhánh đang checkout':'Nhánh local'}${x.synced?' · đồng bộ với origin':''}">${x.head?'✓ ':''}${esc(x.n)}${x.synced?' <i>☁</i>':''}</span>`;
+  if(x.t==='remote')return `<span class="ref remote" style="--c:${color}" data-ctx="remote" data-ref="${esc(x.n)}" title="Remote branch">☁ ${esc(x.n)}</span>`;
+  if(x.t==='tag')return `<span class="ref tag" data-ctx="tag" data-ref="${esc(x.n)}" title="Tag">◆ ${esc(x.n)}</span>`;
+  return `<span class="ref head" style="--c:#f85149" title="Detached HEAD">HEAD</span>`;
+}
+
+/* ================= formatting ================= */
+function avatar(au,lg){const name=AU[au]?.name||au;let h=0;for(const ch of name)h=(h*31+ch.charCodeAt(0))%360;
+  const ini=name.split(/\s+/).map(w=>w[0]).join('').slice(0,2).toUpperCase();return `<span class="av${lg?' lg':''}" style="background:hsl(${h} 55% 45%)">${esc(ini)}</span>`;}
+function fmtDate(ts){const d=new Date(ts),now=new Date();const hm=d.toTimeString().slice(0,5);const days=Math.round((new Date(now.toDateString())-new Date(d.toDateString()))/864e5);
+  if(days===0)return 'Today '+hm;if(days===1)return 'Yesterday '+hm;return d.toLocaleDateString('en-GB',{day:'2-digit',month:'short',year:'numeric'});}
+const fullDate=ts=>new Date(ts).toLocaleString('en-GB',{weekday:'short',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'});
+const KWS='fn|let|mut|pub|use|struct|impl|enum|match|if|else|for|in|return|self|Self|mod|const|while|loop|as|ref|where|true|false|crate|super|move|async|await|type|trait|dyn|static|name|on|jobs|steps|uses|run';
+function hl(s,path){
+  const ext=(path||'').split('.').pop();
+  const cm=['rs','ts','js'].includes(ext)?'\\/\\/.*$':['toml','yml','yaml'].includes(ext)?'#.*$':null;
+  if(!cm)return esc(s);
+  const re=new RegExp(`(${cm})|("(?:[^"\\\\]|\\\\.)*")|\\b(${KWS})\\b|\\b(\\d[\\d_.]*)\\b|\\b([A-Z][A-Za-z0-9_]*)\\b`,'g');
+  let out='',last=0,m;
+  while((m=re.exec(s))){out+=esc(s.slice(last,m.index));const cls=m[1]?'c':m[2]?'s':m[3]?'k':m[4]?'n':'t';out+=`<span class="${cls}">${esc(m[0])}</span>`;last=re.lastIndex;if(!m[0])re.lastIndex++;}
+  return out+esc(s.slice(last));
+}
+function mark(s,q){if(!q)return esc(s);const i=s.toLowerCase().indexOf(q);if(i<0)return esc(s);return esc(s.slice(0,i))+'<mark>'+esc(s.slice(i,i+q.length))+'</mark>'+esc(s.slice(i+q.length));}
+function stCls(st){return 'st-'+(st==='?'?'Q':st);}
+function pathHTML(p){const i=p.lastIndexOf('/');return `<span class="fpath" title="${esc(p)}">${i>=0?`<span class="fdir">${esc(p.slice(0,i+1))}</span>`:''}${esc(p.slice(i+1))}</span>`;}
+
+/* ================= diff rendering ================= */
+function splitRows(lines){const rows=[];let i=0;while(i<lines.length){const l=lines[i];if(l.t===' '){rows.push([l,l]);i++;continue;}
+  const dels=[],adds=[];while(i<lines.length&&lines[i].t==='-')dels.push(lines[i++]);while(i<lines.length&&lines[i].t==='+')adds.push(lines[i++]);
+  for(let k=0;k<Math.max(dels.length,adds.length);k++)rows.push([dels[k]||null,adds[k]||null]);}return rows;}
+function pickAttr(l,pick){if(!pick||!l.pick)return {cls:'',attr:''};const k=l.hi+':'+l.li;return {cls:' pick'+(S.picked.has(k)?' picked':''),attr:` data-act="pickLine" data-k="${k}"`};}
+function lineHTML(l,path,pick){const cls=l.t==='+'?'add':l.t==='-'?'del':'';const p=pickAttr(l,pick);
+  return `<div class="dl ${cls}${p.cls}"${p.attr}><span class="ln">${l.o??''}</span><span class="ln">${l.n??''}</span><span class="dm">${l.t===' '?'':l.t}</span><span class="dc">${hl(l.s,path)||' '}</span></div>`;}
+function cellHTML(l,side,path,pick){if(!l)return `<div class="sl empty"></div>`;const t=l.t===' '?' ':l.t;const cls=t==='+'?'add':t==='-'?'del':'';const p=pickAttr(l,pick);
+  return `<div class="sl ${cls}${p.cls}"${p.attr}><span class="ln">${(side==='o'?l.o:l.n)??''}</span><span class="dm">${t===' '?'':t}</span><span class="dc">${hl(l.s,path)||' '}</span></div>`;}
+function diffHTML(vh,path,opt={}){
+  if(!vh.length)return `<div class="empty-state"><div><div class="big">∅</div>Không có thay đổi</div></div>`;
+  return vh.map(h=>{const n=h.lines.filter(l=>S.picked.has(l.hi+':'+l.li)).length;
+    const head=`<div class="hh"><span>@@ -${h.os} +${h.ns} @@</span><span class="sp"></span>${opt.hunkActs?opt.hunkActs(h,n):''}</div>`;
+    const body=S.diffMode==='split'?`<div class="split">${splitRows(h.lines).map(([a,b])=>cellHTML(a,'o',path,opt.pickable)+cellHTML(b,'n',path,opt.pickable)).join('')}</div>`:h.lines.map(l=>lineHTML(l,path,opt.pickable)).join('');
+    return `<div class="hunk">${head}${body}</div>`;}).join('');
+}
+const modeSeg=()=>`<span class="seg" title="Kiểu xem diff"><button class="${S.diffMode==='unified'?'on':''}" data-act="mode" data-m="unified">Unified</button><button class="${S.diffMode==='split'?'on':''}" data-act="mode" data-m="split">Split</button></span>`;
+
+/* ================= render ================= */
+function withKeep(root,fn){const m={};root.querySelectorAll('[data-keep]').forEach(e=>m[e.dataset.keep]=e.scrollTop);fn();root.querySelectorAll('[data-keep]').forEach(e=>{if(m[e.dataset.keep]!=null)e.scrollTop=m[e.dataset.keep];});}
+function renderAll(){renderToolbar();renderSidebar();renderCenter();renderStatus();}
+function renderToolbar(){const b=!S.head.detached&&ab(S.head.branch);$('#bPush').textContent=b&&b.ahead?'↑'+b.ahead:'';$('#bPull').textContent=b&&b.behind?'↓'+b.behind:'';$('#bStash').textContent=S.stashes.length||'';}
+
+function tree(names,itemFn,depth=0,prefix=''){
+  const groups={},leaves=[];names.forEach(n=>{const i=n.indexOf('/');if(i>0)(groups[n.slice(0,i)]=groups[n.slice(0,i)]||[]).push(n.slice(i+1));else leaves.push(n);});
+  let h='';
+  const pri=n=>n==='main'?0:n==='develop'?1:2;
+  leaves.sort((a,b)=>pri(a)-pri(b)||a.localeCompare(b)).forEach(l=>h+=itemFn(prefix+l,l,depth));
+  Object.keys(groups).sort().forEach(g=>{const key='f:'+prefix+g,closed=S.sec[key];
+    h+=`<div class="sb-item folder" style="--d:${depth}" data-act="toggleSec" data-s="${esc(key)}"><span class="ico">${closed?'▸':'▾'}</span><span class="nm">${esc(g)}</span></div>`;
+    if(!closed)h+=tree(groups[g],itemFn,depth+1,prefix+g+'/');});
+  return h;
+}
+function sec(key,title,body,extra=''){const c=S.sec[key];return `<div class="sb-h" data-act="toggleSec" data-s="${key}"><span>${c?'▸':'▾'}</span>${title}${extra}</div>${c?'':(body||'<div class="sb-empty">—</div>')}`;}
+function abHTML(a){if(!a||(!a.ahead&&!a.behind))return '';return `<span class="ab" title="ahead / behind origin">${a.ahead?`<span class="up">↑${a.ahead}</span>`:''}${a.behind?` <span class="dn">↓${a.behind}</span>`:''}</span>`;}
+function renderSidebar(){
+  const q=S.sbFilter.toLowerCase(),f=n=>!q||n.toLowerCase().includes(q);
+  const n=changeCount(),selStash=String(S.selected).startsWith('stash:');
+  let h=`<div style="height:4px"></div><div class="sb-item ${S.view==='changes'?'active':''}" data-act="view" data-v="changes" title="⌘2"><span class="ico">✎</span><span class="nm">Local Changes</span>${n?`<span class="cnt">${n}</span>`:''}</div>
+  <div class="sb-item ${S.view==='history'&&!selStash?'active':''}" data-act="view" data-v="history" title="⌘1"><span class="ico">◷</span><span class="nm">All Commits</span></div>`;
+  h+=sec('branches','BRANCHES',tree(Object.keys(S.branches).filter(f),(full,leaf,d)=>{const isHead=!S.head.detached&&S.head.branch===full;
+    return `<div class="sb-item ${isHead?'head':''} ${S.view==='history'&&S.selected===S.branches[full]?'active':''}" style="--d:${d}" data-act="selRef" data-ref="${esc(full)}" data-dbl="checkout" data-ctx="branch" title="Double-click để checkout · chuột phải để xem menu"><span class="ico">${isHead?'✓':'⎇'}</span><span class="nm">${esc(leaf)}</span>${abHTML(ab(full))}</div>`;}),
+    `<span class="add" data-act="newBranch" title="New branch">＋</span>`);
+  const rem=Object.keys(S.remotes).map(x=>x.replace(/^origin\//,'')).filter(x=>f('origin/'+x));
+  h+=sec('remotes','REMOTES',(()=>{const c=S.sec['f:origin'];return `<div class="sb-item folder" data-act="toggleSec" data-s="f:origin"><span class="ico">${c?'▸':'▾'}</span><span class="nm">origin</span><span class="sb-sub">github.com:team/gitview</span></div>`+(c?'':tree(rem,(full,leaf,d)=>`<div class="sb-item ${S.view==='history'&&S.selected===S.remotes[full]?'active':''}" style="--d:${d}" data-act="selRef" data-ref="${esc(full)}" data-dbl="checkout" data-ctx="remote" title="Double-click để checkout (tạo nhánh tracking)"><span class="ico">☁</span><span class="nm">${esc(leaf)}</span></div>`,1,'origin/'));})());
+  h+=sec('tags','TAGS',Object.keys(S.tags).filter(f).sort().reverse().map(t=>`<div class="sb-item" data-act="selRef" data-ref="${esc(t)}" data-ctx="tag"><span class="ico" style="color:#d4a72c">◆</span><span class="nm">${esc(t)}</span></div>`).join(''));
+  h+=sec('stashes','STASHES',S.stashes.map((s,i)=>f(s.msg)?`<div class="sb-item ${S.selected==='stash:'+i?'active':''}" data-act="selStash" data-i="${i}" data-ctx="stash" title="${esc(s.msg)}"><span class="ico">⧉</span><span class="nm">${esc(s.msg)}</span><span class="sb-sub">{${i}}</span></div>`:'').join('')||'<div class="sb-empty">Không có stash</div>');
+  h+=sec('sub','SUBMODULES','<div class="sb-empty">Không có</div>');
+  $('#sbBody').innerHTML=h;
+}
+
+function renderCenter(){const c=$('#center');withKeep(c,()=>{if(S.view==='changes'){c.innerHTML=changesHTML();bindCommitBox();}else renderHistory(c);});}
+function renderHistory(c){
+  c.innerHTML=`<div class="hist">
+   <div class="list-tb">
+     <input id="q" placeholder="🔍 Tìm commit: message, tác giả, SHA…   ( / )" value="${esc(S.search)}">
+     ${S.fileFilter?`<span class="chip" title="Đang xem lịch sử file">📄 ${esc(S.fileFilter)} <b data-act="clearFF">✕</b></span>`:''}
+     <span style="flex:1"></span>
+     <span class="seg"><button class="${S.scope==='all'?'on':''}" data-act="scope" data-v="all">All branches</button><button class="${S.scope==='current'?'on':''}" data-act="scope" data-v="current">Current branch</button></span>
+     <button class="btn sm" data-act="jumpHead" title="Nhảy tới commit HEAD">⌖ HEAD</button>
+   </div>
+   <div class="list-head"><span>Graph · Message</span><span>Author</span><span>Date</span><span>Commit</span></div>
+   <div id="clist" data-keep="clist"></div>
+   <div class="split-h" data-split="listh"></div>
+   <div id="details"></div></div>`;
+  const q=$('#q');
+  q.addEventListener('input',()=>{S.search=q.value;renderList();});
+  q.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();jumpMatch(e.shiftKey?-1:1);}if(e.key==='Escape'){q.value='';S.search='';renderList();q.blur();}});
+  renderList();renderDetails();
+}
+function matches(c,q){if(c.pseudo)return true;
+  const okQ=!q||c.msg.toLowerCase().includes(q)||(c.body||'').toLowerCase().includes(q)||(AU[c.author]?.name||'').toLowerCase().includes(q)||c.hash.startsWith(q);
+  return okQ&&(!S.fileFilter||c.files.some(f=>f.path===S.fileFilter));}
+function renderList(){
+  const el=$('#clist');if(!el)return;
+  const list=visible();S.vis=list.map(c=>c.hash);
+  if(!String(S.selected).startsWith('stash:')&&!S.vis.includes(S.selected)){S.selected=headHash();S.fileSel=null;}
+  const {rows,maxW}=layout(list),gw=Math.max(2,maxW)*LANE+4,refs=refIndex(),q=S.search.trim().toLowerCase(),hh=headHash();
+  el.innerHTML=list.map((c,i)=>{const r=rows[i],svg=graphSVG(c,r,gw,hh);
+    if(c.pseudo)return `<div class="crow wd" data-act="selCommit" data-h="WORKDIR" title="Bấm để mở Local Changes"><div class="gm">${svg}<span class="msg">${S.merging?`⚠ Merging ${esc(S.merging.branch)} — `:''}Uncommitted changes (${changeCount()})</span></div><div></div><div></div><div></div></div>`;
+    const dim=(q||S.fileFilter)&&!matches(c,q),color=COLORS[r.col%COLORS.length];
+    const rf=(refs[c.hash]||[]).map(x=>refBadge(x,color)).join('');
+    return `<div class="crow ${S.selected===c.hash?'sel':''} ${dim?'dim':''}" data-act="selCommit" data-h="${c.hash}" data-ctx="commit"><div class="gm">${svg}${rf}<span class="msg">${mark(c.msg,q)}</span></div><div class="c-author">${avatar(c.author)}<span>${esc(AU[c.author]?.name||c.author)}</span></div><div class="c-date" title="${fullDate(c.date)}">${fmtDate(c.date)}</div><div class="c-sha mono">${q&&c.hash.startsWith(q)?'<mark>'+short(c.hash)+'</mark>':short(c.hash)}</div></div>`;
+  }).join('');
+}
+function renderDetails(){
+  const el=$('#details');if(!el)return;
+  let c,stash=null;
+  if(String(S.selected).startsWith('stash:')){const i=+S.selected.split(':')[1],st=S.stashes[i];if(!st){S.selected=headHash();return renderDetails();}
+    stash=i;c={hash:'stash@{'+i+'}',msg:st.msg,body:'',author:'vegeta',date:st.date,parents:[st.base],files:st.files};}
+  else c=S.commits[S.selected];
+  if(!c){el.innerHTML='<div class="empty-state">Chọn một commit</div>';return;}
+  if(!c.files.find(f=>f.path===S.fileSel))S.fileSel=c.files[0]?.path||null;
+  const f=c.files.find(x=>x.path===S.fileSel);
+  const tot=c.files.reduce((a,x)=>{const s=stats(viewHunks(x,'all'));a.a+=s.a;a.d+=s.d;return a;},{a:0,d:0});
+  const refs=(refIndex()[c.hash]||[]).map(x=>refBadge(x,'#4c9aff')).join(' ');
+  const acts=stash!==null?`<button class="btn sm primary" data-act="stashApply" data-i="${stash}">Apply</button><button class="btn sm" data-act="stashPop" data-i="${stash}">Pop</button><button class="btn sm" data-act="stashDrop" data-i="${stash}">Drop</button>`
+    :`<button class="btn sm" data-act="cAct" data-a="checkout" data-h="${c.hash}">Checkout</button><button class="btn sm" data-act="cAct" data-a="branch" data-h="${c.hash}">＋ Branch</button><button class="btn sm" data-act="cAct" data-a="cherry" data-h="${c.hash}">Cherry-pick</button><button class="btn sm" data-act="cAct" data-a="revert" data-h="${c.hash}">Revert</button><button class="btn sm" data-act="cAct" data-a="more" data-h="${c.hash}" title="Thêm thao tác (= chuột phải)">⋯</button>`;
+  withKeep(el,()=>{el.innerHTML=`<div class="det-left" data-keep="det:${c.hash}">
+    <div class="det-head">
+      <div class="det-subj">${esc(c.msg)}</div>${c.body?`<div class="det-body">${esc(c.body)}</div>`:''}
+      <div class="det-meta">${avatar(c.author,1)}<div><b>${esc(AU[c.author]?.name||c.author)}</b> <span class="muted">&lt;${esc(AU[c.author]?.email||'')}&gt;</span><br><span class="muted" style="font-size:12px">${fullDate(c.date)}</span></div></div>
+      <table class="kv">
+        <tr><td>${stash!==null?'Stash':'SHA'}</td><td class="mono">${stash!==null?esc(c.hash):`${c.hash.slice(0,12)}… <span class="link" data-act="copy" data-v="${c.hash}">copy</span>`}</td></tr>
+        <tr><td>${c.parents.length>1?'Parents':'Parent'}</td><td class="mono">${c.parents.map(p=>`<span class="link" data-act="gotoCommit" data-h="${p}">${short(p)}</span>`).join(', ')||'—'}</td></tr>
+        ${refs?`<tr><td>Refs</td><td><div style="display:flex;gap:4px;flex-wrap:wrap">${refs}</div></td></tr>`:''}
+      </table>
+      <div class="cbtn-row">${acts}</div>
+    </div>
+    ${c.parents.length>1?'<div class="note">Merge commit — diff hiển thị so với parent thứ nhất.</div>':''}
+    <div class="files-h"><span>CHANGED FILES (${c.files.length})</span><span class="fcnt"><span class="a">+${tot.a}</span><span class="d">−${tot.d}</span></span></div>
+    ${c.files.map(x=>{const s=stats(viewHunks(x,'all'));return `<div class="frow ${x.path===S.fileSel?'sel':''}" data-act="selFile" data-path="${esc(x.path)}" data-ctx="file"><span class="fst ${stCls(x.st)}">${x.st}</span>${pathHTML(x.path)}<span class="fcnt"><span class="a">+${s.a}</span><span class="d">−${s.d}</span></span></div>`;}).join('')}
+  </div>
+  <div class="split-v" data-split="filesw"></div>
+  <div class="diff-pane">${f?`<div class="diff-tb"><span class="fst ${stCls(f.st)}">${f.st}</span><span class="path">${esc(f.path)}</span>${modeSeg()}<button class="btn sm" data-act="blame" data-path="${esc(f.path)}" title="Xem từng dòng do ai sửa">Blame</button><button class="btn sm" data-act="fileHistory" data-path="${esc(f.path)}" title="Lọc các commit đụng tới file này">History</button></div>
+    <div class="diff" data-keep="d:${c.hash}:${esc(f.path)}:${S.diffMode}">${diffHTML(viewHunks(f,'all'),f.path)}</div>`:'<div class="empty-state">Commit không có thay đổi file</div>'}</div>`;});
+}
+
+function fileRowCh(f,side){const vh=viewHunks(f,side),s=stats(vh);const st=side==='staged'&&f.st==='?'?'A':f.st;const sel=S.chSel&&S.chSel.path===f.path&&S.chSel.side===side;
+  return `<div class="frow ${sel?'sel':''}" data-act="chSel" data-path="${esc(f.path)}" data-side="${side}" data-dbl="toggleStage" data-ctx="chfile" title="Double-click hoặc Space để ${side==='unstaged'?'stage':'unstage'}"><span class="fst ${stCls(st)}">${st==='?'?'?':st}</span>${pathHTML(f.path)}<span class="fcnt"><span class="a">+${s.a}</span><span class="d">−${s.d}</span></span><button class="btn sm stage-btn" data-act="toggleStage" data-path="${esc(f.path)}" data-side="${side}">${side==='unstaged'?'Stage':'Unstage'}</button></div>`;}
+function ensureChSel(uns,stg,conf){
+  const lists={unstaged:uns,staged:stg,conflict:conf};
+  const ok=s=>s&&lists[s.side]&&lists[s.side].some(f=>f.path===s.path);
+  if(ok(S.chSel))return;
+  if(S.chSel){for(const side of ['unstaged','staged']){if(lists[side].some(f=>f.path===S.chSel.path)){S.chSel={path:S.chSel.path,side};S.picked.clear();return;}}}
+  S.picked.clear();
+  S.chSel=conf[0]?{path:conf[0].path,side:'conflict'}:uns[0]?{path:uns[0].path,side:'unstaged'}:stg[0]?{path:stg[0].path,side:'staged'}:null;
+}
+function changesHTML(){
+  const uns=unstagedFiles(),stg=stagedFiles(),conf=S.merging?S.merging.files.filter(f=>!f.resolved):[];
+  ensureChSel(uns,stg,conf);
+  const unres=conf.length;
+  const banner=S.merging?`<div class="banner ${unres?'':'ok'}"><span style="flex:1">${unres?`⚠ Đang merge <b>${esc(S.merging.branch)}</b> → <b>${esc(headName())}</b> · ${unres} file conflict`:`✓ Đã giải quyết hết conflict — bấm <b>Commit Merge</b> để hoàn tất`}</span><button class="btn sm" data-act="abortMerge">Abort Merge</button></div>`:'';
+  let right;
+  const sel=S.chSel;
+  if(!sel)right=`<div class="empty-state"><div><div class="big">✨</div><b>Working tree clean</b><br><span class="muted">Không có thay đổi nào. Sửa file trong repo rồi quay lại đây.</span></div></div>`;
+  else if(sel.side==='conflict')right=resolverHTML(S.merging.files.find(f=>f.path===sel.path));
+  else{const f=S.work.find(x=>x.path===sel.path),vh=viewHunks(f,sel.side),un=sel.side==='unstaged',np=S.picked.size;
+    right=`<div class="diff-tb"><span class="fst ${stCls(f.st)}">${f.st}</span><span class="path">${esc(f.path)} <span class="muted" style="font-weight:400">· ${un?'Unstaged':'Staged'}</span></span>${modeSeg()}
+      ${np?`<button class="btn sm primary" data-act="stageLines">${un?'Stage':'Unstage'} ${np} dòng đã chọn</button>`:''}
+      <button class="btn sm" data-act="toggleStage" data-path="${esc(f.path)}" data-side="${sel.side}">${un?'Stage File':'Unstage File'}</button>
+      ${un?`<button class="btn sm" data-act="discardFile" data-path="${esc(f.path)}" title="Huỷ thay đổi chưa stage">Discard</button>`:''}</div>
+      <div class="diff" data-keep="cd:${esc(f.path)}:${sel.side}:${S.diffMode}">${diffHTML(vh,f.path,{pickable:true,hunkActs:(h,n)=>un
+        ?`<button class="btn sm" data-act="hunkStage" data-hi="${h.hi}">${n?`Stage ${n} dòng`:'Stage Hunk'}</button><button class="btn sm" data-act="hunkDiscard" data-hi="${h.hi}">Discard</button>`
+        :`<button class="btn sm" data-act="hunkStage" data-hi="${h.hi}">${n?`Unstage ${n} dòng`:'Unstage Hunk'}</button>`})}</div>
+      <div class="diff-hint">💡 Bấm vào từng dòng <b>+</b>/<b>−</b> để chọn rồi stage riêng các dòng đó (giống lazygit) · Space = stage/unstage cả file</div>`;}
+  return `<div class="changes">
+   <div class="ch-left">${banner}
+     ${conf.length?`<div class="ch-h" style="color:var(--del)">⚠ CONFLICTS (${conf.length})</div><div>${conf.map(f=>`<div class="frow ${sel&&sel.side==='conflict'&&sel.path===f.path?'sel':''}" data-act="chSel" data-path="${esc(f.path)}" data-side="conflict"><span class="fst st-U">U</span>${pathHTML(f.path)}<span class="fcnt" style="color:var(--del)">${f.segs.filter(s=>!s.ctx&&!s.choice).length} khối</span></div>`).join('')}</div>`:''}
+     <div class="ch-sec"><div class="ch-h">UNSTAGED (${uns.length})<span class="sp"></span><button class="btn sm" data-act="stageAll" ${uns.length?'':'disabled'}>Stage All ↓</button></div>
+       <div class="ch-list" data-keep="uns">${uns.map(f=>fileRowCh(f,'unstaged')).join('')||'<div class="ch-empty">Không có file chưa stage</div>'}</div></div>
+     <div class="ch-sec"><div class="ch-h">STAGED (${stg.length})<span class="sp"></span><button class="btn sm" data-act="unstageAll" ${stg.length?'':'disabled'}>↑ Unstage All</button></div>
+       <div class="ch-list" data-keep="stg">${stg.map(f=>fileRowCh(f,'staged')).join('')||'<div class="ch-empty">Chưa stage gì — double-click file ở trên</div>'}</div></div>
+     <div class="commit-box">
+       <div class="cb-row"><input type="text" id="cmsg" placeholder="Commit subject (tóm tắt)" value="${esc(S.msg)}"><span id="ccnt" class="muted mono" title="Nên ≤ 50 ký tự">0</span></div>
+       <textarea id="cbody" placeholder="Mô tả chi tiết (không bắt buộc)">${esc(S.body)}</textarea>
+       <div class="cb-row"><label class="chk" style="margin:0"><input type="checkbox" id="amend" ${S.amend?'checked':''}> Amend commit trước</label><span style="flex:1"></span>
+         <span class="split-btn"><button class="btn primary" id="cbtn" data-act="commit">Commit</button><button class="btn primary" data-act="commitMenu" title="Commit & Push">▾</button></span></div>
+       <div class="muted" style="font-size:11px">⌘↵ để commit · vào nhánh <b>${esc(headName())}</b></div>
+     </div>
+   </div>
+   <div class="split-v" data-split="chlw"></div>
+   <div class="diff-pane">${right}</div></div>`;
+}
+function bindCommitBox(){const m=$('#cmsg'),b=$('#cbody'),a=$('#amend');if(!m)return;
+  m.oninput=()=>{S.msg=m.value;updCommitBtn();};b.oninput=()=>{S.body=b.value;};
+  a.onchange=()=>{S.amend=a.checked;if(S.amend&&!S.msg.trim()){const c=S.commits[headHash()];S.msg=c.msg;S.body=c.body;m.value=S.msg;b.value=S.body;}updCommitBtn();};
+  updCommitBtn();}
+function updCommitBtn(){const btn=$('#cbtn');if(!btn)return;const stg=stagedFiles().length,unres=S.merging&&S.merging.files.some(f=>!f.resolved);
+  btn.disabled=!S.msg.trim()||!!unres||(!stg&&!S.amend&&!S.merging);
+  btn.textContent=S.merging?'Commit Merge':S.amend?'Amend':stg?`Commit ${stg} file`:'Commit';
+  const c=$('#ccnt');if(c){c.textContent=S.msg.length;c.style.color=S.msg.length>72?'var(--del)':S.msg.length>50?'var(--warn)':'';}}
+
+function resolverHTML(cf){
+  const blocks=cf.segs.filter(s=>!s.ctx),done=blocks.filter(b=>b.choice).length;
+  const lab={ours:'Ours',theirs:'Theirs',both:'Cả hai (ours trước)',both2:'Cả hai (theirs trước)'};
+  let h=`<div class="diff-tb"><span class="fst st-U">U</span><span class="path">${esc(cf.path)} <span class="muted" style="font-weight:400">· ${done}/${blocks.length} khối đã xử lý</span></span>
+    <button class="btn sm" data-act="cfAll" data-c="ours">Tất cả Ours</button><button class="btn sm" data-act="cfAll" data-c="theirs">Tất cả Theirs</button>
+    <button class="btn sm primary" data-act="cfResolve" ${done<blocks.length?'disabled':''}>Mark as Resolved</button></div><div class="diff"><div class="cf">`;
+  cf.segs.forEach((s,i)=>{
+    if(s.ctx){h+=s.ctx.map(l=>`<div class="cf-ctx">${hl(l,cf.path)||' '}</div>`).join('');return;}
+    if(s.choice){h+=`<div class="cf-block done"><div class="hh">✓ Đã chọn: ${lab[s.choice]}<span class="sp"></span><button class="btn sm" data-act="cfPick" data-i="${i}" data-c="">Hoàn tác</button></div>${resultLines(s).map(l=>`<div class="cf-line cf-res">${hl(l,cf.path)||' '}</div>`).join('')}</div>`;return;}
+    h+=`<div class="cf-block"><div class="cf-cols"><div class="cf-side ours"><h5>OURS · ${esc(headName())}</h5>${s.ours.map(l=>`<div class="cf-line">${hl(l,cf.path)}</div>`).join('')}</div>
+      <div class="cf-side theirs"><h5>THEIRS · ${esc(S.merging.branch)}</h5>${s.theirs.map(l=>`<div class="cf-line">${hl(l,cf.path)}</div>`).join('')}</div></div>
+      <div class="cf-acts"><button class="btn sm" data-act="cfPick" data-i="${i}" data-c="ours">Dùng Ours</button><button class="btn sm" data-act="cfPick" data-i="${i}" data-c="theirs">Dùng Theirs</button><button class="btn sm" data-act="cfPick" data-i="${i}" data-c="both">Cả hai (ours trước)</button><button class="btn sm" data-act="cfPick" data-i="${i}" data-c="both2">Cả hai (theirs trước)</button><span style="flex:1"></span><button class="btn sm" data-act="toast" data-v="Bản thật: mở file trong editor (VS Code / Zed) để sửa tay">Sửa tay…</button></div></div>`;});
+  return h+'</div></div>';
+}
+function resultLines(s){return s.choice==='ours'?s.ours:s.choice==='theirs'?s.theirs:s.choice==='both'?[...s.ours,...s.theirs]:[...s.theirs,...s.ours];}
+
+function renderStatus(){const b=!S.head.detached&&S.head.branch,a=b&&ab(b),n=changeCount();
+  $('#statusbar').innerHTML=`<span class="it" data-act="palette" title="Đổi nhánh (⌘K)">⎇ <b style="color:var(--text)">${esc(headName())}</b></span>
+  ${a?`<span title="so với origin/${esc(b)}">↑${a.ahead} ↓${a.behind}</span>`:'<span>không có upstream</span>'}
+  <span class="it" data-act="view" data-v="changes">${n?`● ${n} file thay đổi`:'✓ clean'}</span>${S.merging?'<span style="color:var(--warn);font-weight:700">⚠ MERGING</span>':''}
+  <span class="sp"></span><span class="mono" style="opacity:.8;overflow:hidden;text-overflow:ellipsis">${S.lastCmd?'$ '+esc(S.lastCmd):''}</span>
+  <span class="it" data-act="console" title="Phím \`">⌨ Console (${S.log.length})</span><span class="it" data-act="help">? Phím tắt</span><span>~/Projects/GitView</span>`;}
+function renderConsole(){const b=$('#conBody');b.innerHTML=S.log.map(l=>`<div class="log-row"><span class="tm">${l.t.toTimeString().slice(0,8)}</span><div><div class="cmd">$ ${esc(l.cmd)}</div>${l.out?`<div class="out">${esc(l.out)}</div>`:''}</div></div>`).join('');b.scrollTop=b.scrollHeight;}
+function git(cmd,out){S.log.push({t:new Date(),cmd,out:out||''});S.lastCmd=cmd;renderConsole();renderStatus();}
+function logOut(o){const l=S.log[S.log.length-1];if(l)l.out=(l.out?l.out+'\n':'')+o;renderConsole();}
+
+/* ================= overlays ================= */
+function toast(msg,kind=''){const t=document.createElement('div');t.className='toast '+kind;t.innerHTML=msg;$('#toasts').appendChild(t);
+  setTimeout(()=>{t.style.transition='opacity .3s';t.style.opacity=0;},2800);setTimeout(()=>t.remove(),3200);}
+function modal({title,body,ok='OK',okKind='primary',cancel='Huỷ',onOk,width,extra=''}){
+  closeModal();const bg=document.createElement('div');bg.className='modal-bg';bg.id='modalbg';
+  bg.innerHTML=`<div class="modal" style="${width?`width:min(${width}px,94vw)`:''}"><h3>${title}</h3><div class="mb">${body}</div><div class="mf">${extra}<span style="flex:1"></span>${cancel?`<button class="btn" data-m="cancel">${cancel}</button>`:''}${ok?`<button class="btn ${okKind}" data-m="ok">${ok}</button>`:''}</div></div>`;
+  document.body.appendChild(bg);const m=bg.querySelector('.modal');
+  bg.addEventListener('mousedown',e=>{if(e.target===bg)closeModal();});
+  bg.querySelector('[data-m=cancel]')?.addEventListener('click',closeModal);
+  m._ok=()=>{if(!ok)return closeModal();if(onOk&&onOk(m)===false)return;if($('#modalbg .modal')===m)closeModal();};
+  bg.querySelector('[data-m=ok]')?.addEventListener('click',m._ok);
+  setTimeout(()=>m.querySelector('input[type=text],input:not([type]),textarea,select')?.focus(),30);
+  return m;}
+function closeModal(){$('#modalbg')?.remove();}
+function menu(x,y,items){closeMenu();const el=document.createElement('div');el.className='menu';el.id='ctxmenu';
+  el.innerHTML=items.map((it,i)=>it==='-'?'<div class="msep"></div>':it.h?`<div class="mh">${esc(it.h)}</div>`:`<div class="mi${it.danger?' danger':''}${it.dis?' dis':''}" data-i="${i}"><span>${esc(it.l)}</span>${it.k?`<kbd>${it.k}</kbd>`:''}</div>`).join('');
+  document.body.appendChild(el);const r=el.getBoundingClientRect();
+  el.style.left=Math.max(4,Math.min(x,innerWidth-r.width-6))+'px';el.style.top=Math.max(4,Math.min(y,innerHeight-r.height-6))+'px';
+  el.addEventListener('click',e=>{const mi=e.target.closest('.mi');if(!mi)return;closeMenu();items[+mi.dataset.i].a();});}
+function closeMenu(){$('#ctxmenu')?.remove();}
+function pulse(sel){const el=typeof sel==='string'?$(sel):sel;if(!el){return;}el.scrollIntoView({block:'nearest'});el.classList.remove('pulse');void el.offsetWidth;el.classList.add('pulse');setTimeout(()=>el.classList.remove('pulse'),2800);}
+function copyText(t){navigator.clipboard?.writeText(t).catch(()=>{});toast('Đã copy: <code>'+esc(t.length>50?t.slice(0,50)+'…':t)+'</code>','ok');}
+function scrollSel(){$('.crow.sel')?.scrollIntoView({block:'nearest'});}
+
+/* ================= actions: navigation ================= */
+function setView(v){S.view=v;if(v==='history'&&(!S.selected||S.selected==='WORKDIR'))S.selected=headHash();renderAll();}
+function selectCommit(h){S.view='history';S.selected=h;S.fileSel=null;renderAll();scrollSel();}
+function moveSel(d){
+  if(S.view==='history'){const list=S.vis.filter(h=>h!=='WORKDIR');let i=list.indexOf(S.selected);i=Math.max(0,Math.min(list.length-1,i<0?0:i+d));S.selected=list[i];S.fileSel=null;renderList();renderDetails();renderSidebar();scrollSel();}
+  else{const conf=S.merging?S.merging.files.filter(f=>!f.resolved).map(f=>({path:f.path,side:'conflict'})):[];
+    const all=[...conf,...unstagedFiles().map(f=>({path:f.path,side:'unstaged'})),...stagedFiles().map(f=>({path:f.path,side:'staged'}))];if(!all.length)return;
+    let i=all.findIndex(x=>S.chSel&&x.path===S.chSel.path&&x.side===S.chSel.side);i=Math.max(0,Math.min(all.length-1,i+d));S.chSel=all[i];S.picked.clear();renderCenter();}
+}
+function jumpMatch(dir){const q=S.search.trim().toLowerCase();const list=S.vis.filter(h=>S.commits[h]&&(q||S.fileFilter)&&matches(S.commits[h],q));if(!list.length)return toast('Không tìm thấy','warn');
+  let i=list.indexOf(S.selected);i=i<0?0:(i+dir+list.length)%list.length;S.selected=list[i];S.fileSel=null;renderList();renderDetails();scrollSel();}
+
+/* ================= actions: git ops ================= */
+function doCheckout(name){
+  if(S.branches[name]){if(!S.head.detached&&S.head.branch===name)return toast('Đang ở nhánh '+esc(name)+' rồi');S.head={branch:name};git(`git checkout ${name}`,`Switched to branch '${name}'`);toast('Đã checkout <b>'+esc(name)+'</b>','ok');}
+  else if(S.remotes[name]){const l=name.replace(/^origin\//,'');if(S.branches[l])return doCheckout(l);S.branches[l]=S.remotes[name];S.head={branch:l};git(`git checkout -b ${l} --track ${name}`,`branch '${l}' set up to track '${name}'.`);toast('Tạo nhánh local <b>'+esc(l)+'</b> tracking '+esc(name),'ok');}
+  else if(S.tags[name])return checkoutCommit(S.tags[name],name);
+  S.selected=headHash();S.fileSel=null;renderAll();scrollSel();}
+function checkoutCommit(h,label){S.head={detached:true,hash:h};git(`git checkout ${label||short(h)}`,`HEAD is now at ${short(h)} ${S.commits[h].msg}`);
+  toast('⚠ Detached HEAD tại '+short(h)+' — tạo nhánh nếu muốn commit ở đây','warn');S.selected=h;renderAll();}
+function doFetch(cb){
+  const b=$('#tb-fetch');b.classList.add('spin');git('git fetch --all --prune');
+  setTimeout(()=>{b.classList.remove('spin');
+    if(!S.fetched){S.fetched=true;const m=S.remotes['origin/main'];
+      const n1=newCommit({msg:'CI: cache cargo registry',author:'linh',parents:[m],files:mkFiles(['cicache']),date:Date.now()-25*60e3});S.remotes['origin/main']=n1;
+      const n2=newCommit({msg:'Blame view prototype',author:'minh',parents:[S.ids.f],files:mkFiles(['blame']),date:Date.now()-50*60e3});S.remotes['origin/feature/blame-view']=n2;
+      logOut(`From github.com:team/gitview\n   ${short(m)}..${short(n1)}  main       -> origin/main\n * [new branch]      feature/blame-view -> origin/feature/blame-view`);
+      toast('Fetch xong: <b>origin/main</b> +1 commit · nhánh mới <b>origin/feature/blame-view</b>','ok');}
+    else{logOut('(không có gì mới)');toast('Fetch xong — không có gì mới','ok');}
+    renderAll();cb&&cb();},800);}
+function openPull(){
+  if(S.head.detached)return toast('Đang detached HEAD — checkout một nhánh trước','err');
+  const b=S.head.branch,rs=Object.keys(S.remotes);
+  modal({title:'Pull',body:`<div class="field"><label>Từ remote branch</label><select id="pr">${rs.map(r=>`<option ${r==='origin/'+b?'selected':''}>${esc(r)}</option>`).join('')}</select></div>
+   <div class="field"><label>Vào nhánh</label><input value="${esc(b)}" disabled></div>
+   <label class="chk"><input type="checkbox" id="prb"> Rebase thay vì merge <code>--rebase</code></label>
+   <label class="chk"><input type="checkbox" checked> Tự stash rồi áp lại thay đổi local <code>--autostash</code></label>
+   <div class="hint">Pull = Fetch + Merge (hoặc Rebase). Nếu có thể fast-forward sẽ không tạo merge commit.</div>`,
+   ok:'Pull',onOk:m=>{const r=m.querySelector('#pr').value,rb=m.querySelector('#prb').checked;doFetch(()=>doPull(r,rb));}});}
+function doPull(r,rebase){
+  const rh=S.remotes[r],h=headHash();git(`git pull ${rebase?'--rebase ':''}--autostash origin ${r.replace(/^origin\//,'')}`);
+  if(reach([h]).has(rh)){logOut('Already up to date.');toast('Already up to date');}
+  else if(reach([rh]).has(h)){moveHead(rh);logOut(`Fast-forward ${short(h)}..${short(rh)}`);toast('Fast-forward <b>'+esc(headName())+'</b> → '+short(rh),'ok');}
+  else if(rebase){return rebaseOnto(r);}
+  else{const nh=newCommit({msg:`Merge remote-tracking branch '${r}' into ${S.head.branch}`,parents:[h,rh]});moveHead(nh);logOut("Merge made by the 'ort' strategy.");toast('Đã merge '+esc(r),'ok');}
+  renderAll();}
+function openPush(pre){
+  if(!pre&&S.head.detached)return toast('Đang detached HEAD — không có nhánh để push','err');
+  const b=pre||S.head.branch;
+  modal({title:'Push',body:`<div class="field"><label>Nhánh local</label><select id="pb">${Object.keys(S.branches).map(n=>`<option ${n===b?'selected':''}>${esc(n)}</option>`).join('')}</select></div>
+   <div class="field"><label>Lên remote</label><select><option>origin — github.com:team/gitview</option></select></div>
+   <label class="chk"><input type="checkbox" id="pf"> Force with lease <code>--force-with-lease</code> <span class="muted">(dùng sau khi rebase)</span></label>
+   <label class="chk"><input type="checkbox" id="pt"> Push cả tags <code>--tags</code></label>
+   <div class="hint" id="pinfo"></div>`,ok:'Push',onOk:m=>{pushBranch(m.querySelector('#pb').value,m.querySelector('#pf').checked,m.querySelector('#pt').checked);}});
+  const upd=()=>{const n=$('#pb').value,a=ab(n);$('#pinfo').innerHTML=!S.remotes['origin/'+n]?`Nhánh chưa có upstream → sẽ push với <code>-u</code> và tạo <b>origin/${esc(n)}</b>`:a?`So với origin/${esc(n)}: <b>↑${a.ahead}</b> commit sẽ được đẩy lên${a.behind?`, <span style="color:var(--warn)">nhưng remote có ↓${a.behind} commit bạn chưa có → push sẽ bị từ chối</span>`:''}`:'';};
+  $('#pb').addEventListener('change',upd);upd();}
+function pushBranch(b,force,tags){
+  const rb='origin/'+b,lh=S.branches[b],rh=S.remotes[rb];
+  git(`git push ${force?'--force-with-lease ':''}${!rh?'-u ':''}${tags?'--tags ':''}origin ${b}`);
+  if(rh&&!reach([lh]).has(rh)&&!force){logOut(` ! [rejected]        ${b} -> ${b} (non-fast-forward)\nerror: failed to push some refs`);
+    modal({title:'⛔ Push bị từ chối',body:`<p>Remote <b>${esc(rb)}</b> có commit mà local chưa có (non-fast-forward).</p><p>Hãy <b>Pull</b> trước, hoặc push với <b>Force with lease</b> nếu bạn chắc chắn (vd vừa rebase).</p>`,ok:'Pull ngay',cancel:'Đóng',onOk:()=>{openPull();}});renderAll();return;}
+  if(rh===lh){logOut('Everything up-to-date');toast('Everything up-to-date');}
+  else{S.remotes[rb]=lh;logOut(`To github.com:team/gitview.git\n   ${rh?short(rh):'*'}..${short(lh)}  ${b} -> ${b}`);toast(`Đã push <b>${esc(b)}</b> → ${esc(rb)}`,'ok');}
+  renderAll();}
+function openStash(){
+  if(!S.work.length)return toast('Không có thay đổi nào để stash','warn');
+  modal({title:'Stash thay đổi',body:`<div class="field"><label>Message</label><input type="text" id="sm" placeholder="WIP on ${esc(headName())}"></div>
+   <label class="chk"><input type="checkbox" id="su" checked> Gồm cả file untracked <code>-u</code></label>
+   <label class="chk"><input type="checkbox"> Giữ lại phần đã stage <code>--keep-index</code></label>
+   <div class="hint">Stash cất tạm thay đổi để làm việc khác (đổi nhánh, pull…). Lấy lại bằng Pop/Apply trong sidebar.</div>`,
+   ok:'Stash',onOk:m=>doStash(m.querySelector('#sm').value,m.querySelector('#su').checked)});}
+function doStash(msg,untracked){
+  const take=S.work.filter(f=>untracked||f.st!=='?');if(!take.length){toast('Không có gì để stash','warn');return;}
+  const m=msg.trim()||'WIP';S.stashes.unshift({msg:`On ${headName()}: ${m}`,base:headHash(),date:Date.now(),files:clone(take)});
+  S.work=S.work.filter(f=>!take.includes(f));git(`git stash push ${untracked?'-u ':''}-m "${m}"`,`Saved working directory and index state On ${headName()}: ${m}`);
+  toast('Đã stash '+take.length+' file','ok');renderAll();}
+function applyStash(i,pop){const st=S.stashes[i];if(!st)return;
+  clone(st.files).forEach(f=>{f.hunks.forEach(h=>h.lines.forEach(l=>l.staged=false));const ex=S.work.find(x=>x.path===f.path);if(ex)ex.hunks.push(...f.hunks);else S.work.push(f);});
+  if(pop)S.stashes.splice(i,1);git(`git stash ${pop?'pop':'apply'} stash@{${i}}`);toast((pop?'Pop':'Apply')+' stash@{'+i+'} → Local Changes','ok');
+  S.view='changes';S.chSel=null;renderAll();}
+function dropStash(i){modal({title:'Drop stash?',body:`Xoá vĩnh viễn <b>stash@{${i}}</b>: ${esc(S.stashes[i].msg)}`,ok:'Drop',okKind:'danger',onOk:()=>{S.stashes.splice(i,1);git(`git stash drop stash@{${i}}`);if(String(S.selected).startsWith('stash:'))S.selected=headHash();toast('Đã drop stash','ok');renderAll();}});}
+function openNewBranch(at){
+  at=at||(S.view==='history'&&S.commits[S.selected]?S.selected:headHash());const c=S.commits[at];
+  modal({title:'Tạo nhánh mới',body:`<div class="field"><label>Tên nhánh</label><input type="text" id="bn" placeholder="feature/ten-tinh-nang"></div>
+   <div class="field"><label>Bắt đầu từ commit</label><div><span class="mono">${short(at)}</span> — ${esc(c.msg)}</div></div>
+   <label class="chk"><input type="checkbox" id="bc" checked> Checkout ngay sau khi tạo</label>`,
+   ok:'Tạo nhánh',onOk:m=>{const n=m.querySelector('#bn').value.trim();
+     if(!/^[\w.\-]+(\/[\w.\-]+)*$/.test(n)){toast('Tên nhánh không hợp lệ','err');return false;}
+     if(S.branches[n]){toast('Nhánh đã tồn tại','err');return false;}
+     S.branches[n]=at;if(m.querySelector('#bc').checked){S.head={branch:n};git(`git checkout -b ${n} ${short(at)}`,`Switched to a new branch '${n}'`);}else git(`git branch ${n} ${short(at)}`);
+     toast('Đã tạo nhánh <b>'+esc(n)+'</b>','ok');S.selected=at;renderAll();}});}
+function openRename(n){modal({title:'Đổi tên nhánh',body:`<div class="field"><label>Tên mới cho <b>${esc(n)}</b></label><input type="text" id="rn" value="${esc(n)}"></div>`,ok:'Đổi tên',onOk:m=>{
+  const v=m.querySelector('#rn').value.trim();if(!/^[\w.\-]+(\/[\w.\-]+)*$/.test(v)||S.branches[v]){toast('Tên không hợp lệ hoặc đã tồn tại','err');return false;}
+  S.branches[v]=S.branches[n];delete S.branches[n];if(!S.head.detached&&S.head.branch===n)S.head.branch=v;git(`git branch -m ${n} ${v}`);toast('Đã đổi tên → '+esc(v),'ok');renderAll();}});}
+function openDeleteBranch(n){
+  if(!S.head.detached&&S.head.branch===n)return toast('Không thể xoá nhánh đang checkout','err');
+  const merged=reach([headHash()]).has(S.branches[n]),hasR=!!S.remotes['origin/'+n];
+  modal({title:'Xoá nhánh '+esc(n)+'?',body:`${merged?'<p>Nhánh đã được merge vào nhánh hiện tại — xoá an toàn.</p>':'<p style="color:var(--warn)">⚠ Nhánh <b>chưa được merge</b> — commit của nó có thể mất (dùng <code>-D</code>).</p>'}
+    ${hasR?`<label class="chk"><input type="checkbox" id="dr"> Xoá cả <b>origin/${esc(n)}</b> trên remote</label>`:''}`,ok:'Xoá',okKind:'danger',onOk:m=>{
+    delete S.branches[n];git(`git branch ${merged?'-d':'-D'} ${n}`);
+    if(hasR&&m.querySelector('#dr').checked){delete S.remotes['origin/'+n];git(`git push origin --delete ${n}`);}
+    toast('Đã xoá nhánh '+esc(n),'ok');renderAll();}});}
+function deleteRemote(n){modal({title:'Xoá nhánh trên remote?',body:`Chạy <code>git push origin --delete ${esc(n.replace(/^origin\//,''))}</code> — ảnh hưởng tới cả team.`,ok:'Xoá trên remote',okKind:'danger',onOk:()=>{delete S.remotes[n];git(`git push origin --delete ${n.replace(/^origin\//,'')}`);toast('Đã xoá '+esc(n),'ok');renderAll();}});}
+function openTag(h){modal({title:'Tạo tag tại '+short(h),body:`<div class="field"><label>Tên tag</label><input type="text" id="tn" placeholder="v0.3.0"></div><div class="field"><label>Message (để trống = lightweight tag)</label><input type="text" id="tm"></div><label class="chk"><input type="checkbox" id="tp"> Push tag lên origin</label>`,
+  ok:'Tạo tag',onOk:m=>{const n=m.querySelector('#tn').value.trim(),msg=m.querySelector('#tm').value.trim();if(!/^[\w.\-\/]+$/.test(n)||S.tags[n]){toast('Tên tag không hợp lệ / đã có','err');return false;}
+  S.tags[n]=h;git(`git tag ${msg?'-a ':''}${n} ${short(h)}${msg?` -m "${msg}"`:''}`);if(m.querySelector('#tp').checked)git(`git push origin ${n}`);toast('Đã tạo tag '+esc(n),'ok');renderAll();}});}
+function deleteTag(n){modal({title:'Xoá tag '+esc(n)+'?',body:'Tag local sẽ bị xoá.',ok:'Xoá',okKind:'danger',onOk:()=>{delete S.tags[n];git(`git tag -d ${n}`);renderAll();}});}
+function openMerge(pre){
+  const cur=headName(),opts=[...Object.keys(S.branches).filter(n=>S.head.detached||n!==S.head.branch),...Object.keys(S.remotes)];
+  const extraOpt=pre&&!opts.includes(pre)?`<option value="${esc(pre)}" selected>${esc(refLabel(pre))} (commit)</option>`:'';
+  modal({title:'Merge',width:540,body:`<div class="field"><label>Merge nhánh</label><select id="mb">${extraOpt}${opts.map(n=>`<option ${n===pre?'selected':''}>${esc(n)}</option>`).join('')}</select></div>
+   <div class="field"><label>vào nhánh hiện tại</label><input value="${esc(cur)}" disabled></div>
+   <label class="radio-card"><input type="radio" name="mm" value="ff" checked><div><b>Fast-forward nếu được</b><div class="muted">Mặc định của git. Không ff được thì tạo merge commit.</div></div></label>
+   <label class="radio-card"><input type="radio" name="mm" value="noff"><div><b>Luôn tạo merge commit</b> <code>--no-ff</code><div class="muted">Giữ hình nhánh rõ ràng trên graph.</div></div></label>
+   <label class="radio-card"><input type="radio" name="mm" value="squash"><div><b>Squash</b> <code>--squash</code><div class="muted">Gộp mọi thay đổi thành 1 commit, không giữ liên kết nhánh.</div></div></label>
+   <div class="hint">💡 Demo: merge <b>feature/diff-viewer</b> vào <b>develop</b> sẽ gây <b>conflict</b> để bạn thử màn giải quyết conflict.</div>`,
+   ok:'Merge',onOk:m=>doMerge(m.querySelector('#mb').value,m.querySelector('input[name=mm]:checked').value)});}
+function doMerge(name,mode){
+  const t=refHash(name),h=headHash(),label=refLabel(name);if(!t)return;
+  if(S.merging)return toast('Đang có merge dở dang — hoàn tất hoặc Abort trước','err');
+  git(`git merge ${mode==='noff'?'--no-ff ':mode==='squash'?'--squash ':''}${label}`);
+  if(reach([h]).has(t)){logOut('Already up to date.');toast('Already up to date');return renderAll();}
+  if(name==='feature/diff-viewer'&&!S.conflictDone&&mode!=='squash')return startConflict(name,t);
+  if(mode==='ff'&&reach([t]).has(h)){moveHead(t);logOut(`Updating ${short(h)}..${short(t)}\nFast-forward`);toast(`Fast-forward <b>${esc(headName())}</b> → ${short(t)}`,'ok');return renderAll();}
+  if(mode==='squash'){const nh=newCommit({msg:`Squashed commit of '${label}'`,parents:[h],files:clone(S.commits[t].files)});moveHead(nh);logOut('Squash commit -- not updating HEAD');git(`git commit -m "Squashed commit of '${label}'"`);toast('Đã squash '+esc(label),'ok');return renderAll();}
+  const nh=newCommit({msg:`Merge branch '${label}' into ${headName()}`,parents:[h,t],files:clone(S.commits[t].files)});
+  moveHead(nh);logOut("Merge made by the 'ort' strategy.");toast('Đã merge <b>'+esc(label)+'</b> vào '+esc(headName()),'ok');renderAll();}
+function startConflict(name,t){
+  S.merging={branch:name,theirs:t,files:[{path:'src/graph/render.rs',resolved:false,segs:[
+    {ctx:['use crate::geom::{Path, Point};','','pub fn edge_path(from: Point, to: Point) -> Path {']},
+    {ours:['    // develop: bezier cho đường merge','    let mid = (from.y + to.y) / 2.0;','    Path::cubic(from, (from.x, mid), (to.x, mid), to)'],theirs:['    // feature/diff-viewer: đường thẳng, vẽ nhanh hơn','    Path::line(from, to)'],choice:null},
+    {ctx:['}','','pub fn node_radius(is_merge: bool) -> f32 {']},
+    {ours:['    if is_merge { 3.5 } else { 4.5 }'],theirs:['    4.0'],choice:null},
+    {ctx:['}']}]}]};
+  S.msg=`Merge branch '${name}' into ${headName()}`;S.body='';S.amend=false;
+  logOut('Auto-merging src/graph/render.rs\nCONFLICT (content): Merge conflict in src/graph/render.rs\nAutomatic merge failed; fix conflicts and then commit the result.');
+  S.view='changes';S.chSel={path:'src/graph/render.rs',side:'conflict'};renderAll();
+  toast('⚠ Có conflict ở <b>src/graph/render.rs</b> — chọn Ours/Theirs cho từng khối','warn');}
+function openRebase(pre){
+  if(S.head.detached)return toast('Checkout một nhánh trước khi rebase','err');
+  const opts=[...Object.keys(S.branches).filter(n=>n!==S.head.branch),...Object.keys(S.remotes)];
+  modal({title:'Rebase',body:`<div class="field"><label>Rebase nhánh <b>${esc(headName())}</b> lên</label><select id="rb">${opts.map(n=>`<option ${n===(pre||'main')?'selected':''}>${esc(n)}</option>`).join('')}</select></div>
+   <label class="chk"><input type="checkbox" id="ri"> Interactive (chọn pick / squash / reword / drop…)</label>
+   <div class="hint">Rebase viết lại lịch sử: commit của bạn được "chép" lên đầu nhánh đích. Nếu nhánh đã push, sau đó cần push với <b>force-with-lease</b>.</div>`,
+   ok:'Tiếp tục',onOk:m=>{const n=m.querySelector('#rb').value;if(m.querySelector('#ri').checked)openIRebase(refHash(n),n);else rebaseOnto(n);}});}
+function rebaseOnto(name){
+  const t=refHash(name),h=headHash(),label=refLabel(name);
+  if(reach([h]).has(t)){git(`git rebase ${label}`,'Current branch is up to date.');toast('Nhánh đã ở trên '+esc(label)+' rồi');return renderAll();}
+  if(reach([t]).has(h)){moveHead(t);git(`git rebase ${label}`,'Fast-forwarded.');toast('Fast-forward → '+esc(label),'ok');return renderAll();}
+  applyRebase(t,rebaseChain(t).map(x=>({h:x,a:'pick',msg:S.commits[x].msg})),label,false);}
+let IR=null;
+function openIRebase(base,label){
+  if(S.head.detached)return toast('Checkout một nhánh trước','err');
+  const chain=rebaseChain(base);if(!chain.length)return toast('Không có commit nào để rebase','warn');
+  IR={base,label,items:chain.map(h=>({h,a:'pick',msg:S.commits[h].msg}))};
+  const m=modal({title:`Interactive rebase · ${esc(headName())} lên ${esc(refLabel(label))}`,width:640,body:`<div class="muted" style="margin-bottom:8px">${chain.length} commit — <b>cũ nhất ở trên</b> (giống file todo của git). Kéo ⠿ hoặc ▲▼ để đổi thứ tự.</div><div id="irl"></div>
+   <div class="hint"><b>pick</b> giữ · <b>reword</b> sửa message · <b>squash</b> gộp vào commit phía trên (gộp message) · <b>fixup</b> gộp, bỏ message · <b>drop</b> bỏ commit</div>`,
+   ok:'Bắt đầu rebase',onOk:()=>applyRebase(IR.base,IR.items,IR.label,true)});
+  drawIR();
+  m.addEventListener('change',e=>{if(e.target.classList.contains('ir-a')){IR.items[+e.target.dataset.i].a=e.target.value;drawIR();}});
+  m.addEventListener('input',e=>{if(e.target.classList.contains('ir-msg'))IR.items[+e.target.dataset.i].msg=e.target.value;});
+  m.addEventListener('dragstart',e=>{const r=e.target.closest('.ir-row');if(r)IR.drag=+r.dataset.i;});
+  m.addEventListener('dragover',e=>{if(e.target.closest('.ir-row'))e.preventDefault();});
+  m.addEventListener('drop',e=>{const r=e.target.closest('.ir-row');if(!r)return;e.preventDefault();const[x]=IR.items.splice(IR.drag,1);IR.items.splice(+r.dataset.i,0,x);drawIR();});}
+function drawIR(){$('#irl').innerHTML=IR.items.map((it,i)=>`<div class="ir-row ${it.a}" draggable="true" data-i="${i}"><span class="ir-h">⠿</span><span class="ir-mv"><button data-act="irMove" data-i="${i}" data-d="-1">▲</button><button data-act="irMove" data-i="${i}" data-d="1">▼</button></span>
+  <select class="ir-a" data-i="${i}">${['pick','reword','squash','fixup','drop'].map(a=>`<option ${a===it.a?'selected':''}>${a}</option>`).join('')}</select><span class="mono muted">${short(it.h)}</span>
+  ${it.a==='reword'?`<input class="ir-msg" data-i="${i}" value="${esc(it.msg)}">`:`<span class="ir-text">${esc(S.commits[it.h].msg)}</span>`}</div>`).join('');}
+function applyRebase(base,items,label,interactive){
+  let tip=base,last=null;
+  for(const it of items){if(it.a==='drop')continue;const c=S.commits[it.h];
+    if((it.a==='squash'||it.a==='fixup')&&last){const p=S.commits[last];
+      last=tip=newCommit({msg:p.msg,body:it.a==='squash'?[p.body,c.msg,c.body].filter(Boolean).join('\n\n'):p.body,parents:p.parents,files:[...clone(p.files),...clone(c.files)],author:p.author,date:p.date});}
+    else last=tip=newCommit({msg:it.a==='reword'?it.msg:c.msg,body:c.body,parents:[tip],files:clone(c.files),author:c.author,date:c.date});}
+  moveHead(tip);git(`git rebase ${interactive?'-i ':''}${refLabel(label)}`,`Successfully rebased and updated refs/heads/${headName()}.`);
+  const a=!S.head.detached&&ab(S.head.branch);
+  toast(`Đã rebase <b>${esc(headName())}</b> lên ${esc(refLabel(label))}${a&&a.behind?' · nhớ push với <b>force-with-lease</b>':''}`,'ok');renderAll();scrollSel();}
+function openReset(h){const c=S.commits[h];
+  modal({title:`Reset ${esc(headName())} về ${short(h)}`,width:520,body:`<div class="muted" style="margin-bottom:10px">${esc(c.msg)}</div>
+   <label class="radio-card"><input type="radio" name="rm" value="soft"><div><b>Soft</b><div class="muted">Giữ mọi thay đổi, ở trạng thái <b>staged</b>.</div></div></label>
+   <label class="radio-card"><input type="radio" name="rm" value="mixed" checked><div><b>Mixed</b> (mặc định)<div class="muted">Giữ thay đổi nhưng <b>unstaged</b>.</div></div></label>
+   <label class="radio-card"><input type="radio" name="rm" value="hard"><div><b style="color:var(--del)">Hard</b><div class="muted">Xoá sạch thay đổi local + commit phía sau. Chỉ cứu được qua reflog.</div></div></label>`,
+   ok:'Reset',okKind:'danger',onOk:m=>{const mode=m.querySelector('input[name=rm]:checked').value;moveHead(h);if(mode==='hard')S.work=[];
+     git(`git reset --${mode} ${short(h)}`,`HEAD is now at ${short(h)} ${c.msg}`);toast(`Reset (${mode}) → ${short(h)}`,'ok');renderAll();}});}
+function cherryPick(h){const c=S.commits[h];if(c.parents.length>1){git(`git cherry-pick ${short(h)}`,'error: commit is a merge but no -m option was given.');return toast('Không cherry-pick được merge commit (cần -m)','err');}
+  const nh=newCommit({msg:c.msg,body:(c.body?c.body+'\n\n':'')+`(cherry picked from commit ${h})`,parents:[headHash()],files:clone(c.files),author:c.author});
+  moveHead(nh);git(`git cherry-pick -x ${short(h)}`,`[${headName()} ${short(nh)}] ${c.msg}`);toast('Đã cherry-pick <b>'+esc(c.msg)+'</b> vào '+esc(headName()),'ok');renderAll();scrollSel();}
+function revertCommit(h){const c=S.commits[h];
+  const files=clone(c.files).map(f=>({...f,st:f.st==='A'?'D':f.st==='D'?'A':f.st,hunks:f.hunks.map(x=>({os:x.ns,ns:x.os,lines:x.lines.map(l=>({...l,t:l.t==='+'?'-':l.t==='-'?'+':' '}))}))}));
+  const nh=newCommit({msg:`Revert "${c.msg}"`,body:`This reverts commit ${h}.`,parents:[headHash()],files});moveHead(nh);
+  git(`git revert --no-edit ${short(h)}`,`[${headName()} ${short(nh)}] Revert "${c.msg}"`);toast('Đã tạo commit revert','ok');renderAll();scrollSel();}
+function discard(path,filter,what){modal({title:'Discard thay đổi?',body:`Thay đổi <b>chưa stage</b> ${what||''} trong <b>${esc(path)}</b> sẽ bị xoá vĩnh viễn.`,ok:'Discard',okKind:'danger',onOk:()=>doDiscard(path,filter)});}
+function doDiscard(path,filter){const f=S.work.find(x=>x.path===path);if(!f)return;
+  if(f.st==='?'&&!filter){S.work=S.work.filter(x=>x!==f);git(`git clean -f -- ${path}`);}
+  else{f.hunks.forEach((h,hi)=>{h.lines=h.lines.map((l,li)=>{if(l.t===' '||l.staged||(filter&&!filter(hi,li)))return l;return l.t==='+'?null:{t:' ',s:l.s};}).filter(Boolean);});
+    git(filter?`git apply --reverse <patch ${path}>`:`git restore -- ${path}`);}
+  cleanup();S.picked.clear();toast('Đã discard','ok');renderAll();}
+function doCommit(andPush){
+  if(S.merging&&S.merging.files.some(f=>!f.resolved))return toast('Còn conflict chưa giải quyết','err');
+  const stg=stagedFiles();
+  if(!stg.length&&!S.amend&&!S.merging)return toast('Chưa stage file nào','err');
+  if(!S.msg.trim()){toast('Nhập commit message','err');$('#cmsg')?.focus();return;}
+  if(S.head.detached&&!confirm('Đang ở detached HEAD — vẫn commit?'))return;
+  const files=stg.map(f=>({path:f.path,st:f.st==='?'?'A':f.st,hunks:viewHunks(f,'staged').map(h=>({os:h.os,ns:h.ns,lines:h.lines.map(l=>({t:l.t,s:l.s}))}))}));
+  S.work.forEach(f=>f.hunks.forEach(h=>{h.lines=h.lines.filter(l=>!(l.t==='-'&&l.staged)).map(l=>l.t==='+'&&l.staged?{t:' ',s:l.s}:l);}));cleanup();
+  const h=headHash(),subj=S.msg.trim(),body=S.body.trim();let nh;
+  if(S.amend){const old=S.commits[h];nh=newCommit({msg:subj,body,parents:old.parents,files:[...old.files,...files],author:old.author});git(`git commit --amend -m "${subj}"`,`[${headName()} ${short(nh)}] ${subj}`);}
+  else{nh=newCommit({msg:subj,body,parents:S.merging?[h,S.merging.theirs]:[h],files});git(`git commit -m "${subj}"`,`[${headName()} ${short(nh)}] ${subj}\n ${files.length} file(s) changed`);}
+  if(S.merging){S.merging=null;S.conflictDone=true;}
+  moveHead(nh);S.msg='';S.body='';S.amend=false;S.picked.clear();
+  toast(`Đã commit <b>${esc(subj)}</b> → ${short(nh)}`,'ok');
+  if(andPush&&!S.head.detached)pushBranch(S.head.branch,false,false);
+  renderAll();}
+
+/* ================= blame / help / palette / repo ================= */
+function openBlame(path){
+  const at=S.commits[S.selected]?S.selected:headHash(),c=S.commits[at],f=c.files.find(x=>x.path===path);
+  if(!f)return toast('File không có trong commit này','warn');
+  const older=S.vis.filter(h=>S.commits[h]).slice(S.vis.indexOf(at)+1);
+  const lines=[];f.hunks.forEach(h=>{let n=h.ns;h.lines.forEach(l=>{if(l.t!=='-')lines.push({n:n++,s:l.s,c:l.t==='+'?at:null});});});
+  lines.forEach((l,k)=>{if(!l.c)l.c=older.length?older[(Math.floor(k/3)*5)%older.length]:at;});
+  let prev=null;
+  const rows=lines.map(l=>{const first=l.c!==prev;prev=l.c;const cc=S.commits[l.c];
+    return `<tr class="${first?'bfirst':''}"><td class="b-sha" data-act="gotoCommit" data-h="${l.c}">${first?short(l.c):''}</td><td class="b-au">${first?esc(AU[cc.author]?.name||cc.author):''}</td><td class="b-dt">${first?fmtDate(cc.date):''}</td><td class="b-msg muted">${first?esc(cc.msg.slice(0,28)):''}</td><td class="ln">${l.n}</td><td>${hl(l.s,path)||' '}</td></tr>`;}).join('');
+  modal({title:'Blame — '+esc(path),width:1000,body:`<div class="muted" style="margin-bottom:8px;font-size:12px">Tại commit ${short(at)} · bấm SHA để nhảy tới commit (mockup chỉ hiện các dòng trong diff)</div><table class="blame">${rows}</table>`,ok:null,cancel:'Đóng'});}
+function openHelp(){
+  const k=(a,b)=>`<tr><td>${a.split(' ').map(x=>`<kbd>${x}</kbd>`).join(' ')}</td><td>${b}</td></tr>`;
+  modal({title:'⌨ Phím tắt',width:560,ok:null,cancel:'Đóng',body:`<table class="keys">
+   <tr><td colspan="2"><h4>Chung</h4></td></tr>${k('⌘K','Command palette (lệnh + checkout nhánh)')}${k('⌘1','History (graph)')}${k('⌘2','Local Changes')}${k('`','Bật/tắt Git console')}${k('?','Bảng này')}
+   <tr><td colspan="2"><h4>Điều hướng (kiểu lazygit)</h4></td></tr>${k('↑ ↓','hoặc j / k — chọn commit / file')}${k('/','Tìm commit')}${k('Enter','(trong ô tìm) kết quả kế tiếp · Shift+Enter: lùi')}
+   <tr><td colspan="2"><h4>Remote</h4></td></tr>${k('f','Fetch')}${k('p','Pull')}${k('⇧P','Push')}
+   <tr><td colspan="2"><h4>Nhánh</h4></td></tr>${k('b','Tạo nhánh')}${k('m','Merge')}${k('r','Rebase')}${k('s','Stash')}
+   <tr><td colspan="2"><h4>Local changes</h4></td></tr>${k('Space','Stage / unstage file đang chọn')}${k('c','Gõ commit message')}${k('⌘↵','Commit')}</table>
+   <div class="hint">Chuột: <b>chuột phải</b> mọi thứ (commit, nhánh, tag, file, stash) để mở menu · <b>double-click</b> nhánh để checkout, file để stage.</div>`});}
+const fuzzy=(s,q)=>{let i=0;for(const ch of s){if(ch===q[i])i++;}return i===q.length;};
+function CMDS(){return [
+  ['Fetch','f',()=>doFetch()],['Pull…','p',openPull],['Push…','⇧P',()=>openPush()],['New branch…','b',()=>openNewBranch()],['Merge…','m',()=>openMerge()],['Rebase…','r',()=>openRebase()],
+  ['Stash…','s',openStash],['Pop stash mới nhất','',()=>S.stashes.length?applyStash(0,true):toast('Không có stash','warn')],
+  ['Mở History','⌘1',()=>setView('history')],['Mở Local Changes','⌘2',()=>setView('changes')],['Stage tất cả','',()=>ACT.stageAll()],['Commit…','c',()=>{setView('changes');$('#cmsg')?.focus();}],
+  ['Bật/tắt Git console','`',()=>toggleConsole()],['Đổi theme Dark/Light','',toggleTheme],['Phím tắt','?',openHelp],['Mở bảng Review','',()=>toggleReview(true)],['Diff: Unified / Split','',()=>{S.diffMode=S.diffMode==='split'?'unified':'split';renderCenter();}],
+  ...Object.keys(S.branches).map(n=>['Checkout: '+n,'',()=>doCheckout(n)]),...Object.keys(S.remotes).map(n=>['Checkout: '+n,'',()=>doCheckout(n)]),
+];}
+function openPalette(){
+  $('#pal')?.remove();const wrap=document.createElement('div');wrap.id='pal';wrap.className='pal-bg';
+  wrap.innerHTML=`<div class="pal"><input id="palq" placeholder="Gõ lệnh hoặc tên nhánh…   ↑↓ chọn · Enter chạy · Esc đóng"><div class="pal-list"></div></div>`;
+  document.body.appendChild(wrap);let sel=0,items=[];const all=CMDS(),inp=$('#palq');
+  const close=()=>wrap.remove();
+  const draw=()=>{const q=inp.value.toLowerCase();items=all.filter(c=>fuzzy(c[0].toLowerCase(),q));sel=Math.min(sel,Math.max(0,items.length-1));
+    wrap.querySelector('.pal-list').innerHTML=items.map((c,i)=>`<div class="pal-it ${i===sel?'on':''}" data-i="${i}"><span>${esc(c[0])}</span><kbd>${c[1]}</kbd></div>`).join('')||'<div class="muted" style="padding:10px">Không có kết quả</div>';
+    wrap.querySelector('.pal-it.on')?.scrollIntoView({block:'nearest'});};
+  const run=i=>{const c=items[i];close();c&&c[2]();};
+  inp.addEventListener('input',()=>{sel=0;draw();});
+  inp.addEventListener('keydown',e=>{e.stopPropagation();if(e.key==='ArrowDown'){sel=Math.min(sel+1,items.length-1);draw();e.preventDefault();}else if(e.key==='ArrowUp'){sel=Math.max(sel-1,0);draw();e.preventDefault();}else if(e.key==='Enter'){e.preventDefault();run(sel);}else if(e.key==='Escape')close();});
+  wrap.addEventListener('mousedown',e=>{if(e.target===wrap)close();});
+  wrap.addEventListener('click',e=>{const it=e.target.closest('.pal-it');if(it)run(+it.dataset.i);});
+  draw();inp.focus();}
+function openRepoDialog(){modal({title:'Mở repository',width:520,ok:null,cancel:'Đóng',body:`<div class="field"><label>Gần đây</label>
+  ${['~/Projects/GitView','~/dotfiles','~/Projects/my-website','~/Projects/api-server'].map(p=>`<div class="frow" data-act="toast" data-v="Mockup chỉ có 1 repo — bản thật sẽ mở ${p} trong tab mới">📁 <span class="fpath">${p}</span></div>`).join('')}</div>
+  <div style="display:flex;gap:8px"><button class="btn" data-act="toast" data-v="Bản thật: mở hộp chọn thư mục của macOS">Open folder…</button><button class="btn" data-act="toast" data-v="Bản thật: nhập URL + thư mục đích, hiện tiến trình clone">Clone…</button><button class="btn" data-act="toast" data-v="Bản thật: git init thư mục mới">Init…</button></div>
+  <div class="hint">Cũng có thể kéo-thả thư mục vào cửa sổ, hoặc chạy <code>gitview .</code> từ iTerm2.</div>`});}
+function toggleTheme(){const d=document.body.classList.contains('dark');document.body.classList.toggle('dark',!d);document.body.classList.toggle('light',d);localStorage.setItem('gv-theme',d?'light':'dark');renderCenter();}
+function toggleConsole(v){const c=$('#console');c.classList.toggle('open',v??!c.classList.contains('open'));renderConsole();}
+
+/* ================= event delegation ================= */
+let lastKey='',lastT=0;
+const ACT={
+  view:d=>setView(d.v),
+  selCommit:d=>{if(d.h==='WORKDIR')return setView('changes');S.selected=d.h;S.fileSel=null;renderList();renderDetails();renderSidebar();},
+  gotoCommit:d=>{closeModal();if(!S.vis.includes(d.h)&&S.scope==='current')S.scope='all';selectCommit(d.h);},
+  selFile:d=>{S.fileSel=d.path;renderDetails();},
+  mode:d=>{S.diffMode=d.m;renderCenter();},
+  scope:d=>{S.scope=d.v;renderList();renderDetails();},
+  jumpHead:()=>{S.selected=headHash();S.fileSel=null;renderList();renderDetails();scrollSel();},
+  clearFF:()=>{S.fileFilter=null;renderCenter();},
+  selRef:d=>{const h=refHash(d.ref);if(h)selectCommit(h);},
+  selStash:d=>{S.view='history';S.selected='stash:'+d.i;S.fileSel=null;renderAll();},
+  checkout:d=>doCheckout(d.ref),
+  toggleSec:d=>{S.sec[d.s]=!S.sec[d.s];renderSidebar();},
+  chSel:d=>{if(!S.chSel||S.chSel.path!==d.path||S.chSel.side!==d.side)S.picked.clear();S.chSel={path:d.path,side:d.side};renderCenter();},
+  toggleStage:d=>{if(d.side==='conflict')return;const un=d.side==='unstaged',list=(un?unstagedFiles():stagedFiles()).map(f=>f.path),idx=list.indexOf(d.path);
+    setStaged(d.path,d.side);git(un?`git add -- ${d.path}`:`git restore --staged -- ${d.path}`);S.picked.clear();
+    const nl=(un?unstagedFiles():stagedFiles()).map(f=>f.path);
+    if(S.chSel&&S.chSel.path===d.path)S.chSel=nl.length?{path:nl[Math.min(idx,nl.length-1)],side:d.side}:{path:d.path,side:un?'staged':'unstaged'};
+    renderAll();},
+  stageAll:()=>{S.work.forEach(f=>f.hunks.forEach(h=>h.lines.forEach(l=>{if(l.t!==' ')l.staged=true;})));git('git add -A');S.picked.clear();renderAll();},
+  unstageAll:()=>{S.work.forEach(f=>f.hunks.forEach(h=>h.lines.forEach(l=>{if(l.t!==' ')l.staged=false;})));git('git reset');S.picked.clear();renderAll();},
+  pickLine:d=>{S.picked.has(d.k)?S.picked.delete(d.k):S.picked.add(d.k);renderCenter();},
+  hunkStage:d=>{const hi=+d.hi,sel=S.chSel,mine=[...S.picked].filter(k=>k.startsWith(hi+':'));
+    setStaged(sel.path,sel.side,(h,li)=>h===hi&&(!mine.length||S.picked.has(h+':'+li)));
+    git(`git apply --cached ${sel.side==='staged'?'--reverse ':''}<patch: ${sel.path} ${mine.length?mine.length+' dòng':'hunk #'+(hi+1)}>`);S.picked.clear();renderAll();},
+  stageLines:()=>{const sel=S.chSel;const n=S.picked.size;setStaged(sel.path,sel.side,(h,li)=>S.picked.has(h+':'+li));git(`git apply --cached ${sel.side==='staged'?'--reverse ':''}<patch: ${sel.path} ${n} dòng>`);S.picked.clear();renderAll();},
+  hunkDiscard:d=>{const hi=+d.hi,mine=[...S.picked].filter(k=>k.startsWith(hi+':'));discard(S.chSel.path,(h,li)=>h===hi&&(!mine.length||S.picked.has(h+':'+li)),mine.length?`(${mine.length} dòng đã chọn)`:'(hunk này)');},
+  discardFile:d=>discard(d.path,null,'(cả file)'),
+  commit:()=>doCommit(false),
+  commitMenu:(d,el)=>{const r=el.getBoundingClientRect();menu(r.left-150,r.bottom+4,[{l:'Commit',k:'⌘↵',a:()=>doCommit(false)},{l:'Commit & Push',a:()=>doCommit(true)},'-',{l:'Commit (bỏ qua hooks: --no-verify)',a:()=>doCommit(false)}]);},
+  cfPick:d=>{const cf=S.merging.files.find(f=>f.path===S.chSel.path);cf.segs[+d.i].choice=d.c||null;renderCenter();},
+  cfAll:d=>{const cf=S.merging.files.find(f=>f.path===S.chSel.path);cf.segs.forEach(s=>{if(!s.ctx)s.choice=d.c;});renderCenter();},
+  cfResolve:()=>{const cf=S.merging.files.find(f=>f.path===S.chSel.path);cf.resolved=true;
+    const lines=[];cf.segs.forEach(s=>{if(s.ctx)s.ctx.forEach(x=>lines.push({t:' ',s:x,staged:false}));else resultLines(s).forEach(x=>lines.push({t:'+',s:x,staged:true}));});
+    S.work=S.work.filter(f=>f.path!==cf.path);S.work.push({path:cf.path,st:'M',fromMerge:true,hunks:[{os:1,ns:1,lines}]});
+    git(`git add ${cf.path}`);S.chSel={path:cf.path,side:'staged'};toast('Đã đánh dấu resolved — giờ bấm Commit Merge','ok');renderAll();},
+  abortMerge:()=>{modal({title:'Abort merge?',body:'Huỷ merge và quay lại trạng thái trước khi merge.',ok:'Abort Merge',okKind:'danger',onOk:()=>{S.work=S.work.filter(f=>!f.fromMerge);S.merging=null;S.msg='';git('git merge --abort');toast('Đã huỷ merge','ok');renderAll();}});},
+  copy:d=>copyText(d.v),
+  toast:d=>toast(esc(d.v)),
+  blame:d=>openBlame(d.path),
+  fileHistory:d=>{S.fileFilter=d.path;S.scope='all';renderCenter();toast('Đang lọc commit đụng tới <b>'+esc(d.path)+'</b> (commit khác bị làm mờ)');},
+  cAct:(d,el,e)=>{const h=d.h;if(d.a==='checkout')checkoutCommit(h);else if(d.a==='branch')openNewBranch(h);else if(d.a==='cherry'){if(h===headHash())return toast('Commit này đã ở HEAD','warn');cherryPick(h);}else if(d.a==='revert')revertCommit(h);else{const r=el.getBoundingClientRect();CTX.commit({h},{clientX:r.left,clientY:r.bottom+4});}},
+  stashApply:d=>applyStash(+d.i,false),stashPop:d=>applyStash(+d.i,true),stashDrop:d=>dropStash(+d.i),
+  irMove:d=>{const i=+d.i,j=i+ +d.d;if(j<0||j>=IR.items.length)return;[IR.items[i],IR.items[j]]=[IR.items[j],IR.items[i]];drawIR();},
+  fetch:()=>doFetch(),pull:()=>openPull(),push:()=>openPush(),stash:()=>openStash(),
+  pop:()=>S.stashes.length?applyStash(0,true):toast('Không có stash nào','warn'),
+  newBranch:()=>openNewBranch(),merge:()=>openMerge(),rebase:()=>openRebase(),
+  terminal:()=>toast('Bản thật: mở <b>iTerm2</b> tại ~/Projects/GitView'),finder:()=>toast('Bản thật: mở Finder tại thư mục repo'),
+  theme:()=>toggleTheme(),review:()=>toggleReview(),palette:()=>openPalette(),console:()=>toggleConsole(),help:()=>openHelp(),
+  conClear:()=>{S.log=[];renderConsole();renderStatus();},
+  tab:()=>toast('Mockup chỉ có 1 repo — bản thật mỗi tab là một repository riêng'),addTab:()=>openRepoDialog(),
+  rvRate:d=>{const R=loadReview();const it=R.items[d.id]=R.items[d.id]||{};it.r=it.r===d.r?null:d.r;saveReview(R);renderReview();},
+  rvGo:d=>{const f=FEATURES.flatMap(g=>g.items).find(x=>x[0]===d.id);f&&f[3]();},
+  rvExport:()=>{const md=exportReview();const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([md],{type:'text/markdown'}));a.download='gitview-review.md';a.click();copyText(md);toast('Đã tải <b>gitview-review.md</b> (thư mục Downloads) và copy vào clipboard — dán lại cho Claude','ok');},
+  rvCopy:()=>copyText(exportReview()),
+  rvReset:()=>modal({title:'Xoá toàn bộ review?',body:'Mọi đánh giá và ghi chú sẽ bị xoá.',ok:'Xoá',okKind:'danger',onOk:()=>{localStorage.removeItem(RVKEY);renderReview();}}),
+  rvWelcome:()=>welcome(),
+  rvRestart:()=>{init();renderAll();renderConsole();toast('Đã reset dữ liệu demo','ok');},
+};
+const CTX={
+  commit:(d,e)=>{const h=d.h,c=S.commits[h];if(!c)return;if(S.selected!==h){S.selected=h;S.fileSel=null;renderList();renderDetails();}
+    const cur=headName(),isHead=h===headHash();
+    menu(e.clientX,e.clientY,[{h:short(h)+' · '+c.msg},
+      {l:'Checkout commit (detached HEAD)',a:()=>checkoutCommit(h)},{l:'Tạo nhánh tại đây…',k:'b',a:()=>openNewBranch(h)},{l:'Tạo tag tại đây…',a:()=>openTag(h)},'-',
+      {l:`Merge vào '${cur}'…`,dis:isHead,a:()=>openMerge(h)},{l:`Rebase '${cur}' lên commit này`,dis:isHead,a:()=>rebaseOnto(h)},{l:'Interactive rebase từ đây…',dis:isHead,a:()=>openIRebase(h,h)},
+      {l:'Cherry-pick',dis:isHead,a:()=>cherryPick(h)},{l:'Revert commit',a:()=>revertCommit(h)},'-',
+      {l:`Reset '${cur}' về đây…`,danger:true,dis:isHead,a:()=>openReset(h)},'-',
+      {l:'Copy SHA',a:()=>copyText(h)},{l:'Copy message',a:()=>copyText(c.msg)},{l:'Mở trên GitHub',a:()=>toast('Bản thật: mở github.com/team/gitview/commit/'+short(h))}]);},
+  branch:(d,e)=>{const n=d.ref,cur=headName(),isCur=!S.head.detached&&S.head.branch===n;
+    menu(e.clientX,e.clientY,[{h:'⎇ '+n},{l:'Checkout',dis:isCur,a:()=>doCheckout(n)},'-',
+      {l:`Merge '${n}' vào '${cur}'…`,dis:isCur,a:()=>openMerge(n)},{l:`Rebase '${cur}' lên '${n}'`,dis:isCur,a:()=>rebaseOnto(n)},'-',
+      {l:'Push…',a:()=>openPush(n)},{l:'Pull',dis:!isCur,a:openPull},'-',
+      {l:'Tạo nhánh từ đây…',a:()=>openNewBranch(S.branches[n])},{l:'Đổi tên…',a:()=>openRename(n)},{l:'Xoá…',danger:true,dis:isCur,a:()=>openDeleteBranch(n)},'-',
+      {l:'Copy tên nhánh',a:()=>copyText(n)}]);},
+  remote:(d,e)=>{const n=d.ref;menu(e.clientX,e.clientY,[{h:'☁ '+n},{l:'Checkout (tạo nhánh tracking)',a:()=>doCheckout(n)},'-',
+      {l:`Merge vào '${headName()}'…`,a:()=>openMerge(n)},{l:`Rebase '${headName()}' lên '${n}'`,a:()=>rebaseOnto(n)},'-',
+      {l:'Xoá nhánh trên remote…',danger:true,a:()=>deleteRemote(n)},{l:'Copy tên',a:()=>copyText(n)}]);},
+  tag:(d,e)=>{const n=d.ref;menu(e.clientX,e.clientY,[{h:'◆ '+n},{l:'Checkout tag (detached)',a:()=>checkoutCommit(S.tags[n],n)},{l:'Push tag lên origin',a:()=>{git(`git push origin ${n}`);toast('Đã push tag '+esc(n),'ok');}},{l:'Xoá tag…',danger:true,a:()=>deleteTag(n)},'-',{l:'Copy tên',a:()=>copyText(n)}]);},
+  stash:(d,e)=>{const i=+d.i;menu(e.clientX,e.clientY,[{h:'stash@{'+i+'}'},{l:'Apply',a:()=>applyStash(i,false)},{l:'Pop (apply + xoá)',a:()=>applyStash(i,true)},{l:'Drop…',danger:true,a:()=>dropStash(i)}]);},
+  file:(d,e)=>{const p=d.path;menu(e.clientX,e.clientY,[{h:p},{l:'Blame',a:()=>openBlame(p)},{l:'Lịch sử file (File History)',a:()=>ACT.fileHistory({path:p})},'-',
+      {l:'Mở trong editor',a:()=>toast('Bản thật: mở file trong VS Code / Zed')},{l:'Hiện trong Finder',a:()=>toast('Bản thật: Reveal in Finder')},{l:'Copy đường dẫn',a:()=>copyText(p)}]);},
+  chfile:(d,e)=>{const p=d.path,un=d.side==='unstaged',f=S.work.find(x=>x.path===p);
+    menu(e.clientX,e.clientY,[{h:p},{l:un?'Stage':'Unstage',k:'Space',a:()=>ACT.toggleStage(d)},...(un?[{l:'Discard thay đổi…',danger:true,a:()=>discard(p,null,'(cả file)')}]:[]),'-',
+      {l:'Thêm vào .gitignore',dis:!f||f.st!=='?',a:()=>{S.work=S.work.filter(x=>x.path!==p);const g=S.work.find(x=>x.path==='.gitignore');const line={t:'+',s:p,staged:false};
+        if(g)g.hunks[0].lines.push(line);else S.work.push({path:'.gitignore',st:'M',hunks:[{os:3,ns:3,lines:[{t:' ',s:'.DS_Store'},line]}]});git(`echo "${p}" >> .gitignore`);renderAll();}},
+      {l:'Mở trong editor',a:()=>toast('Bản thật: mở file trong VS Code / Zed')},{l:'Copy đường dẫn',a:()=>copyText(p)}]);},
+};
+document.addEventListener('mousedown',e=>{if(!e.target.closest('#ctxmenu'))closeMenu();},true);
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]');if(!el||el.closest('#ctxmenu'))return;
+  const key=el.dataset.act+'|'+(el.dataset.path||el.dataset.ref||el.dataset.h||'')+'|'+(el.dataset.side||''),now=Date.now();
+  const dbl=key===lastKey&&now-lastT<420;lastKey=dbl?'':key;lastT=now;
+  if(dbl&&el.dataset.dbl&&ACT[el.dataset.dbl])return ACT[el.dataset.dbl](el.dataset,el,e);
+  ACT[el.dataset.act]?.(el.dataset,el,e);});
+document.addEventListener('contextmenu',e=>{const el=e.target.closest('[data-ctx]');if(!el)return;e.preventDefault();CTX[el.dataset.ctx](el.dataset,e,el);});
+document.addEventListener('input',e=>{if(e.target.dataset.rvnote){const R=loadReview(),id=e.target.dataset.rvnote;if(id==='__general')R.general=e.target.value;else{(R.items[id]=R.items[id]||{}).note=e.target.value;}saveReview(R);}});
+$('#sbq').addEventListener('input',e=>{S.sbFilter=e.target.value;renderSidebar();});
+document.addEventListener('mousedown',e=>{const sp=e.target.closest('[data-split]');if(!sp)return;e.preventDefault();
+  const k=sp.dataset.split,root=document.documentElement,cur=parseFloat(getComputedStyle(root).getPropertyValue('--'+k)),vert=k==='listh',sx=e.clientX,sy=e.clientY;
+  const lim={sbw:[160,480],listh:[90,innerHeight-260],filesw:[200,720],chlw:[260,820]}[k];
+  const mv=ev=>{const v=cur+(vert?ev.clientY-sy:ev.clientX-sx);root.style.setProperty('--'+k,Math.max(lim[0],Math.min(lim[1],v))+'px');};
+  const up=()=>{removeEventListener('mousemove',mv);removeEventListener('mouseup',up);document.body.classList.remove('dragging');};
+  addEventListener('mousemove',mv);addEventListener('mouseup',up);document.body.classList.add('dragging');});
+document.addEventListener('keydown',e=>{
+  const mod=e.metaKey||e.ctrlKey;
+  if($('#pal'))return;
+  if($('#modalbg')){if(e.key==='Escape')closeModal();else if(e.key==='Enter'&&e.target.tagName!=='TEXTAREA'&&!e.isComposing){e.preventDefault();$('#modalbg .modal')._ok?.();}return;}
+  if(e.key==='Escape'){closeMenu();if($('#review.open')&&!/INPUT|TEXTAREA/.test(e.target.tagName))toggleReview(false);document.activeElement?.blur();return;}
+  if(mod&&e.key.toLowerCase()==='k'){e.preventDefault();return openPalette();}
+  if(mod&&e.key==='1'){e.preventDefault();return setView('history');}
+  if(mod&&e.key==='2'){e.preventDefault();return setView('changes');}
+  if(mod&&e.key==='Enter'){e.preventDefault();if(S.view==='changes')doCommit(false);return;}
+  if(/INPUT|TEXTAREA|SELECT/.test(e.target.tagName)||mod||e.altKey)return;
+  const keys={ArrowDown:()=>moveSel(1),j:()=>moveSel(1),ArrowUp:()=>moveSel(-1),k:()=>moveSel(-1),
+    ' ':()=>{if(S.view==='changes'&&S.chSel&&S.chSel.side!=='conflict')ACT.toggleStage(S.chSel);},
+    f:()=>doFetch(),p:()=>openPull(),P:()=>openPush(),b:()=>openNewBranch(),m:()=>openMerge(),r:()=>openRebase(),s:()=>openStash(),
+    c:()=>{setView('changes');$('#cmsg')?.focus();},'/':()=>{setView('history');$('#q')?.focus();},'?':()=>openHelp(),'`':()=>toggleConsole(),
+    '1':()=>setView('history'),'2':()=>setView('changes')};
+  if(keys[e.key]){e.preventDefault();keys[e.key]();}});
+
+/* ================= review panel ================= */
+const RVKEY='gitview-mockup-review';
+const loadReview=()=>{try{return Object.assign({items:{},general:''},JSON.parse(localStorage.getItem(RVKEY)||'{}'));}catch{return {items:{},general:''};}};
+const saveReview=R=>localStorage.setItem(RVKEY,JSON.stringify(R));
+const FEATURES=[
+ {g:'GĐ1 — THAY KEIFU: XEM LỊCH SỬ',items:[
+  ['graph','Graph commit tất cả nhánh','Mỗi lane một màu, đường merge cong, node HEAD có vòng tròn, merge commit là node rỗng. "Uncommitted changes" nằm trên cùng (nét đứt).',()=>{setView('history');pulse('#clist');}],
+  ['refs','Nhãn nhánh / remote / tag trên commit','✓ = nhánh đang checkout · ☁ = đã đồng bộ với origin · viền đứt = remote lệch với local · ◆ vàng = tag.',()=>{setView('history');pulse($('.ref.head'));}],
+  ['sidebar','Sidebar: nhánh, remote, tag, stash','Gom thư mục (feature/…), số ↑ahead ↓behind so với origin, ô lọc. Double-click nhánh = checkout.',()=>pulse('#sidebar')],
+  ['details','Chi tiết commit','Tác giả, ngày, SHA (copy), parent (bấm để nhảy), message đầy đủ, nút thao tác nhanh.',()=>{setView('history');pulse('.det-head');}],
+  ['files','Danh sách file đổi + diff','Chọn file → diff bên phải. Đổi Unified / Split. Tô màu cú pháp Rust/TOML/YAML.',()=>{setView('history');pulse('.diff-pane');}],
+  ['search','Tìm kiếm & lọc','Tìm theo message / tác giả / SHA (Enter nhảy kết quả kế); lọc "Current branch"; nút ⌖ HEAD.',()=>{setView('history');pulse('.list-tb');$('#q')?.focus();}],
+  ['blame','Blame / File history','Nút Blame / History trên thanh diff, hoặc chuột phải vào file.',()=>{setView('history');const f=$('.frow[data-ctx=file]');if(f)openBlame(f.dataset.path);}],
+ ]},
+ {g:'GĐ2 — THAY LAZYGIT: THAO TÁC HẰNG NGÀY',items:[
+  ['changes','Local Changes: Unstaged / Staged','Double-click hoặc Space để stage/unstage; nút Stage All / Unstage All; Discard.',()=>{setView('changes');pulse('.ch-left');}],
+  ['hunk','Stage từng hunk / từng dòng','Mỗi hunk có nút Stage / Discard. Bấm vào dòng +/− để chọn riêng từng dòng rồi stage.',()=>{setView('changes');pulse($('.hh'));}],
+  ['commit','Ô commit','Subject (đếm ký tự) + mô tả, Amend, Commit (⌘↵), menu ▾ Commit & Push.',()=>{setView('changes');pulse('.commit-box');$('#cmsg')?.focus();}],
+  ['remote','Fetch / Pull / Push','Thử Fetch trước → có commit mới trên origin/main + nhánh mới. Push bị từ chối nếu remote lệch; có force-with-lease.',()=>pulse('#tb-remote')],
+  ['console','Git console','Mọi thao tác ghi đều hiện lệnh git tương ứng (đúng nguyên tắc: ghi bằng lệnh git). Phím `.',()=>{toggleConsole(true);pulse('#console');}],
+  ['keys','Phím tắt kiểu lazygit + Command palette','⌘K mở palette (lệnh + checkout nhánh); f / p / P / b / m / s; ? xem bảng phím tắt.',()=>openPalette()],
+ ]},
+ {g:'GĐ3 — NHÁNH & THAO TÁC NÂNG CAO',items:[
+  ['branch','Checkout / tạo / đổi tên / xoá nhánh','Nút Branch trên toolbar, chuột phải vào nhánh hoặc commit.',()=>openNewBranch()],
+  ['merge','Merge (ff / no-ff / squash)','Nút Merge hoặc chuột phải nhánh → Merge vào nhánh hiện tại.',()=>openMerge()],
+  ['rebase','Rebase & Interactive rebase','Chuột phải commit → Interactive rebase: pick / reword / squash / fixup / drop, kéo đổi thứ tự.',()=>{const b=S.remotes['origin/develop'];if(b&&rebaseChain(b).length&&!S.head.detached)openIRebase(b,'origin/develop');else openRebase();}],
+  ['stash','Stash / Apply / Pop / Drop','Nút Stash / Pop; stash trong sidebar — bấm để xem nội dung, chuột phải để thao tác.',()=>openStash()],
+  ['conflict','Giải quyết conflict','Chọn Ours / Theirs / Cả hai cho từng khối, xem kết quả, Mark resolved → Commit Merge.',()=>{if(S.merging){setView('changes');pulse('.ch-left');}else openMerge('feature/diff-viewer');}],
+  ['reset','Reset / Revert / Cherry-pick / Tag','Chuột phải vào một commit bất kỳ trong graph.',()=>{setView('history');pulse('#clist');toast('Chuột phải vào một commit trong danh sách');}],
+ ]},
+ {g:'CHUNG',items:[
+  ['layout','Bố cục tổng thể (kiểu Fork)','Toolbar trên, sidebar trái, list commit trên + chi tiết dưới. Kéo các đường chia để đổi kích thước.',()=>pulse('#main')],
+  ['tabs','Nhiều repo dạng tab','Tab trên cùng; ＋ để mở / clone repo.',()=>pulse('#titlebar')],
+  ['theme','Dark / Light','Nút Theme trên toolbar.',()=>toggleTheme()],
+  ['lang','Ngôn ngữ giao diện','Hiện tại: nhãn chính tiếng Anh (thuật ngữ git chuẩn), hướng dẫn/hộp thoại tiếng Việt. Bạn muốn thế nào?',()=>pulse('#toolbar')],
+ ]},
+];
+function renderReview(){
+  const R=loadReview(),body=$('#review .rv-body'),st=body?body.scrollTop:0;let total=0,done=0;
+  let h=`<div class="rv-h"><div style="display:flex;align-items:center;gap:8px"><b style="font-size:15px;flex:1">📝 Review mockup GitView</b><button class="btn sm" data-act="rvWelcome">Hướng dẫn</button><button class="btn sm" data-act="review">✕</button></div>
+   <div class="muted" style="font-size:12px;margin-top:6px">Chấm từng tính năng + ghi chú điều muốn đổi. Bấm <b>Xem ▸</b> để nhảy tới chỗ đó trong app. Tự lưu trong trình duyệt. Xong thì <b>Export</b> và gửi lại cho Claude.</div></div><div class="rv-body">`;
+  FEATURES.forEach(g=>{h+=`<div class="rv-g">${g.g}</div>`;g.items.forEach(([id,name,desc])=>{total++;const r=R.items[id]||{};if(r.r)done++;
+    h+=`<div class="rv-it ${r.r?'r-'+r.r:''}"><div class="rv-top"><b>${name}</b><button class="btn sm" data-act="rvGo" data-id="${id}">Xem ▸</button></div><div class="rv-d">${desc}</div>
+      <div class="rv-rate">${[['good','👍 Ổn'],['meh','🤔 Cần sửa'],['bad','👎 Không cần']].map(([k,l])=>`<button class="${r.r===k?'on':''}" data-act="rvRate" data-id="${id}" data-r="${k}">${l}</button>`).join('')}</div>
+      <textarea data-rvnote="${id}" placeholder="Ghi chú…">${esc(r.note||'')}</textarea></div>`;});});
+  h+=`<div class="rv-g">Ý KIẾN CHUNG / TÍNH NĂNG MUỐN THÊM</div><textarea data-rvnote="__general" style="height:100px" placeholder="vd: muốn thêm worktree, submodule, GitHub PR…">${esc(R.general||'')}</textarea></div>
+   <div class="rv-f"><span class="muted" style="flex:1">${done}/${total} đã chấm</span><button class="btn sm" data-act="rvRestart" title="Reset dữ liệu git giả về ban đầu">Reset demo</button><button class="btn sm" data-act="rvReset">Xoá review</button><button class="btn sm" data-act="rvCopy">Copy</button><button class="btn sm primary" data-act="rvExport">Export .md</button></div>`;
+  $('#review').innerHTML=h;$('#review .rv-body').scrollTop=st;}
+function exportReview(){const R=loadReview(),ic={good:'👍 Ổn',meh:'🤔 Cần sửa',bad:'👎 Không cần'};
+  let md=`# GitView — review mockup giao diện (${new Date().toLocaleDateString('vi-VN')})\n`;
+  FEATURES.forEach(g=>{md+=`\n## ${g.g}\n`;g.items.forEach(([id,name])=>{const r=R.items[id]||{};md+=`- **${name}** — ${r.r?ic[r.r]:'(chưa chấm)'}${r.note?`\n  - ${r.note.replace(/\n/g,'\n    ')}`:''}\n`;});});
+  md+=`\n## Ý kiến chung\n${R.general||'(trống)'}\n`;return md;}
+function toggleReview(v){const el=$('#review');const open=v??!el.classList.contains('open');if(open)renderReview();el.classList.toggle('open',open);}
+function welcome(){modal({title:'👋 GitView — mockup giao diện để review',width:560,ok:'Bắt đầu xem',cancel:'',extra:'<button class="btn" id="wrv">Mở bảng Review</button>',body:`
+  <p>Bản phác thảo <b>bấm được như app thật</b> — dữ liệu git là giả, chạy hoàn toàn trong trình duyệt, không đụng repo thật. Bố cục theo kiểu <b>Fork</b>.</p>
+  <ul>
+   <li><b>Chuột phải</b> vào commit / nhánh / tag / file / stash để xem menu thao tác</li>
+   <li><b>Double-click</b> nhánh ở sidebar để checkout · double-click file ở Local Changes để stage</li>
+   <li><b>⌘K</b> command palette · <b>?</b> bảng phím tắt kiểu lazygit · <b>\`</b> mở Git console</li>
+   <li>Thử <b>Fetch</b> → có commit mới trên origin/main và nhánh mới</li>
+   <li>Thử <b>Merge feature/diff-viewer</b> vào develop → ra conflict để xem màn giải quyết</li>
+   <li>Chuột phải commit cũ → <b>Interactive rebase</b> / Reset / Cherry-pick / Revert</li>
+  </ul>
+  <div class="hint">Nút <b style="color:#ff7ad9">Review</b> (góc phải toolbar): chấm 👍 / 🤔 / 👎 từng tính năng, ghi chú, rồi <b>Export .md</b> gửi lại cho Claude.</div>`});
+  $('#wrv').onclick=()=>{closeModal();toggleReview(true);};localStorage.setItem('gv-welcomed','1');}
+
+/* ================= boot ================= */
+if(localStorage.getItem('gv-theme')==='light'){document.body.classList.remove('dark');document.body.classList.add('light');}
+init();renderAll();renderConsole();
+if(!localStorage.getItem('gv-welcomed'))welcome();
+</script>
+</body>
+</html>
