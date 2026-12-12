@@ -42,6 +42,7 @@ pub(crate) const ADD_BG: Color = Color::Rgb(0x1e, 0x33, 0x22);
 pub(crate) const DEL_BG: Color = Color::Rgb(0x3b, 0x20, 0x23);
 pub(crate) const ADD_STRONG: Color = Color::Rgb(0x2f, 0x5d, 0x36);
 pub(crate) const DEL_STRONG: Color = Color::Rgb(0x6b, 0x2b, 0x31);
+pub(crate) const TAG_BG: Color = Color::Rgb(0x45, 0x3a, 0x1c);
 pub(crate) const VOID: Color = Color::Rgb(0x14, 0x15, 0x18);
 pub(crate) const SEL: (u8, u8, u8) = (0x2f, 0x41, 0x70);
 pub(crate) const SEL_DIM: (u8, u8, u8) = (0x2a, 0x2e, 0x37);
@@ -393,11 +394,11 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Ref { idx, .. }) => match app.data.refs[idx].kind {
                 RefKind::Local => {
                     let pr = app.forge.as_ref().map(|f| f.abbr()).unwrap_or("PR");
-                    let mut x = h(&[("↑↓", "select"), ("Space", "checkout"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("r", "rebase"), ("d", "delete")]);
-                    x.insert(4, ("o", pr.to_string()));
+                    let mut x = h(&[("↑↓", "select"), ("Space", "checkout"), ("b", "new branch from it"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("r", "rebase"), ("d", "delete")]);
+                    x.insert(5, ("o", pr.to_string()));
                     x
                 }
-                _ => h(&[("↑↓", "select"), ("Space", "checkout"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("d", "delete")]),
+                _ => h(&[("↑↓", "select"), ("Space", "checkout"), ("b", "new branch from it"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("d", "delete")]),
             },
             None => vec![],
         },
@@ -571,6 +572,8 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let x0 = inner.x + 1;
     let indent = |depth: u16| x0 + depth * 2;
     let arrow = |closed: bool| if closed { "▸ " } else { "▾ " };
+    // calm by default: only the current branch and the screen being shown stand out (green);
+    // section titles share one look, names are plain text, counts are faint
     for (row, i) in (app.side_off..app.side.len()).take(list_h).enumerate() {
         let y = inner.y + row as u16;
         let mut right: Vec<(String, Style)> = Vec::new();
@@ -579,23 +582,23 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
             SideItem::Changes => {
                 let n = app.status.change_count();
                 let on = app.view == View::Changes;
-                put(f, x0, y, w - 1, &[("● ", st(if n > 0 { YELLOW } else { DIM })), ("Local Changes", if on { bold(GREEN) } else { bold(FG) })]);
+                put(f, x0, y, w - 1, &[("● ", st(if n > 0 { YELLOW } else { FAINT })), ("Local Changes", if on { bold(GREEN) } else { st(FG) })]);
                 if n > 0 {
-                    right.push((n.to_string(), bold(YELLOW)));
+                    right.push((n.to_string(), st(YELLOW)));
                 }
             }
             SideItem::AllCommits => {
                 let on = app.view == View::Log;
                 let label = if app.scope_all { "All Commits" } else { "Current Branch" };
-                put(f, x0, y, w - 1, &[("≡ ", st(DIM)), (label, if on { bold(GREEN) } else { bold(FG) })]);
+                put(f, x0, y, w - 1, &[("≡ ", st(FAINT)), (label, if on { bold(GREEN) } else { st(FG) })]);
             }
             SideItem::Header { key, title, count, closed } => {
-                let (icon, c) = section_style(&key);
-                put(f, x0, y, w - 1, &[(arrow(closed), st(DIM)), (icon, bold(c)), (" ", Style::default()), (title, bold(TITLE))]);
+                let (icon, _) = section_style(&key);
+                put(f, x0, y, w - 1, &[(arrow(closed), st(FAINT)), (icon, st(DIM)), (" ", Style::default()), (title, bold(TITLE))]);
                 right.push((count.to_string(), st(FAINT)));
             }
             SideItem::Remote { name, count, closed, .. } => {
-                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(DIM)), (&name, bold(CYAN))]);
+                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&name, st(FG))]);
                 right.push((if count == 0 { "not fetched".into() } else { count.to_string() }, st(FAINT)));
             }
             SideItem::Folder { label, depth, closed, key } => {
@@ -607,7 +610,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     0
                 };
-                put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(DIM)), (&label, st(DIM))]);
+                put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(FAINT)), (&label, st(DIM))]);
                 if n > 0 {
                     right.push((n.to_string(), st(FAINT)));
                 }
@@ -623,8 +626,8 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 if let Some(wt) = app.worktrees.get(wi) {
                     let name = wt.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     let br = wt.branch.clone().unwrap_or_else(|| "detached".into());
-                    put(f, indent(1), y, w, &[(if wt.current { "✓ " } else { "  " }, bold(GREEN)), (&name, if wt.current { bold(FG) } else { st(FG) })]);
-                    right.push((fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string(), st(GREEN)));
+                    put(f, indent(1), y, w, &[(if wt.current { "✓ " } else { "  " }, st(GREEN)), (&name, st(FG))]);
+                    right.push((fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string(), st(FAINT)));
                 }
             }
             SideItem::Submodule(mi) => {
@@ -669,7 +672,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                     RefKind::Local if head => ("✓ ", bold(GREEN), bold(GREEN)),
                     RefKind::Local => ("  ", st(FG), st(FG)),
                     RefKind::Remote => ("  ", st(FG), st(DIM)),
-                    RefKind::Tag => ("  ", st(YELLOW), st(YELLOW)),
+                    RefKind::Tag => ("  ", st(FG), st(FG)),
                 };
                 let x = indent(depth);
                 let rw: u16 = right.iter().map(|(t, _)| t.width() as u16 + 1).sum();
@@ -893,7 +896,8 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             segs.push((" HEAD ".into(), bold(Color::Black).bg(RED)));
             segs.push((" ".into(), Style::default()));
         }
-        // remotes that a local branch here tracks are shown as ⇅ on that branch instead
+        // every label is a pill: current branch bright, other branches / remotes / tags tinted;
+        // a remote that a local branch here tracks is shown as ☁ inside that branch's pill
         let tracked: Vec<String> = app
             .data
             .refs_at(&c.id)
@@ -909,19 +913,18 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         here.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| crate::repo::natural_cmp(&a.name, &b.name)));
         for r in here {
             let is_head = r.kind == RefKind::Local && app.data.head_branch.as_deref() == Some(&r.name);
+            let synced = r.kind == RefKind::Local && app.data.upstreams.get(&r.name).is_some_and(|u| app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short));
+            let cloud = if synced { " ☁" } else { "" };
             match r.kind {
-                RefKind::Local if is_head => segs.push((format!(" {} ", r.name), bold(Color::Black).bg(GREEN))),
-                RefKind::Local => segs.push((r.name.clone(), bold(GREEN))),
+                RefKind::Local if is_head => segs.push((format!(" ✓ {}{cloud} ", r.name), bold(Color::Black).bg(GREEN))),
+                RefKind::Local => segs.push((format!(" {}{cloud} ", r.name), bold(GREEN).bg(ADD_STRONG))),
                 RefKind::Remote => {
                     if tracked.contains(&r.name) {
-                        continue; // shown as ⇅ on the local branch
+                        continue; // shown as ☁ on the local branch
                     }
-                    segs.push((r.name.clone(), st(RED)));
+                    segs.push((format!(" ☁ {} ", r.name), st(RED).bg(DEL_BG)));
                 }
-                RefKind::Tag => segs.push((format!("◆{}", r.name), bold(YELLOW))),
-            }
-            if r.kind == RefKind::Local && app.data.upstreams.get(&r.name).is_some_and(|u| app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short)) {
-                segs.push(("⇅".into(), st(DIM)));
+                RefKind::Tag => segs.push((format!(" ◆ {} ", r.name), bold(YELLOW).bg(TAG_BG))),
             }
             segs.push((" ".into(), Style::default()));
         }

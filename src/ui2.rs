@@ -630,19 +630,21 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
             let prompt = a.prompt.clone();
             let input = a.input.clone();
             let lines = wrap(&prompt, 64);
-            let inner = frame(f, app, area, 72, lines.len() as u16 + 6, if input.masked { "Password / passphrase" } else { "git asks" }, false);
+            let inner = frame(f, app, area, 72, lines.len() as u16 + 8, if input.masked { "Password / passphrase" } else { "git asks" }, false);
             for (i, l) in lines.iter().enumerate() {
                 put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
             }
             let y = inner.y + 2 + lines.len() as u16;
             draw_input(f, inner.x + 2, y, inner.width.saturating_sub(4), &input, true);
             put(f, inner.x + 2, y + 2, inner.width.saturating_sub(4), &[("Asked by git / ssh — vegit doesn't store it", st(FAINT))]);
+            buttons(f, app, inner.x + 2, y + 4, "Send");
         }
         Popup::IRebase(ir) => {
             let ir = ir.clone();
-            let inner = frame(f, app, area, 96, ir.items.len() as u16 + 4, &format!("Interactive rebase after {} — newest on top", ir.label), false);
-            for (i, it) in ir.items.iter().enumerate().take(inner.height.saturating_sub(2) as usize) {
+            let inner = frame(f, app, area, 96, ir.items.len() as u16 + 6, &format!("Interactive rebase after {} — newest on top", ir.label), false);
+            for (i, it) in ir.items.iter().enumerate().take(inner.height.saturating_sub(4) as usize) {
                 let y = inner.y + i as u16;
+                app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::MenuItem(i)));
                 let (word, ws) = match it.action {
                     RAction::Pick => ("pick  ", bold(BLUE)),
                     RAction::Reword => ("reword", bold(YELLOW)),
@@ -657,7 +659,8 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                     f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL)));
                 }
             }
-            put(f, inner.x + 1, inner.bottom().saturating_sub(1), inner.width.saturating_sub(2), &[("squash / fixup join a commit into the one below it", st(FAINT))]);
+            put(f, inner.x + 1, inner.bottom().saturating_sub(3), inner.width.saturating_sub(2), &[("squash / fixup join a commit into the one below it", st(FAINT))]);
+            buttons(f, app, inner.x + 1, inner.bottom().saturating_sub(1), "Start rebase");
         }
         Popup::Form(fm) => {
             let fm = fm.clone();
@@ -670,7 +673,8 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 }
             };
             let body_h: u16 = fm.fields.iter().map(|x| field_h(&x.kind) + 1).sum::<u16>() + fm.desc.len() as u16 + if fm.desc.is_empty() { 0 } else { 1 };
-            let inner = frame(f, app, area, fm.width, body_h + 3, &fm.title, false);
+            // + a blank row between the last field and the buttons
+            let inner = frame(f, app, area, fm.width, body_h + 4, &fm.title, false);
             let w = inner.width.saturating_sub(4);
             let x = inner.x + 2;
             let mut y = inner.y + 1;
@@ -686,10 +690,23 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                     break;
                 }
                 let foc = i == fm.fi;
-                let ls = if foc { bold(GREEN) } else { st(TITLE) };
+                // field titles look like the sidebar sections: BOLD CAPITALS
+                let ls = if foc { bold(GREEN) } else { bold(TITLE) };
+                let title = fl.label.to_uppercase();
+                // every field can be clicked: a text box takes the focus, a check box toggles,
+                // a radio option is picked
+                match &fl.kind {
+                    FieldKind::Radio(opts, _) => {
+                        for k in 0..opts.len() {
+                            app.hits.push((Rect { x, y: y + 1 + k as u16, width: w, height: 1 }, Hit::FormField(i, k)));
+                        }
+                    }
+                    FieldKind::Note(_) => {}
+                    k => app.hits.push((Rect { x, y, width: w, height: field_h(k) }, Hit::FormField(i, 0))),
+                }
                 match &fl.kind {
                     FieldKind::Text(t) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         draw_input(f, x, y + 1, w, t, foc);
                         if t.text.is_empty() && !fl.hint.is_empty() && !foc {
                             put(f, x + 1, y + 1, w.saturating_sub(2), &[(&fl.hint, st(FAINT).bg(INPUT_BG))]);
@@ -703,7 +720,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                         }
                     }
                     FieldKind::Area(t) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         let rows = field_h(&fl.kind) - 1;
                         let (cl, cc) = t.cursor_line_col();
                         let lines: Vec<String> = t.value().split('\n').map(str::to_string).collect();
@@ -735,7 +752,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                         put(f, x, y, w, &[(mark, if foc { bold(GREEN) } else { st(FG) }), (&fl.label, ls), (&format!("  {}", fl.hint), st(FAINT))]);
                     }
                     FieldKind::Radio(opts, sel) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         for (k, (_, lab, desc)) in opts.iter().enumerate() {
                             let on = k == *sel;
                             put(f, x + 1, y + 1 + k as u16, w.saturating_sub(1), &[(if on { "(•) " } else { "( ) " }, if on { bold(GREEN) } else { st(DIM) }), (lab, if on { bold(FG) } else { st(FG) }), (&format!("  {desc}"), st(FAINT))]);
@@ -747,14 +764,18 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 }
                 y += field_h(&fl.kind) + 1;
             }
-            let by = inner.bottom().saturating_sub(1);
-            let ok = format!(" {} ", fm.ok);
-            let nx = put(f, x, by, w, &[(&ok, bold(Color::Black).bg(GREEN))]);
-            let n2 = put(f, nx + 2, by, w, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
-            app.hits.push((Rect { x, y: by, width: nx - x, height: 1 }, Hit::Button(true)));
-            app.hits.push((Rect { x: nx + 2, y: by, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
+            buttons(f, app, x, inner.bottom().saturating_sub(1), &fm.ok);
         }
     }
+}
+
+/// The OK / Cancel buttons every popup ends with (clickable).
+fn buttons(f: &mut Frame, app: &mut App, x: u16, y: u16, ok: &str) {
+    let ok = format!(" {ok} ");
+    let nx = put(f, x, y, 40, &[(&ok, bold(Color::Black).bg(GREEN))]);
+    let n2 = put(f, nx + 2, y, 12, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
+    app.hits.push((Rect { x, y, width: nx - x, height: 1 }, Hit::Button(true)));
+    app.hits.push((Rect { x: nx + 2, y, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
 }
 
 // ------------------------------------------------------------------ command bar

@@ -440,9 +440,17 @@ impl App {
     // ---------------------------------------------------------------- forms
 
     pub fn new_branch_form(&mut self, at: Option<ObjectId>) {
-        let at = at.or_else(|| self.sel_commit()).or(self.data.head_id);
-        let label = at.map(|a| a.to_hex_with_len(7).to_string()).unwrap_or_else(|| "HEAD".into());
-        let mut f = Form::new(format!("New branch at {label}"), vec![text("n", "Branch name", "", "feature/login"), check("c", "Switch to it", true, "")], "Create", FormKind::NewBranch { at });
+        // from a branch selected in the sidebar: start at it and say so
+        let from_ref = match (self.focus, at, self.side.get(self.side_sel)) {
+            (Focus::Refs, None, Some(SideItem::Ref { idx, .. })) => self.data.refs.get(*idx).map(|r| (r.target, r.name.clone())),
+            _ => None,
+        };
+        let at = at.or(from_ref.as_ref().map(|r| r.0)).or_else(|| self.sel_commit()).or(self.data.head_id);
+        let label = match &from_ref {
+            Some((_, name)) => format!("from {name}"),
+            None => format!("at {}", at.map(|a| a.to_hex_with_len(7).to_string()).unwrap_or_else(|| "HEAD".into())),
+        };
+        let mut f = Form::new(format!("New branch {label}"), vec![text("n", "Branch name", "", "feature/login"), check("c", "Switch to it", true, "")], "Create", FormKind::NewBranch { at });
         f.width = 60;
         self.popups.push(Popup::Form(f));
     }
@@ -472,16 +480,18 @@ impl App {
         if opts.is_empty() {
             return self.toast("No other branch to merge");
         }
+        let head = self.head_name();
         let mut f = Form::new(
-            format!("Merge into {}", self.head_name()),
+            format!("Merge into {head}"),
             vec![
                 radio("b", "Merge branch", opts, sel),
                 radio(
                     "m",
                     "Merge mode",
                     vec![
-                        ("ff".into(), "Fast-forward if possible".into(), "git default".into()),
-                        ("noff".into(), "Always create a merge commit".into(), "--no-ff".into()),
+                        // the usual choice first (GitHub's "Create a merge commit")
+                        ("noff".into(), "Create a merge commit".into(), "--no-ff, keeps the branch visible".into()),
+                        ("ff".into(), "Fast-forward if possible".into(), "no merge commit when not needed".into()),
                         ("squash".into(), "Squash".into(), "--squash, combine into 1 commit".into()),
                     ],
                     0,
@@ -1991,7 +2001,7 @@ pub fn help() -> Info {
         sy("↓1", Tone::Warn, "1 commit to pull"),
         sy("#12✓", Tone::Good, "open Pull Request #12 (GitLab: Merge Request !12) — ✓ CI passed · ✗ failed · … running"),
         sy("⌂", Tone::Key, "branch is open in another worktree"),
-        sy("⇅", Tone::Dim, "(graph) local branch = remote, nothing to push or pull"),
+        sy("☁", Tone::Dim, "(graph) on the server too: local branch = remote, nothing to push or pull"),
         vec![],
         t("MOUSE"),
         vec![("  click = select · double-click = main action · right click = menu · wheel = scroll".into(), Tone::Dim)],

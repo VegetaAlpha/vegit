@@ -117,6 +117,8 @@ pub enum Hit {
     /// "… more" under a commit message: open the full-screen review.
     /// the commit header of the Files panel: opens the commit info window
     CommitInfo,
+    /// a field of a form (field, radio option)
+    FormField(usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2286,6 +2288,24 @@ impl App {
                                 (false, _) => KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
                             };
                             self.popup_key(key);
+                        }
+                        Some(Hit::FormField(fi, k)) => {
+                            if let Some(Popup::Form(fm)) = self.popups.last_mut()
+                                && let Some(fl) = fm.fields.get_mut(fi)
+                            {
+                                fm.fi = fi;
+                                match &mut fl.kind {
+                                    FieldKind::Radio(_, sel) => *sel = k,
+                                    FieldKind::Check(b) => *b = !*b,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        // a row of the interactive rebase list: select it (keys change its action)
+                        Some(Hit::MenuItem(i)) if matches!(self.popups.last(), Some(Popup::IRebase(_))) => {
+                            if let Some(Popup::IRebase(ir)) = self.popups.last_mut() {
+                                ir.sel = i;
+                            }
                         }
                         Some(Hit::MenuItem(i)) => {
                             if let Some(Popup::Menu(mm)) = self.popups.last_mut() {
