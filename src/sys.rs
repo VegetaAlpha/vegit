@@ -99,12 +99,87 @@ pub fn open_url(url: &str) -> std::io::Result<()> {
 
 /// Is a program available on PATH?
 pub fn has_program(name: &str) -> bool {
+    find_program(name).is_some()
+}
+
+/// Full path of a program on PATH.
+pub fn find_program(name: &str) -> Option<PathBuf> {
     let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat"] } else { &[""] };
-    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| exts.iter().any(|e| d.join(format!("{name}{e}")).is_file())))
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths).find_map(|d| exts.iter().map(|e| d.join(format!("{name}{e}"))).find(|p| p.is_file()))
+}
+
+/// The editor vegit opens files in.
+#[derive(Clone, Debug)]
+pub struct Editor {
+    pub prog: String,
+    pub args: Vec<String>,
+    /// what the user sees: "VS Code", "nano", …
+    pub name: String,
+    /// a window of its own: opened next to vegit instead of taking over the terminal
+    pub gui: bool,
+}
+
+const GUI_EDITORS: &[(&str, &str)] = &[("code", "VS Code"), ("cursor", "Cursor"), ("windsurf", "Windsurf"), ("zed", "Zed"), ("subl", "Sublime Text")];
+
+fn editor_from(cmd: &str) -> Option<Editor> {
+    let mut parts = cmd.split_whitespace().map(str::to_string);
+    let prog = parts.next()?;
+    let base = Path::new(&prog).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let gui_name = GUI_EDITORS.iter().find(|(b, _)| *b == base).map(|(_, n)| n.to_string());
+    let gui = gui_name.is_some() || base == "notepad";
+    let name = gui_name.unwrap_or_else(|| match base.as_str() {
+        "vi" | "vim" => "vim".into(),
+        "nvim" => "Neovim".into(),
+        "hx" => "Helix".into(),
+        "notepad" => "Notepad".into(),
+        _ => base.clone(),
+    });
+    // a window of its own never needs vegit to wait for it
+    let args = parts.filter(|a| !(gui && (a == "--wait" || a == "-w"))).collect();
+    Some(Editor { prog, args, name, gui })
+}
+
+/// `$VISUAL`, `$EDITOR` or git's `core.editor` when set; otherwise the first friendly editor
+/// installed (VS Code, Cursor, Zed, Sublime Text), then nano, then vi / Notepad.
+pub fn editor() -> Editor {
+    static ED: std::sync::OnceLock<Editor> = std::sync::OnceLock::new();
+    ED.get_or_init(|| {
+        let set = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|s| !s.trim().is_empty()).or_else(|| {
+            let o = std::process::Command::new("git").args(["config", "--get", "core.editor"]).output().ok()?;
+            Some(String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty())
+        });
+        if let Some(e) = set.as_deref().and_then(editor_from) {
+            return e;
+        }
+        for (b, n) in GUI_EDITORS {
+            if let Some(p) = find_program(b) {
+                return Editor { prog: p.to_string_lossy().into(), args: vec![], name: n.to_string(), gui: true };
+            }
+        }
+        // VS Code installed but its `code` command not added to PATH
+        let mac_code = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code";
+        if cfg!(target_os = "macos") && Path::new(mac_code).is_file() {
+            return Editor { prog: mac_code.into(), args: vec![], name: "VS Code".into(), gui: true };
+        }
+        let fallback = if cfg!(windows) { "notepad" } else if has_program("nano") { "nano" } else { "vi" };
+        editor_from(fallback).unwrap_or(Editor { prog: "vi".into(), args: vec![], name: "vim".into(), gui: false })
+    })
+    .clone()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editor_names() {
+        let e = super::editor_from("code --wait").unwrap();
+        assert_eq!((e.name.as_str(), e.gui, e.args.len()), ("VS Code", true, 0));
+        let e = super::editor_from("/usr/bin/vim").unwrap();
+        assert_eq!((e.name.as_str(), e.gui), ("vim", false));
+        let e = super::editor_from("nano -l").unwrap();
+        assert_eq!((e.name, e.gui, e.args), ("nano".to_string(), false, vec!["-l".to_string()]));
+    }
+
     #[test]
     fn base64_encodes() {
         assert_eq!(super::base64(b"hi"), "aGk=");

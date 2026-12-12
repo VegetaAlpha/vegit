@@ -409,11 +409,6 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             ("↑↓", "select"),
             ("Enter", "files"),
             ("r", "reword"),
-            ("s", "squash"),
-            ("d", "drop"),
-            ("J/K", "move"),
-            ("v", "multi-select"),
-            ("=", "compare"),
             ("/", "search"),
             ("f", "fetch"),
             ("p", "pull"),
@@ -421,14 +416,11 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         ]),
         Focus::Files if app.tree.is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("t", "back to changed files"), ("B", "blame"), ("H", "file history")]),
         Focus::Files if app.file_on_dir().is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("`", "tree / flat"), ("+", "full screen")]),
-        Focus::Files => h(&[("↑↓", "select file"), ("Enter", "diff"), ("I", "commit info"), ("+", "full screen"), ("t", "file tree"), ("B", "blame"), ("H", "file history"), ("`", "tree / flat")]),
+        Focus::Files => h(&[("Enter", "diff"), ("I", "commit info"), ("+", "full screen"), ("B", "blame")]),
         Focus::Diff if app.tree.is_some() => h(&[("↑↓", "scroll"), ("]/[", "next/prev file"), ("B", "blame"), ("H", "file history"), (if app.zoom == 0 { "Enter" } else { "Esc" }, if app.zoom == 0 { "zoom" } else { "exit zoom" })]),
-        Focus::Diff if app.zoom == 2 => h(&[("↑↓", "scroll"), ("Enter", "open in $EDITOR"), ("]/[", "next/prev file"), ("}/{", "older/newer commit"), ("_", "smaller"), ("Esc", "exit review")]),
+        Focus::Diff if app.zoom == 2 => h(&[("↑↓", "scroll"), ("Enter", "edit file"), ("]/[", "next/prev file"), ("}/{", "older/newer commit"), ("_", "smaller"), ("Esc", "exit review")]),
         Focus::Diff => {
-            let mut x = h(&[("↑↓", "scroll"), ("Enter", if app.zoom == 1 { "full screen" } else { "zoom (review)" }), ("]/[", "next/prev file"), ("|", "split")]);
-            x.push(("w", if app.ignore_ws { "show whitespace".into() } else { "ignore whitespace".into() }));
-            x.push(("Esc", if app.zoom > 0 { "exit review".into() } else { "back".into() }));
-            x
+            h(&[("Enter", if app.zoom == 1 { "full screen" } else { "zoom (review)" }), ("]/[", "next/prev file"), ("Esc", if app.zoom > 0 { "exit review" } else { "back" })])
         }
         Focus::Unstaged | Focus::Staged => {
             let side = if app.focus == Focus::Staged { Side::Staged } else { Side::Unstaged };
@@ -450,15 +442,15 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
                         if un {
                             x.push(("d", "discard".into()));
                         }
-                        x.extend(h(&[("v", "multi-select"), ("`", "tree/flat"), ("c", "commit")]));
+                        x.push(("c", "commit".into()));
                         x
                     }
                     _ => {
-                        let mut x = h(&[("↑↓", "select"), ("Space", if un { "stage" } else { "unstage" }), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff"), ("v", "multi-select")]);
+                        let mut x = h(&[("Space", if un { "stage" } else { "unstage" }), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff")]);
                         if un {
-                            x.extend(h(&[("d", "discard"), ("D", "discard options")]));
+                            x.push(("d", "discard".into()));
                         }
-                        x.extend(h(&[("c", "commit"), ("A", "amend"), ("s", "stash"), ("`", "tree/flat")]));
+                        x.push(("c", "commit".into()));
                         x
                     }
                 }
@@ -481,13 +473,19 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
                 if !st_ {
                     x.push(("d", "discard".into()));
                 }
-                x.extend(h(&[("Enter", if app.zoom == 2 { "open in $EDITOR" } else { "zoom" }), ("]/[", "next/prev file"), ("Esc", if app.vstart.is_some() { "clear range" } else { "back" })]));
+                x.extend(h(&[("Enter", if app.zoom == 2 { "edit file" } else { "zoom" }), ("]/[", "next/prev file"), ("Esc", if app.vstart.is_some() { "clear range" } else { "back" })]));
                 x
             }
         },
     };
-    v.extend(h(&[("1-5", "panels"), (":", "commands"), ("x", "menu"), ("z", "undo"), ("?", "help"), ("q", "quit")]));
+    v.extend(h(&[(":", "commands"), ("x", "menu"), ("z", "undo"), ("?", "help")]));
     v
+}
+
+/// Arrow keys that only move the selection go without saying: leave them out of the key bar
+/// (the ones that do something special — extend a range, choose B, jump between blocks — stay).
+fn obvious(k: &str, d: &str) -> bool {
+    k == "↑↓" && matches!(d, "select" | "select file" | "scroll" | "line")
 }
 
 pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
@@ -503,7 +501,7 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
     }
     let mut x = r.x + 1;
     let mut seen = std::collections::HashSet::new();
-    let all: Vec<(&str, String)> = hints(app).into_iter().filter(|(k, _)| seen.insert(*k)).collect();
+    let all: Vec<(&str, String)> = hints(app).into_iter().filter(|(k, d)| !obvious(k, d) && seen.insert(*k)).collect();
     // ": commands" and "? help" are the way in when a key is forgotten: they always stay visible
     let essential = |k: &str| matches!(k, ":" | "?");
     let tail_w: u16 = all.iter().filter(|(k, _)| essential(k)).map(|(k, d)| (k.width() + d.width() + 3) as u16).sum();

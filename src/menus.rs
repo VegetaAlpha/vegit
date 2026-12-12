@@ -772,11 +772,11 @@ impl App {
         let Some(top) = self.popups.pop() else { return };
         match top {
             Popup::Menu(mut m) => match k.code {
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down => {
                     m.step(1);
                     self.popups.push(Popup::Menu(m));
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     m.step(-1);
                     self.popups.push(Popup::Menu(m));
                 }
@@ -818,11 +818,11 @@ impl App {
                 i.off = i.off.min(max);
                 match k.code {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
-                KeyCode::Down | KeyCode::Char('j') => {
+                KeyCode::Down => {
                     i.off += 1;
                     self.popups.push(Popup::Info(i));
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
+                KeyCode::Up => {
                     i.off = i.off.saturating_sub(1);
                     self.popups.push(Popup::Info(i));
                 }
@@ -873,8 +873,8 @@ impl App {
                 match k.code {
                     KeyCode::Esc => return,
                     KeyCode::Enter => return self.run_irebase(ir),
-                    KeyCode::Down | KeyCode::Char('j') => ir.sel = (ir.sel + 1).min(n.saturating_sub(1)),
-                    KeyCode::Up | KeyCode::Char('k') => ir.sel = ir.sel.saturating_sub(1),
+                    KeyCode::Down => ir.sel = (ir.sel + 1).min(n.saturating_sub(1)),
+                    KeyCode::Up => ir.sel = ir.sel.saturating_sub(1),
                     KeyCode::Char('J') => {
                         if ir.sel + 1 < n {
                             ir.items.swap(ir.sel, ir.sel + 1);
@@ -939,11 +939,11 @@ impl App {
                     Some(FieldKind::Radio(o, i)) => {
                         let len = o.len().max(1);
                         match k.code {
-                            KeyCode::Down | KeyCode::Char('j') | KeyCode::Right | KeyCode::Char(' ') => {
+                            KeyCode::Down | KeyCode::Right | KeyCode::Char(' ') => {
                                 *i = (*i + 1) % len;
                                 true
                             }
-                            KeyCode::Up | KeyCode::Char('k') | KeyCode::Left => {
+                            KeyCode::Up | KeyCode::Left => {
                                 *i = (*i + len - 1) % len;
                                 true
                             }
@@ -1628,7 +1628,11 @@ impl App {
                 restore,
                 item("t", if self.tree.is_some() { "Back to changed files" } else { "Browse repo file tree at this commit" }, Act::FileTree),
                 SEP,
-                item("e", "Open in $EDITOR", Act::OpenEditor(p.clone(), 1)),
+                item("|", if self.split { "Diff: one column" } else { "Diff: side by side" }, Act::SetSplit(!self.split)),
+                item("w", if self.ignore_ws { "Diff: show whitespace changes" } else { "Diff: ignore whitespace changes" }, Act::ToggleWs),
+                item("`", if self.ch_tree { "Files: flat list" } else { "Files: folder tree" }, Act::ToggleChangesTree),
+                SEP,
+                item("e", format!("Open in {}", crate::sys::editor().name), Act::OpenEditor(p.clone(), 1)),
                 item("y", "Copy path", Act::Copy(p)),
             ],
         )));
@@ -1694,7 +1698,7 @@ impl App {
                     items.push(if e.untracked { item("i", "Add to .gitignore", Act::Ignore(e.path.clone())) } else { disabled("i", "Add to .gitignore", "Only for untracked files") });
                     items.push(SEP);
                     items.push(item("`", "Toggle view: tree / flat list", Act::ToggleChangesTree));
-                    items.push(item("e", "Open in $EDITOR", Act::OpenEditor(e.path.clone(), 1)));
+                    items.push(item("e", format!("Open in {}", crate::sys::editor().name), Act::OpenEditor(e.path.clone(), 1)));
                     items.push(item("y", "Copy path", Act::Copy(e.path.clone())));
                     Menu::new(e.path.clone(), items)
                 }
@@ -1718,7 +1722,7 @@ impl App {
             items.push(danger("d", "Discard line / selection…", confirm("Discard lines?", vec!["The selected changed lines will be thrown away.".into(), "This can't be undone.".into()], "Discard", true, Act::DiscardLines)));
         }
         items.push(SEP);
-        items.push(item("e", "Open in $EDITOR", Act::OpenEditor(e.path.clone(), self.cdiff_line())));
+        items.push(item("e", format!("Open in {}", crate::sys::editor().name), Act::OpenEditor(e.path.clone(), self.cdiff_line())));
         self.popups.push(Popup::Menu(Menu::new("Diff", items)));
     }
 
@@ -1891,7 +1895,7 @@ pub fn help() -> Info {
         k(": or Ctrl+P", "command bar — Tab completes, like your shell"),
         k("1 2 3 4 5", "jump to panel: Refs · Changes · Commits · Files · Diff  (2 again: Unstaged ↔ Staged)"),
         k("Tab ← → h l", "switch panel"),
-        k("↑ ↓ j k", "move · PgUp/PgDn ^u ^d: page · Home/End: top/bottom"),
+        k("↑ ↓", "move · PgUp/PgDn ^u ^d: page · Home/End: top/bottom"),
         k("x", "action menu for the selected item (= right click)"),
         k("z / Z", "undo / redo"),
         k("Ctrl+R", "recent repos"),
@@ -1939,7 +1943,7 @@ pub fn help() -> Info {
         vec![],
         t("REVIEW (big diff)"),
         k("+ / _", "bigger / smaller: normal → big diff → full screen"),
-        k("Enter", "in a diff: zoom in → full screen → open the file in $EDITOR"),
+        k("Enter", "in a diff: zoom in → full screen → open the file in your editor"),
         k("] / [", "next / previous file"),
         k("} / {", "older / newer commit"),
         k("Esc", "exit review"),
@@ -1957,7 +1961,7 @@ pub fn help() -> Info {
         k("d / D", "discard / discard options"),
         k("i", "add to .gitignore"),
         k("c / A", "commit / amend"),
-        k("e", "open in $EDITOR"),
+        k("e", "open in your editor (VS Code, Zed, … or $EDITOR)"),
         vec![],
         t("DIFF IN CHANGES"),
         k("Space", "stage / unstage the line (or range)"),

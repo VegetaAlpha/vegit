@@ -684,22 +684,19 @@ impl App {
         }
     }
 
-    /// Suspend the TUI, open `$VISUAL` / `$EDITOR` at the line, come back when it closes.
+    /// Open the file at the line. A windowed editor (VS Code, Zed, …) opens next to vegit;
+    /// a terminal editor (nano, vim) takes over the terminal until it is closed.
     fn run_editor(&mut self, terminal: &mut DefaultTerminal, path: &str, line: u32) -> Result<()> {
         let file = self.data.workdir.join(path);
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
-        let mut parts = editor.split_whitespace();
-        let prog = parts.next().unwrap_or("vi").to_string();
-        let mut cmd = std::process::Command::new(&prog);
-        cmd.args(parts);
-        let base = std::path::Path::new(&prog).file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        match base {
-            "code" | "cursor" | "zed" | "subl" => {
-                if base == "code" || base == "cursor" {
-                    cmd.arg("--wait").arg("--goto");
-                }
+        let ed = sys::editor();
+        let mut cmd = std::process::Command::new(&ed.prog);
+        cmd.args(&ed.args).current_dir(&self.data.workdir);
+        let base = std::path::Path::new(&ed.prog).file_stem().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+        match base.as_str() {
+            "code" | "cursor" | "windsurf" => {
+                cmd.arg("--goto").arg(format!("{}:{line}", file.display()));
+            }
+            "zed" | "subl" => {
                 cmd.arg(format!("{}:{line}", file.display()));
             }
             "notepad" => {
@@ -709,6 +706,14 @@ impl App {
                 cmd.arg(format!("+{line}")).arg(&file);
             }
         }
+        if ed.gui {
+            use std::process::Stdio;
+            match cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+                Ok(_) => self.toast(format!("Opened {path} in {}", ed.name)),
+                Err(e) => self.toast(format!("Couldn't start {}: {e}", ed.name)),
+            }
+            return Ok(());
+        }
         let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         ratatui::restore();
         let status = cmd.status();
@@ -716,7 +721,7 @@ impl App {
         let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
         self.graph_cache = None;
         if let Err(e) = status {
-            self.toast(format!("Couldn't start {prog}: {e}"));
+            self.toast(format!("Couldn't start {}: {e}", ed.name));
         }
         self.refresh_status();
         Ok(())
@@ -1673,8 +1678,8 @@ impl App {
             let n = b.lines.len();
             match k.code {
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('B') | KeyCode::Enter => self.blame = None,
-                KeyCode::Down | KeyCode::Char('j') => b.off = (b.off + 1).min(n.saturating_sub(1)),
-                KeyCode::Up | KeyCode::Char('k') => b.off = b.off.saturating_sub(1),
+                KeyCode::Down => b.off = (b.off + 1).min(n.saturating_sub(1)),
+                KeyCode::Up => b.off = b.off.saturating_sub(1),
                 KeyCode::PageDown | KeyCode::Char(' ') => b.off = (b.off + 20).min(n.saturating_sub(1)),
                 KeyCode::PageUp => b.off = b.off.saturating_sub(20),
                 _ => {}
@@ -1702,8 +1707,8 @@ impl App {
 
         // movement works the same everywhere
         let nav = match k.code {
-            KeyCode::Down | KeyCode::Char('j') if !ctrl => Some(1),
-            KeyCode::Up | KeyCode::Char('k') if !ctrl => Some(-1),
+            KeyCode::Down if !ctrl => Some(1),
+            KeyCode::Up if !ctrl => Some(-1),
             KeyCode::PageDown => Some(page),
             KeyCode::PageUp => Some(-page),
             KeyCode::Char('d') if ctrl => Some(page / 2),
@@ -1745,8 +1750,8 @@ impl App {
             KeyCode::Char('p') if ctrl => Act::Palette,
             KeyCode::Char('r') if ctrl => Act::RecentRepos,
             KeyCode::Char(c @ '1'..='5') => return self.jump_panel(c as u8 - b'0'),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => return self.cycle(1),
-            KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => return self.cycle(-1),
+            KeyCode::Tab | KeyCode::Right => return self.cycle(1),
+            KeyCode::BackTab | KeyCode::Left => return self.cycle(-1),
             KeyCode::Char('@') => Act::ToggleCmdLog,
             KeyCode::Char('`') => Act::ToggleChangesTree,
             KeyCode::Char('\\') => Act::ToggleSidebar,
@@ -2107,12 +2112,12 @@ impl App {
                 Some(_) => self.focus = Focus::CDiff,
                 None => {}
             },
-            KeyCode::Char('l') if matches!(&it, Some(CItem::Dir { closed: true, .. })) => {
+            KeyCode::Right if matches!(&it, Some(CItem::Dir { closed: true, .. })) => {
                 if let Some(CItem::Dir { key, .. }) = &it {
                     self.toggle_dir(side, key);
                 }
             }
-            KeyCode::Char('h') if matches!(&it, Some(CItem::Dir { closed: false, .. })) => {
+            KeyCode::Left if matches!(&it, Some(CItem::Dir { closed: false, .. })) => {
                 if let Some(CItem::Dir { key, .. }) = &it {
                     self.toggle_dir(side, key);
                 }
