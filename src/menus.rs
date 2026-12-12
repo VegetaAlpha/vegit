@@ -86,6 +86,10 @@ impl App {
                 self.ignore_ws = !self.ignore_ws;
                 self.toast(if self.ignore_ws { "Diff: ignoring whitespace" } else { "Diff: showing whitespace" });
             }
+            Act::ToggleWrap => {
+                self.wrap = !self.wrap;
+                self.toast(if self.wrap { "Long lines wrap" } else { "Long lines are cut at the edge" });
+            }
             Act::ToggleSidebar => {
                 self.sidebar_visible = !self.sidebar_visible;
                 if !self.sidebar_visible && self.focus == Focus::Refs {
@@ -209,7 +213,14 @@ impl App {
             Act::OpAbort => self.op_cmd("--abort"),
             // ---- commits
             Act::Reword(id) => {
-                let (s, b) = self.data.index.get(&id).and_then(|&i| self.data.commits.get(i)).map(|c| (c.summary.clone(), c.body.clone())).unwrap_or_default();
+                let c = self.data.index.get(&id).and_then(|&i| self.data.commits.get(i)).cloned();
+                let (s, b) = match c {
+                    Some(c) => {
+                        let b = self.commit_body(&c).to_string();
+                        (c.summary, b)
+                    }
+                    None => Default::default(),
+                };
                 let f = Form::new(format!("Edit message · {}", id.to_hex_with_len(7)), vec![text("s", "Commit message", &s, ""), area("d", "Description", &b)], "Save", FormKind::Reword { id });
                 self.popups.push(Popup::Form(f));
             }
@@ -1359,6 +1370,7 @@ impl App {
                     Cmd::act("split", "|", "Side by side", Act::SetSplit(true)),
                     Cmd::act("unified", "|", "One column", Act::SetSplit(false)),
                     Cmd::act("whitespace", "w", "Toggle ignoring whitespace-only changes", Act::ToggleWs),
+                    Cmd::act("wrap", "", "Wrap long lines / cut them at the edge", Act::ToggleWrap),
                 ],
             ),
             Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),

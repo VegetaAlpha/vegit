@@ -26,6 +26,7 @@ pub enum Act {
     Zoom(u8),
     SetSplit(bool),
     ToggleWs,
+    ToggleWrap,
     ToggleSidebar,
     ToggleCmdLog,
     ToggleScope,

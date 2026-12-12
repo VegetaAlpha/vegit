@@ -69,6 +69,10 @@ pub enum SideItem {
     Changes,
     AllCommits,
     Header { key: String, title: &'static str, count: usize, closed: bool },
+    /// A remote (`origin`) — its branches are listed under it.
+    Remote { key: String, name: String, count: usize, closed: bool },
+    /// Blank line between sections (never selected).
+    Spacer(usize),
     Folder { key: String, label: String, depth: u16, closed: bool },
     /// `idx` into `RepoData::refs`; `label` is the last path part shown in the tree.
     Ref { idx: usize, depth: u16, label: String },
@@ -82,7 +86,8 @@ impl SideItem {
         match self {
             SideItem::Changes => "changes".into(),
             SideItem::AllCommits => "all".into(),
-            SideItem::Header { key, .. } | SideItem::Folder { key, .. } => key.clone(),
+            SideItem::Header { key, .. } | SideItem::Folder { key, .. } | SideItem::Remote { key, .. } => key.clone(),
+            SideItem::Spacer(n) => format!("spacer:{n}"),
             SideItem::Ref { idx, .. } => format!("ref:{idx}"),
             SideItem::Stash(i) => format!("stash:{i}"),
             SideItem::Worktree(i) => format!("wt:{i}"),
@@ -109,6 +114,8 @@ pub enum Hit {
     Popup,
     /// OK / Yes (true) or Cancel (false) button of a form / confirmation.
     Button(bool),
+    /// "… more" under a commit message: open the full-screen review.
+    FullScreen,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -172,6 +179,7 @@ pub struct App {
     loader: Option<Receiver<LoadMsg>>,
     load_done: bool,
     ab_done: bool,
+    /// How many commits one page of history has (more load as you scroll).
     pub limit: usize,
     pub scope_all: bool,
     want_sel: Option<ObjectId>,
@@ -195,9 +203,15 @@ pub struct App {
     pub stash_untracked: Option<ObjectId>,
 
     pub file_sel: usize,
+    /// Commit file list as a tree: the cursor row, the rows of the last frame, closed folders.
+    pub file_row: usize,
+    pub file_rows: Vec<crate::filetree::PRow>,
+    pub file_sel_seen: usize,
+    pub log_closed: HashSet<String>,
     pub file_off: usize,
     pub diff_off: usize,
     diffs: HashMap<DiffKey, DiffRc>,
+    bodies: HashMap<ObjectId, Rc<str>>,
     /// A diff is waiting for the selection to settle.
     pub pending: bool,
 
@@ -213,6 +227,8 @@ pub struct App {
     /// File history: select this file in each commit's list.
     pub want_file: Option<String>,
     pub split: bool,
+    /// Long diff lines wrap onto more rows (instead of being cut at the panel edge).
+    pub wrap: bool,
     pub ignore_ws: bool,
     pub search: Option<Search>,
     pub compare_a: Option<usize>,
@@ -250,6 +266,8 @@ pub struct App {
     pub stashes: Vec<StashInfo>,
     pub worktrees: Vec<Worktree>,
     pub submodules: Vec<Submodule>,
+    /// (name, fetch URL) of every remote.
+    pub remotes: Vec<(String, String)>,
     pub forge: Option<Forge>,
     pub prs: HashMap<String, PrInfo>,
     pub pr_tx: Sender<HashMap<String, PrInfo>>,
@@ -281,6 +299,8 @@ pub struct App {
     pub msg: Option<(String, Instant)>,
     pub hits: Vec<(Rect, Hit)>,
     pub page: usize,
+    /// A search found nothing yet in the loaded pages: jump when loading is done.
+    pub jump_pending: bool,
     /// Visible rows of the open info page (to stop scrolling at the end).
     pub info_vis: usize,
 }
@@ -317,9 +337,14 @@ impl App {
             stash_commit: None,
             stash_untracked: None,
             file_sel: 0,
+            file_row: 0,
+            file_rows: Vec::new(),
+            file_sel_seen: usize::MAX,
+            log_closed: HashSet::new(),
             file_off: 0,
             diff_off: 0,
             diffs: HashMap::new(),
+            bodies: HashMap::new(),
             pending: false,
             picker,
             graph_cache: None,
@@ -330,6 +355,7 @@ impl App {
             rev_goto: None,
             want_file: None,
             split: false,
+            wrap: true,
             ignore_ws: false,
             search: None,
             compare_a: None,
@@ -362,6 +388,7 @@ impl App {
             stashes: Vec::new(),
             worktrees: Vec::new(),
             submodules: Vec::new(),
+            remotes: Vec::new(),
             forge: None,
             prs: HashMap::new(),
             pr_tx,
@@ -391,6 +418,7 @@ impl App {
             hits: Vec::new(),
             page: 10,
             info_vis: 20,
+            jump_pending: false,
         };
         app.init_repo_state();
         app
@@ -433,6 +461,18 @@ impl App {
         self.stashes = gitcli::stashes(&self.data.workdir);
         self.worktrees = gitcli::worktrees(&self.data.workdir);
         self.submodules = gitcli::submodules(&self.data.workdir);
+        let mut remotes: Vec<(String, String)> = Vec::new();
+        for l in git::ok(&self.data.workdir, &["remote", "-v"]).unwrap_or_default().lines() {
+            let mut it = l.split_whitespace();
+            if let (Some(n), Some(u)) = (it.next(), it.next())
+                && !remotes.iter().any(|(x, _)| x == n)
+            {
+                remotes.push((n.to_string(), u.to_string()));
+            }
+        }
+        // origin first
+        remotes.sort_by_key(|(n, _)| (n != "origin", n.clone()));
+        self.remotes = remotes;
     }
 
     /// Start the interactive-only services: password prompts, file watching, PR badges.
@@ -532,12 +572,33 @@ impl App {
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
         let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+        // only draw when something changed: an idle vegit uses no CPU
+        let mut last_sig = None;
+        let mut input = true;
         while !self.quit {
             self.drain_loader();
             self.drain_background();
-            terminal.draw(|f| ui::draw(f, self))?;
+            self.maybe_load_more();
+            let sig = (
+                self.data.commits.len(),
+                self.status_gen,
+                self.job_after.len(),
+                self.popups.len(),
+                self.busy.len(),
+                self.spin,
+                self.prs.len(),
+                self.msg.as_ref().map(|(m, _)| m.len()),
+                self.loader.is_some(),
+                self.ab_done,
+            );
+            if input || self.pending || last_sig != Some(sig) {
+                terminal.draw(|f| ui::draw(f, self))?;
+                last_sig = Some(sig);
+            }
+            input = false;
             let wait = if !self.busy.is_empty() { 90 } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() { 60 } else { 250 };
             if event::poll(Duration::from_millis(wait))? {
+                input = true;
                 // handle everything that is already queued, then draw once
                 loop {
                     match event::read()? {
@@ -683,13 +744,18 @@ impl App {
             }
         }
         if self.load_done {
-            if self.want_sel.take().is_some() {
+            // the commit to select isn't in the history at all
+            if !self.data.truncated && self.want_sel.take().is_some() {
                 self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
             }
             self.sel = self.sel.min(self.data.commits.len().saturating_sub(1));
         }
         if self.load_done && self.ab_done {
             self.loader = None;
+            if self.jump_pending && !self.data.truncated {
+                self.jump_pending = false;
+                self.jump_match(1, true);
+            }
         }
     }
 
@@ -716,7 +782,9 @@ impl App {
         match repo::open(&self.data.workdir) {
             Ok(mut d) => {
                 d.ahead_behind = std::mem::take(&mut self.data.ahead_behind);
-                self.loader = Some(repo::spawn_history(&d, self.limit, self.scope_all));
+                // load at least as much as was there, so the selection is still in it
+                let count = self.limit.max(self.data.commits.len());
+                self.loader = Some(repo::spawn_history(&d, count, self.scope_all));
                 self.data = d;
                 self.rows.clear();
                 self.layouter = Layouter::default();
@@ -758,7 +826,53 @@ impl App {
         }
     }
 
+    /// Load the next page of history (`all`: everything that is left).
+    pub fn load_more(&mut self, all: bool) {
+        if self.loader.is_some() || !self.data.truncated {
+            return;
+        }
+        // (git wants a 32-bit count; "-1" means no limit)
+        let count = if all { 1_000_000_000 } else { self.limit };
+        self.loader = Some(repo::spawn_more(&self.data, self.data.commits.len(), count, self.scope_all));
+        self.data.loading = true;
+        self.load_done = false;
+        // ahead/behind is already known
+        self.ab_done = true;
+    }
+
+    /// Near the end of what's loaded, or something needs older commits: load more.
+    pub fn maybe_load_more(&mut self) {
+        if self.loader.is_some() || !self.data.truncated {
+            return;
+        }
+        let n = self.data.commits.len();
+        let near_end = self.sel + 300 >= n || (!self.follow && self.off + 300 >= n);
+        // a search / file history / a commit to select must see the whole history
+        let needs_all = self.filtering() || self.want_sel.is_some();
+        if needs_all {
+            self.load_more(true);
+        } else if near_end {
+            self.load_more(false);
+        }
+    }
+
     /// Select HEAD once it is loaded.
+    /// The full message body of a commit (read with git when first needed, then cached).
+    pub fn commit_body(&mut self, c: &CommitInfo) -> Rc<str> {
+        if !c.body.is_empty() {
+            return c.body.as_str().into();
+        }
+        if let Some(b) = self.bodies.get(&c.id) {
+            return b.clone();
+        }
+        let b: Rc<str> = git::ok(&self.data.workdir, &["log", "-1", "--format=%b", &c.id.to_string()]).map(|s| s.trim().to_string()).unwrap_or_default().into();
+        if self.bodies.len() > 500 {
+            self.bodies.clear();
+        }
+        self.bodies.insert(c.id, b.clone());
+        b
+    }
+
     pub fn select_head(&mut self) {
         let Some(h) = self.data.head_id else { return };
         match self.data.index.get(&h) {
@@ -777,14 +891,44 @@ impl App {
         let keep = self.side.get(self.side_sel).map(SideItem::key);
         let data = &self.data;
         let mut items = vec![SideItem::Changes, SideItem::AllCommits];
+        let mut spacers = 0;
+        let mut gap = |items: &mut Vec<SideItem>| {
+            spacers += 1;
+            items.push(SideItem::Spacer(spacers));
+        };
         for (key, title, kind) in [("sec:branches", "BRANCHES", RefKind::Local), ("sec:remotes", "REMOTES", RefKind::Remote), ("sec:tags", "TAGS", RefKind::Tag)] {
             let idx: Vec<usize> = (0..data.refs.len()).filter(|&i| data.refs[i].kind == kind).collect();
-            if idx.is_empty() {
+            if idx.is_empty() && !(kind == RefKind::Remote && !self.remotes.is_empty()) {
                 continue;
             }
+            gap(&mut items);
             let closed = self.collapsed.contains(key);
             items.push(SideItem::Header { key: key.into(), title, count: idx.len(), closed });
             if closed {
+                continue;
+            }
+            if kind == RefKind::Remote {
+                // one row per remote, its branches under it
+                let mut names: Vec<String> = self.remotes.iter().map(|(n, _)| n.clone()).collect();
+                for &i in &idx {
+                    if let Some((r, _)) = data.refs[i].name.split_once('/')
+                        && !names.iter().any(|n| n == r)
+                    {
+                        names.push(r.to_string());
+                    }
+                }
+                for rname in names {
+                    let mine: Vec<(String, usize)> = idx
+                        .iter()
+                        .filter_map(|&i| data.refs[i].name.strip_prefix(&format!("{rname}/")).map(|rest| (rest.to_string(), i)))
+                        .collect();
+                    let rkey = format!("remote:{rname}");
+                    let rclosed = self.collapsed.contains(&rkey);
+                    items.push(SideItem::Remote { key: rkey, name: rname.clone(), count: mine.len(), closed: rclosed });
+                    if !rclosed {
+                        tree_items(&mine, "", 2, &format!("dir:{key}:{rname}/"), &self.collapsed, &mut items);
+                    }
+                }
                 continue;
             }
             if kind == RefKind::Tag {
@@ -804,6 +948,7 @@ impl App {
             if n == 0 {
                 continue;
             }
+            gap(&mut items);
             let closed = self.collapsed.contains(key);
             items.push(SideItem::Header { key: key.into(), title, count: n, closed });
             if !closed {
@@ -821,7 +966,7 @@ impl App {
 
     fn toggle_side(&mut self, i: usize) {
         let key = match self.side.get(i) {
-            Some(SideItem::Header { key, .. } | SideItem::Folder { key, .. }) => key.clone(),
+            Some(SideItem::Header { key, .. } | SideItem::Folder { key, .. } | SideItem::Remote { key, .. }) => key.clone(),
             _ => return,
         };
         if !self.collapsed.remove(&key) {
@@ -867,7 +1012,7 @@ impl App {
                 if self.stash_commit.is_some()
                     && let (Ok(files), Some(u)) = (&mut d, self.stash_untracked)
                 {
-                    let root = CommitInfo { id: u, short: String::new(), parents: vec![], summary: String::new(), body: String::new(), author: String::new(), email: String::new(), time: 0, tz: 0 };
+                    let root = CommitInfo { id: u, short: String::new(), parents: vec![], summary: String::new(), body: String::new(), author: "".into(), email: "".into(), time: 0, tz: 0 };
                     if let Ok(more) = diff::commit_diff(&self.data.workdir, &root, ws) {
                         files.extend(more);
                     }
@@ -884,12 +1029,6 @@ impl App {
         Some(d)
     }
 
-    fn files_len(&mut self) -> usize {
-        match self.selected_diff().as_deref() {
-            Some(Ok(f)) => f.len(),
-            _ => 0,
-        }
-    }
 
     pub fn tree_content(&mut self) -> Option<(String, FileText)> {
         let t = self.tree.as_mut()?;
@@ -920,6 +1059,8 @@ impl App {
             self.sel = i;
             self.sel_changed = Instant::now();
             self.file_sel = 0;
+            // a new commit: the cursor goes to its first file row
+            self.file_sel_seen = usize::MAX;
             self.file_off = 0;
             self.diff_off = 0;
             self.rev_off = 0;
@@ -939,6 +1080,11 @@ impl App {
                     self.view = View::Log;
                 }
                 self.select_commit_idx(ci);
+            } else if self.data.truncated && self.scope_all {
+                // older than what is loaded: load the rest, then select it
+                self.want_sel = Some(target);
+                self.moved = true;
+                self.load_more(true);
             }
         }
     }
@@ -960,7 +1106,8 @@ impl App {
             SearchMode::Content => s.content_hits.as_ref().is_none_or(|h| h.contains(&c.id)),
             SearchMode::Text => {
                 let q = s.q.to_lowercase();
-                c.summary.to_lowercase().contains(&q) || c.body.to_lowercase().contains(&q) || c.author.to_lowercase().contains(&q) || c.id.to_string().starts_with(&q)
+                // bodies aren't in memory: `git log --grep` found the commits whose message matches
+                c.summary.to_lowercase().contains(&q) || c.author.to_lowercase().contains(&q) || c.id.to_string().starts_with(&q) || s.content_hits.as_ref().is_some_and(|h| h.contains(&c.id))
             }
         }
     }
@@ -983,7 +1130,13 @@ impl App {
                 return;
             }
         }
-        self.toast("No matching commit");
+        if self.loader.is_some() || self.data.truncated {
+            // try again once the older pages are in
+            self.jump_pending = true;
+            self.toast("Searching older history…");
+        } else {
+            self.toast("No matching commit");
+        }
     }
 
     pub fn finish_search(&mut self) {
@@ -993,7 +1146,17 @@ impl App {
             self.search = None;
             return;
         }
-        if s.mode == SearchMode::Content {
+        if s.mode == SearchMode::Text {
+            let q = s.q.clone();
+            if let Ok(set) = gitcli::log_ids(&self.data.workdir, &["--all", "-i", "-F", &format!("--grep={q}")])
+                && let Some(s) = &mut self.search
+            {
+                s.content_hits = Some(set);
+            }
+        }
+        if let Some(s) = &self.search
+            && s.mode == SearchMode::Content
+        {
             let q = s.q.clone();
             match gitcli::log_ids(&self.data.workdir, &["--all", &format!("-S{q}")]) {
                 Ok(set) => {
@@ -1015,7 +1178,16 @@ impl App {
         let mv = |cur: usize, n: usize| -> usize { if n == 0 { 0 } else { (cur as isize + d).clamp(0, n as isize - 1) as usize } };
         match focus {
             Focus::Refs => {
-                let i = mv(self.side_sel, self.side.len());
+                let mut i = mv(self.side_sel, self.side.len());
+                // blank separator rows are skipped
+                while matches!(self.side.get(i), Some(SideItem::Spacer(_))) {
+                    let next = (i as isize + d.signum()).clamp(0, self.side.len() as isize - 1) as usize;
+                    if next == i {
+                        i = self.side_sel;
+                        break;
+                    }
+                    i = next;
+                }
                 self.select_side(i);
             }
             Focus::Commits => {
@@ -1026,8 +1198,11 @@ impl App {
                 if let Some(t) = &mut self.tree {
                     t.sel = mv(t.sel, t.ft.items.len());
                 } else {
-                    let n = self.files_len();
-                    self.file_sel = mv(self.file_sel, n);
+                    self.file_row = mv(self.file_row, self.file_rows.len());
+                    if let Some(crate::filetree::PRow::File { idx, .. }) = self.file_rows.get(self.file_row) {
+                        self.file_sel = *idx;
+                    }
+                    self.file_sel_seen = self.file_sel;
                 }
                 self.diff_off = 0;
             }
@@ -1245,14 +1420,39 @@ impl App {
             }
             return;
         }
-        let n = self.files_len();
-        let i = self.file_sel as isize + d;
-        if i < 0 || i >= n as isize {
-            self.toast(if d > 0 { "Last file" } else { "First file" });
-        } else {
-            self.file_sel = i as usize;
-            self.diff_off = 0;
+        // next / previous file in the order shown (folders are skipped)
+        let mut i = self.file_row as isize + d;
+        while i >= 0 && (i as usize) < self.file_rows.len() {
+            if let crate::filetree::PRow::File { idx, .. } = self.file_rows[i as usize] {
+                self.file_row = i as usize;
+                self.file_sel = idx;
+                self.file_sel_seen = idx;
+                self.diff_off = 0;
+                return;
+            }
+            i += d;
         }
+        self.toast(if d > 0 { "Last file" } else { "First file" });
+    }
+
+    /// The Files cursor is on a folder of the commit's file tree.
+    pub fn file_on_dir(&self) -> Option<&crate::filetree::PRow> {
+        if self.tree.is_some() {
+            return None;
+        }
+        self.file_rows.get(self.file_row).filter(|r| matches!(r, crate::filetree::PRow::Dir { .. }))
+    }
+
+    fn toggle_file_dir(&mut self, row: usize) -> bool {
+        if let Some(crate::filetree::PRow::Dir { path, .. }) = self.file_rows.get(row) {
+            let p = path.clone();
+            if !self.log_closed.remove(&p) {
+                self.log_closed.insert(p);
+            }
+            self.file_row = row;
+            return true;
+        }
+        false
     }
 
     /// `]` / `[` in the Changes diff: next / previous file of the list.
@@ -1292,6 +1492,9 @@ impl App {
     }
 
     pub fn open_blame(&mut self) {
+        if self.file_on_dir().is_some() {
+            return self.toast("Select a file (not a folder)");
+        }
         let Some(c) = self.detail_commit() else { return };
         let rev = c.id;
         let path = if let Some(t) = &self.tree {
@@ -1317,6 +1520,9 @@ impl App {
     }
 
     pub fn open_history(&mut self) {
+        if self.file_on_dir().is_some() {
+            return self.toast("Select a file (not a folder)");
+        }
         let path = if let Some(t) = &self.tree {
             t.ft.file_at(t.sel).cloned()
         } else {
@@ -1420,6 +1626,17 @@ impl App {
             }
             self.sel_changed = Instant::now() - SETTLE;
             self.drain_background();
+            self.maybe_load_more();
+            self.wait_loader();
+        }
+    }
+
+    /// Snapshot testing: finish loading history pages synchronously.
+    fn wait_loader(&mut self) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.loader.is_some() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+            self.drain_loader();
         }
     }
 
@@ -1617,7 +1834,7 @@ impl App {
         let act = match (&it, code) {
             (SideItem::Changes, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewChanges,
             (SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewLog,
-            (SideItem::Header { .. } | SideItem::Folder { .. }, KeyCode::Enter | KeyCode::Char(' ')) => {
+            (SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. }, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.toggle_side(self.side_sel);
                 return true;
             }
@@ -1633,7 +1850,13 @@ impl App {
                         self.view = View::Log;
                         self.focus = Focus::Commits;
                         if !self.data.index.contains_key(&r.target) {
-                            self.toast(if self.scope_all { "That ref is older than the loaded history" } else { "Hidden — only the current branch is shown" });
+                            self.toast(if !self.scope_all {
+                                "Hidden — only the current branch is shown"
+                            } else if self.loader.is_some() {
+                                "Loading older history…"
+                            } else {
+                                "That ref is not in the history"
+                            });
                         }
                         return true;
                     }
@@ -1807,8 +2030,11 @@ impl App {
     fn key_files(&mut self, k: &KeyEvent) -> bool {
         match k.code {
             KeyCode::Enter | KeyCode::Char(' ') => {
-                // in the file tree Enter opens / closes a folder; on a file it goes to the content
-                let toggled = self.tree.as_mut().is_some_and(|t| t.ft.toggle(t.sel));
+                // a folder opens / closes; on a file Enter goes to its diff / content
+                let toggled = match &mut self.tree {
+                    Some(t) => t.ft.toggle(t.sel),
+                    None => self.toggle_file_dir(self.file_row),
+                };
                 if !toggled && k.code == KeyCode::Enter {
                     self.focus = Focus::Diff;
                 }
@@ -2041,6 +2267,7 @@ impl App {
                 let right = btn == MouseButton::Right;
                 match hit {
                     Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
+                    Some(Hit::FullScreen) => self.set_zoom(2),
                     Some(Hit::Panel(p)) => {
                         self.focus = p;
                         self.note_side();
@@ -2050,7 +2277,10 @@ impl App {
                     }
                     Some(Hit::Side(i)) => {
                         self.focus = Focus::Refs;
-                        if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. })) && !right {
+                        if matches!(self.side.get(i), Some(SideItem::Spacer(_))) {
+                            return;
+                        }
+                        if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. })) && !right {
                             self.toggle_side(i);
                         } else {
                             self.select_side(i);
@@ -2073,8 +2303,12 @@ impl App {
                             if !right {
                                 t.ft.toggle(i);
                             }
-                        } else {
-                            self.file_sel = i;
+                        } else if !self.toggle_file_dir(i) || right {
+                            self.file_row = i;
+                            if let Some(crate::filetree::PRow::File { idx, .. }) = self.file_rows.get(i) {
+                                self.file_sel = *idx;
+                                self.file_sel_seen = *idx;
+                            }
                             if dbl {
                                 self.focus = Focus::Diff;
                             }

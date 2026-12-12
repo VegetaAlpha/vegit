@@ -8,6 +8,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 use anyhow::{Context, Result};
@@ -19,9 +20,12 @@ pub struct CommitInfo {
     pub short: String,
     pub parents: Vec<ObjectId>,
     pub summary: String,
+    /// Empty for commits from the history list (loaded on demand, see `App::commit_body`);
+    /// filled for stashes.
     pub body: String,
-    pub author: String,
-    pub email: String,
+    /// Shared between commits of the same person (big histories repeat them a lot).
+    pub author: Arc<str>,
+    pub email: Arc<str>,
     /// Seconds since the Unix epoch (committer time).
     pub time: i64,
     /// Committer timezone offset in seconds.
@@ -249,7 +253,21 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
             }
             let _ = ab_tx.send(LoadMsg::AheadBehind(m));
         });
-        if let Err(e) = walk(&workdir, tips, limit, &tx) {
+        if let Err(e) = walk(&workdir, tips, 0, limit, &tx) {
+            let _ = tx.send(LoadMsg::Failed(e.to_string()));
+        }
+    });
+    rx
+}
+
+/// The next page of history: `count` commits after the first `skip` (same order as the first
+/// load, so the graph layout simply continues).
+pub fn spawn_more(data: &RepoData, skip: usize, count: usize, all: bool) -> Receiver<LoadMsg> {
+    let (tx, rx) = mpsc::channel();
+    let workdir = data.workdir.clone();
+    let tips = if all { data.tips() } else { data.head_id.into_iter().collect() };
+    std::thread::spawn(move || {
+        if let Err(e) = walk(&workdir, tips, skip, count, &tx) {
             let _ = tx.send(LoadMsg::Failed(e.to_string()));
         }
     });
@@ -260,7 +278,7 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
 /// before its parents (gix's time-sorted walk can misorder commits made in the same second, which
 /// rebases and scripts do all the time). The tips go through stdin, so hundreds of tags don't hit
 /// the Windows command-line limit.
-fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<LoadMsg>) -> Result<()> {
+fn walk(workdir: &Path, tips: Vec<ObjectId>, skip: usize, limit: usize, tx: &mpsc::Sender<LoadMsg>) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
     if tips.is_empty() {
@@ -270,8 +288,10 @@ fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<Loa
     let mut child = Command::new("git")
         .current_dir(workdir)
         .args(["-c", "log.showSignature=false", "log", "--date-order", "--stdin", "--no-color", "--encoding=UTF-8"])
+        .arg(format!("--skip={skip}"))
         .arg(format!("--max-count={limit}"))
-        .arg("--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%ci%x1f%s%x1f%b%x1e")
+        // no %b: commit bodies are read when one is shown (saves memory on big histories)
+        .arg("--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ct%x1f%ci%x1f%s%x1e")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -289,6 +309,7 @@ fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<Loa
     let mut batch = Vec::with_capacity(BATCH);
     let mut count = 0usize;
     let mut rec = Vec::new();
+    let mut names: HashMap<String, Arc<str>> = HashMap::new();
     loop {
         rec.clear();
         if r.read_until(0x1e, &mut rec)? == 0 {
@@ -299,7 +320,7 @@ fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<Loa
         if text.is_empty() {
             continue;
         }
-        let Some(c) = parse_record(text) else { continue };
+        let Some(c) = parse_record(text, &mut names) else { continue };
         batch.push(c);
         count += 1;
         // first batch small so the screen fills instantly
@@ -317,7 +338,15 @@ fn walk(workdir: &Path, tips: Vec<ObjectId>, limit: usize, tx: &mpsc::Sender<Loa
 }
 
 /// One `git log` record: id, parents, author, email, time, tz, subject, body (0x1f separated).
-fn parse_record(text: &str) -> Option<CommitInfo> {
+fn parse_record(text: &str, names: &mut HashMap<String, Arc<str>>) -> Option<CommitInfo> {
+    let mut intern = |s: &str| -> Arc<str> {
+        if let Some(a) = names.get(s) {
+            return a.clone();
+        }
+        let a: Arc<str> = s.into();
+        names.insert(s.to_string(), a.clone());
+        a
+    };
     let f: Vec<&str> = text.splitn(8, '\u{1f}').collect();
     if f.len() < 7 {
         return None;
@@ -339,8 +368,8 @@ fn parse_record(text: &str) -> Option<CommitInfo> {
         // a tab in a subject would vanish on screen: show it as a space
         summary: f[6].trim().replace('\t', " "),
         body: f.get(7).map(|b| b.trim().to_string()).unwrap_or_default(),
-        author: f[2].to_string(),
-        email: f[3].to_string(),
+        author: intern(f[2]),
+        email: intern(f[3]),
         time: f[4].trim().parse().unwrap_or(0),
         tz,
     })
@@ -375,9 +404,12 @@ mod tests {
     fn parses_log_records() {
         let a = "a".repeat(40);
         let b = "b".repeat(40);
-        let c = super::parse_record(&format!("{a}\u{1f}{b}\u{1f}Ann\u{1f}ann@x\u{1f}100\u{1f}1970-01-01 00:01:40 -0130\u{1f}Subject\u{1f}Body\nmore\n")).unwrap();
-        assert_eq!((c.summary.as_str(), c.body.as_str(), c.time, c.tz, c.parents.len()), ("Subject", "Body\nmore", 100, -5400, 1));
-        assert!(super::parse_record("junk").is_none());
+        let mut names = Default::default();
+        let c = super::parse_record(&format!("{a}\u{1f}{b}\u{1f}Ann\u{1f}ann@x\u{1f}100\u{1f}1970-01-01 00:01:40 -0130\u{1f}Subject"), &mut names).unwrap();
+        assert_eq!((c.summary.as_str(), &*c.author, c.time, c.tz, c.parents.len()), ("Subject", "Ann", 100, -5400, 1));
+        let d = super::parse_record(&format!("{b}\u{1f}\u{1f}Ann\u{1f}ann@x\u{1f}1\u{1f}x +0000\u{1f}S"), &mut names).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&c.author, &d.author)); // shared
+        assert!(super::parse_record("junk", &mut names).is_none());
     }
 
     #[test]

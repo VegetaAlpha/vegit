@@ -283,9 +283,10 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             if focused {
                 app.page = ih;
             }
-            app.cd_off = app.cd_off.min(rows.len().saturating_sub(ih));
-            for (r, row) in rows.iter().skip(app.cd_off).take(ih).enumerate() {
-                draw_drow(f, inner.x, inner.y + r as u16, inner.width, row);
+            let vr = visual_rows(&rows, inner.width, app.wrap);
+            app.cd_off = app.cd_off.min(vr.len().saturating_sub(ih));
+            for (k, &(ri, part)) in vr.iter().skip(app.cd_off).take(ih).enumerate() {
+                draw_drow_part(f, inner.x, inner.y + k as u16, inner.width, &rows[ri], part);
             }
         }
         Some(CItem::File { entry, .. }) => {
@@ -333,21 +334,26 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
             let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
             let ih = inner.height as usize;
+            // long lines wrap: scrolling and the cursor work in screen rows
+            let vr = visual_rows(&rows, inner.width, app.wrap);
+            let first_v = |ri: usize| vr.iter().position(|&(r, _)| r == ri).unwrap_or(0);
             if focused {
                 app.page = ih;
                 if let Some(&cr) = pick_rows.get(app.dcur) {
-                    if cr < app.cd_off + 1 {
-                        app.cd_off = cr.saturating_sub(1);
+                    let top = first_v(cr);
+                    let bottom = top + row_parts(&rows[cr], inner.width, app.wrap) - 1;
+                    if top < app.cd_off + 1 {
+                        app.cd_off = top.saturating_sub(1);
                     }
-                    if ih > 2 && cr + 2 > app.cd_off + ih {
-                        app.cd_off = cr + 2 - ih;
+                    if ih > 2 && bottom + 2 > app.cd_off + ih {
+                        app.cd_off = bottom + 2 - ih;
                     }
                 }
             }
-            app.cd_off = app.cd_off.min(rows.len().saturating_sub(ih));
-            for (r, row) in rows.iter().enumerate().skip(app.cd_off).take(ih) {
-                let y = inner.y + (r - app.cd_off) as u16;
-                draw_drow(f, inner.x, y, inner.width, row);
+            app.cd_off = app.cd_off.min(vr.len().saturating_sub(ih));
+            for (k, &(r, part)) in vr.iter().enumerate().skip(app.cd_off).take(ih) {
+                let y = inner.y + (k - app.cd_off) as u16;
+                draw_drow_part(f, inner.x, y, inner.width, &rows[r], part);
                 if let Some(pi) = pick_rows.iter().position(|&pr| pr == r) {
                     if focused && pi >= a && pi <= b {
                         let bg = if pi == app.dcur { CUR_BG } else { rgb(SEL) };

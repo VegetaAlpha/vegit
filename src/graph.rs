@@ -21,33 +21,37 @@ pub const LANE_COLORS: [(u8, u8, u8); 8] = [
     (0xa9, 0xb6, 0x65),
 ];
 
+/// One row of the graph. Kept small: there is one per loaded commit (50 000+ on big repos), so
+/// the three lane lists share a single `u16` allocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GraphRow {
     /// Lane of this commit's node.
     pub col: usize,
-    /// Lanes that just pass through this row (vertical lines).
-    pub pass: Vec<usize>,
-    /// Lanes (other than `col`) that end in this commit (curves from the top into the node).
-    pub merge_in: Vec<usize>,
+    /// [pass…, merge_in…, parents…]
+    lanes: Box<[u16]>,
+    n_pass: u16,
+    n_merge: u16,
     /// True if a line comes from above into the node in its own lane.
     pub from_above: bool,
-    /// Lanes the parents continue in (curves/lines from the node to the bottom).
-    pub parents: Vec<usize>,
     pub is_merge: bool,
 }
 
 impl GraphRow {
+    /// Lanes that just pass through this row (vertical lines).
+    pub fn pass(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes[..self.n_pass as usize].iter().map(|&x| x as usize)
+    }
+    /// Lanes (other than `col`) that end in this commit (curves from the top into the node).
+    pub fn merge_in(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes[self.n_pass as usize..(self.n_pass + self.n_merge) as usize].iter().map(|&x| x as usize)
+    }
+    /// Lanes the parents continue in (curves/lines from the node to the bottom).
+    pub fn parents(&self) -> impl Iterator<Item = usize> + '_ {
+        self.lanes[(self.n_pass + self.n_merge) as usize..].iter().map(|&x| x as usize)
+    }
     /// Number of lanes this row touches.
     pub fn width(&self) -> usize {
-        let m = [self.col]
-            .iter()
-            .chain(&self.pass)
-            .chain(&self.merge_in)
-            .chain(&self.parents)
-            .copied()
-            .max()
-            .unwrap_or(0);
-        m + 1
+        self.lanes.iter().map(|&x| x as usize).chain([self.col]).max().unwrap_or(0) + 1
     }
 }
 
@@ -103,14 +107,10 @@ impl Layouter {
         while after.last() == Some(&None) {
             after.pop();
         }
-        let pass = before
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.is_some() && **l != Some(c.id))
-            .map(|(i, _)| i)
-            .collect();
+        let pass: Vec<usize> = before.iter().enumerate().filter(|(_, l)| l.is_some() && **l != Some(c.id)).map(|(i, _)| i).collect();
         self.lanes = after;
-        GraphRow { col, pass, merge_in, from_above, parents, is_merge: c.parents.len() > 1 }
+        let lanes: Box<[u16]> = pass.iter().chain(&merge_in).chain(&parents).map(|&x| x as u16).collect();
+        GraphRow { col, lanes, n_pass: pass.len() as u16, n_merge: merge_in.len() as u16, from_above, is_merge: c.parents.len() > 1 }
     }
 }
 
@@ -174,16 +174,16 @@ pub fn render(rows: &[GraphRow], cells_w: u16, o: &RenderOpts) -> RgbaImage {
         let top = r as f32 * ch;
         let mid = top + ch / 2.0;
         let bot = top + ch;
-        for &i in &row.pass {
+        for i in row.pass() {
             seg(&mut pm, lane_x(i), top, lane_x(i), bot, i);
         }
-        for &i in &row.merge_in {
+        for i in row.merge_in() {
             seg(&mut pm, lane_x(i), top, lane_x(row.col), mid, i);
         }
         if row.from_above {
             seg(&mut pm, lane_x(row.col), top, lane_x(row.col), mid, row.col);
         }
-        for &j in &row.parents {
+        for j in row.parents() {
             seg(&mut pm, lane_x(row.col), mid, lane_x(j), bot, j);
         }
         // node
@@ -229,8 +229,8 @@ mod tests {
             parents: parents.iter().map(|p| oid(*p)).collect(),
             summary: String::new(),
             body: String::new(),
-            author: String::new(),
-            email: String::new(),
+            author: "".into(),
+            email: "".into(),
             time: 0,
             tz: 0,
         }
@@ -244,8 +244,8 @@ mod tests {
         let rows = run(vec![c(3, &[2]), c(2, &[1]), c(1, &[])]);
         assert!(rows.iter().all(|r| r.col == 0));
         assert!(rows[1].from_above && rows[2].from_above);
-        assert_eq!(rows[0].parents, vec![0]);
-        assert!(rows[2].parents.is_empty());
+        assert_eq!(rows[0].parents().collect::<Vec<_>>(), vec![0]);
+        assert!(rows[2].parents().next().is_none());
     }
 
     #[test]
@@ -253,11 +253,11 @@ mod tests {
         // 4 = merge(3, 2); 3 -> 1; 2 -> 1
         let rows = run(vec![c(4, &[3, 2]), c(3, &[1]), c(2, &[1]), c(1, &[])]);
         assert!(rows[0].is_merge);
-        assert_eq!(rows[0].parents, vec![0, 1]);
+        assert_eq!(rows[0].parents().collect::<Vec<_>>(), vec![0, 1]);
         assert_eq!(rows[1].col, 0);
-        assert_eq!(rows[1].pass, vec![1]);
+        assert_eq!(rows[1].pass().collect::<Vec<_>>(), vec![1]);
         assert_eq!(rows[2].col, 1);
-        assert_eq!(rows[2].parents, vec![0]); // joins lane 0, which already expects 1
+        assert_eq!(rows[2].parents().collect::<Vec<_>>(), vec![0]); // joins lane 0, which already expects 1
         assert_eq!(rows[3].col, 0);
         assert!(rows[3].from_above);
     }
@@ -267,9 +267,9 @@ mod tests {
         // 3 -> 1, 2 -> 1 (two branch tips)
         let rows = run(vec![c(3, &[1]), c(2, &[1]), c(1, &[])]);
         assert_eq!(rows[1].col, 1);
-        assert_eq!(rows[1].parents, vec![0]); // curves back into lane 0 inside its own row
+        assert_eq!(rows[1].parents().collect::<Vec<_>>(), vec![0]); // curves back into lane 0 inside its own row
         assert_eq!(rows[2].col, 0);
-        assert!(rows[2].from_above && rows[2].merge_in.is_empty());
+        assert!(rows[2].from_above && rows[2].merge_in().next().is_none());
     }
 
     #[test]

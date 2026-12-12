@@ -147,3 +147,91 @@ mod tests {
         assert_eq!(t.items.len(), 4);
     }
 }
+
+// ---------------------------------------------------------------- generic path lists
+
+/// A row of a list of changed paths shown as a tree (commit files, …).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PRow {
+    /// `files` are indexes into the input paths.
+    Dir { path: String, label: String, depth: usize, closed: bool, files: Vec<usize> },
+    File { idx: usize, depth: usize, label: String },
+}
+
+/// Folders first (open unless listed in `closed`), single-child chains compacted; `tree == false`
+/// gives a flat list of full paths in the input order.
+pub fn path_rows(paths: &[&str], closed: &HashSet<String>, tree: bool) -> Vec<PRow> {
+    if !tree {
+        return paths.iter().enumerate().map(|(i, p)| PRow::File { idx: i, depth: 0, label: p.to_string() }).collect();
+    }
+    #[derive(Default)]
+    struct N {
+        dirs: BTreeMap<String, N>,
+        files: Vec<usize>,
+    }
+    fn all(n: &N, out: &mut Vec<usize>) {
+        for c in n.dirs.values() {
+            all(c, out);
+        }
+        out.extend(&n.files);
+    }
+    let mut root = N::default();
+    for (i, p) in paths.iter().enumerate() {
+        let parts: Vec<&str> = p.split('/').collect();
+        let mut n = &mut root;
+        for d in &parts[..parts.len() - 1] {
+            n = n.dirs.entry(d.to_string()).or_default();
+        }
+        n.files.push(i);
+    }
+    fn walk(n: &N, prefix: &str, depth: usize, paths: &[&str], closed: &HashSet<String>, out: &mut Vec<PRow>) {
+        for (name, child) in &n.dirs {
+            let (mut label, mut path, mut cur) = (name.clone(), format!("{prefix}{name}"), child);
+            while cur.files.is_empty() && cur.dirs.len() == 1 {
+                let (nm, c) = cur.dirs.iter().next().expect("one");
+                label = format!("{label}/{nm}");
+                path = format!("{path}/{nm}");
+                cur = c;
+            }
+            let is_closed = closed.contains(&path);
+            let mut files = Vec::new();
+            all(cur, &mut files);
+            out.push(PRow::Dir { path: path.clone(), label, depth, closed: is_closed, files });
+            if !is_closed {
+                walk(cur, &format!("{path}/"), depth + 1, paths, closed, out);
+            }
+        }
+        let mut fs = n.files.clone();
+        fs.sort_by(|a, b| paths[*a].cmp(paths[*b]));
+        for i in fs {
+            let label = paths[i].rsplit('/').next().unwrap_or(paths[i]).to_string();
+            out.push(PRow::File { idx: i, depth, label });
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, "", 0, paths, closed, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn rows_for_changed_paths() {
+        let paths = ["src/a.rs", "src/ui/b.rs", "README.md", "docs/x/y.md"];
+        let rows = path_rows(&paths, &HashSet::new(), true);
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                PRow::Dir { label, depth, .. } => format!("{depth}:{label}/"),
+                PRow::File { label, depth, .. } => format!("{depth}:{label}"),
+            })
+            .collect();
+        assert_eq!(labels, ["0:docs/x/", "1:y.md", "0:src/", "1:ui/", "2:b.rs", "1:a.rs", "0:README.md"]);
+        let mut closed = HashSet::new();
+        closed.insert("src".to_string());
+        assert_eq!(path_rows(&paths, &closed, true).len(), 4);
+        assert_eq!(path_rows(&paths, &closed, false).len(), 4);
+    }
+}

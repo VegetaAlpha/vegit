@@ -1228,7 +1228,13 @@ let before_head = before.head_id;
         }
         let (subj, body) = if amend {
             let c = self.data.head_id.and_then(|h| self.commit_of(&h));
-            c.map(|c| (c.summary, c.body)).unwrap_or_default()
+            match c {
+                Some(c) => {
+                    let b = self.commit_body(&c).to_string();
+                    (c.summary, b)
+                }
+                None => Default::default(),
+            }
         } else if merging || staged > 0 {
             let m = std::fs::read_to_string(self.data.git_dir.join(if merging { "MERGE_MSG" } else { "SQUASH_MSG" })).unwrap_or_default();
             let m: Vec<&str> = m.lines().filter(|l| !l.starts_with('#')).collect();

@@ -29,7 +29,8 @@ use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui_image::picker::Picker;
 
-const DEFAULT_LIMIT: usize = 50_000;
+/// Commits per page of history: more load as you scroll (like SourceTree / lazygit).
+const DEFAULT_LIMIT: usize = 3_000;
 
 struct Args {
     path: PathBuf,
@@ -48,7 +49,7 @@ fn parse_args() -> Result<Args> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("vegit {} — git TUI\n\nUSAGE: vegit [PATH] [--limit N]", env!("CARGO_PKG_VERSION"));
+                println!("vegit {} — git TUI\n\nUSAGE: vegit [PATH] [--limit N]   (N = commits per page, default 3000)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-V" | "--version" => {

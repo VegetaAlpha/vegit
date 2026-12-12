@@ -26,8 +26,8 @@ use crate::ui2;
 pub(crate) const BORDER: Color = Color::Rgb(0x5f, 0x66, 0x73);
 pub(crate) const FOCUS: Color = Color::Rgb(0x98, 0xc3, 0x79);
 pub(crate) const TITLE: Color = Color::Rgb(0xae, 0xb3, 0xbd);
-pub(crate) const DIM: Color = Color::Rgb(0x7c, 0x81, 0x8c);
-pub(crate) const FAINT: Color = Color::Rgb(0x57, 0x5c, 0x66);
+pub(crate) const DIM: Color = Color::Rgb(0x8f, 0x95, 0xa1);
+pub(crate) const FAINT: Color = Color::Rgb(0x6e, 0x74, 0x80);
 pub(crate) const FG: Color = Color::Rgb(0xd4, 0xd7, 0xdd);
 pub(crate) const BLUE: Color = Color::Rgb(0x61, 0xaf, 0xef);
 pub(crate) const CYAN: Color = Color::Rgb(0x56, 0xb6, 0xc2);
@@ -93,6 +93,36 @@ pub(crate) fn fit(s: &str, w: usize) -> String {
     }
     out.push('…');
     out
+}
+
+/// Fit "dir/" + "name" into `w` cells: the folder shrinks first ("…/audio/"), then the name is
+/// cut in the middle so its start and its extension stay visible ("en-ava-ac…ant.mp3").
+pub(crate) fn fit_path(dir: &str, name: &str, w: usize) -> (String, String) {
+    if dir.width() + name.width() <= w {
+        return (dir.to_string(), name.to_string());
+    }
+    let nw = name.width();
+    if nw + 2 <= w {
+        // keep the last folders that fit, after "…/"
+        let room = w - nw;
+        let mut kept = String::new();
+        for part in dir.trim_end_matches('/').rsplit('/') {
+            let cand = format!("{part}/{kept}");
+            if cand.width() + 2 > room {
+                break;
+            }
+            kept = cand;
+        }
+        return (format!("…/{kept}"), name.to_string());
+    }
+    if w < 5 {
+        return (String::new(), fit(name, w));
+    }
+    let chars: Vec<char> = name.chars().collect();
+    let tail = (w / 2).min(chars.len());
+    let head = w.saturating_sub(tail + 1);
+    let s: String = chars[..head.min(chars.len())].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>();
+    (String::new(), s)
 }
 
 pub(crate) fn rel_time(t: i64) -> String {
@@ -304,7 +334,7 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         let s = format!("  ⟳ loading history… {}", app.data.commits.len());
         put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
     } else if app.data.truncated {
-        let s = format!("  (newest {} commits)", app.data.commits.len());
+        let s = format!("  ({} commits loaded · older ones load as you scroll)", app.data.commits.len());
         put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(FAINT))]);
     }
 }
@@ -340,6 +370,8 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("\\", "hide sidebar"), ("^r", "recent repos")]),
+            Some(SideItem::Remote { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("f", "fetch"), ("x", "menu")]),
+            Some(SideItem::Spacer(_)) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
             Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("R", "rename"), ("d", "drop")]),
@@ -381,7 +413,8 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             ("P", "push"),
         ]),
         Focus::Files if app.tree.is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("t", "back to changed files"), ("B", "blame"), ("H", "file history")]),
-        Focus::Files => h(&[("↑↓", "select file"), ("Enter", "diff"), ("t", "file tree"), ("B", "blame"), ("H", "file history"), ("e", "editor")]),
+        Focus::Files if app.file_on_dir().is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("`", "tree / flat"), ("+", "full screen")]),
+        Focus::Files => h(&[("↑↓", "select file"), ("Enter", "diff"), ("+", "full screen"), ("t", "file tree"), ("B", "blame"), ("H", "file history"), ("`", "tree / flat")]),
         Focus::Diff if app.tree.is_some() => h(&[("↑↓", "scroll"), ("]/[", "next/prev file"), ("B", "blame"), ("H", "file history"), (if app.zoom == 0 { "Enter" } else { "Esc" }, if app.zoom == 0 { "zoom" } else { "exit zoom" })]),
         Focus::Diff if app.zoom == 2 => h(&[("↑↓", "scroll"), ("Enter", "open in $EDITOR"), ("]/[", "next/prev file"), ("}/{", "older/newer commit"), ("_", "smaller"), ("Esc", "exit review")]),
         Focus::Diff => {
@@ -488,6 +521,30 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
 
 // ------------------------------------------------------------------ Refs
 
+/// Short web-ish form of a remote URL: `github.com/owner/repo`.
+pub(crate) fn short_url(u: &str) -> String {
+    let u = u.trim().trim_end_matches('/').trim_end_matches(".git");
+    let u = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
+    let u = u.split_once('@').map(|(_, r)| r).unwrap_or(u);
+    // scp-like host:path
+    match u.split_once(':') {
+        Some((h, p)) if !h.contains('/') && !p.starts_with('/') && !p.chars().next().is_some_and(|c| c.is_ascii_digit()) => format!("{h}/{p}"),
+        _ => u.to_string(),
+    }
+}
+
+/// Section header style: icon + colour per section.
+fn section_style(key: &str) -> (&'static str, Color) {
+    match key {
+        "sec:branches" => ("⎇", GREEN),
+        "sec:remotes" => ("☁", CYAN),
+        "sec:tags" => ("◆", YELLOW),
+        "sec:stashes" => ("≡", MAGENTA),
+        "sec:worktrees" => ("⌂", CYAN),
+        _ => ("◫", BLUE),
+    }
+}
+
 pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = panel(f, app, area, Focus::Refs, "Refs", "");
     let explain = if app.focus == Focus::Refs { ref_explain(app) } else { String::new() };
@@ -505,34 +562,64 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     app.side_off = app.side_off.min(app.side.len().saturating_sub(list_h.max(1)));
     let focused = app.focus == Focus::Refs;
     let w = inner.width;
+    // every row: [indent][2-cell slot: arrow or icon][text …][right-aligned info]
+    let x0 = inner.x + 1;
+    let indent = |depth: u16| x0 + depth * 2;
+    let arrow = |closed: bool| if closed { "▸ " } else { "▾ " };
     for (row, i) in (app.side_off..app.side.len()).take(list_h).enumerate() {
         let y = inner.y + row as u16;
+        let mut right: Vec<(String, Style)> = Vec::new();
         match app.side[i].clone() {
+            SideItem::Spacer(_) => continue,
             SideItem::Changes => {
                 let n = app.status.change_count();
-                let c = if n > 0 { n.to_string() } else { String::new() };
-                put(f, inner.x + 1, y, w - 1, &[("● ", st(if n > 0 { YELLOW } else { DIM })), ("Local Changes", bold(if app.view == View::Changes { GREEN } else { FG }))]);
+                let on = app.view == View::Changes;
+                put(f, x0, y, w - 1, &[("● ", st(if n > 0 { YELLOW } else { DIM })), ("Local Changes", if on { bold(GREEN) } else { bold(FG) })]);
                 if n > 0 {
-                    put(f, inner.right() - c.width() as u16 - 1, y, c.width() as u16, &[(&c, bold(YELLOW))]);
+                    right.push((n.to_string(), bold(YELLOW)));
                 }
             }
             SideItem::AllCommits => {
-                put(f, inner.x + 1, y, w - 1, &[("≡ ", st(DIM)), (if app.scope_all { "All Commits" } else { "Commits (current branch)" }, bold(if app.view == View::Log { GREEN } else { FG }))]);
+                let on = app.view == View::Log;
+                let label = if app.scope_all { "All Commits" } else { "Current Branch" };
+                put(f, x0, y, w - 1, &[("≡ ", st(DIM)), (label, if on { bold(GREEN) } else { bold(FG) })]);
+            }
+            SideItem::Header { key, title, count, closed } => {
+                let (icon, c) = section_style(&key);
+                put(f, x0, y, w - 1, &[(arrow(closed), st(DIM)), (icon, bold(c)), (" ", Style::default()), (title, bold(TITLE))]);
+                right.push((count.to_string(), st(FAINT)));
+            }
+            SideItem::Remote { name, count, closed, .. } => {
+                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(DIM)), (&name, bold(CYAN))]);
+                right.push((if count == 0 { "not fetched".into() } else { count.to_string() }, st(FAINT)));
+            }
+            SideItem::Folder { label, depth, closed, key } => {
+                // how many branches are inside (shown while it's closed)
+                let n = if closed {
+                    // key = "dir:sec:branches:feature" / "dir:sec:remotes:origin/feature"
+                    let p = key.strip_prefix("dir:sec:").and_then(|r| r.split_once(':')).map(|(_, p)| format!("{p}/")).unwrap_or_default();
+                    app.data.refs.iter().filter(|r| r.kind != RefKind::Tag && r.name.starts_with(&p)).count()
+                } else {
+                    0
+                };
+                put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(DIM)), (&label, st(DIM))]);
+                if n > 0 {
+                    right.push((n.to_string(), st(FAINT)));
+                }
             }
             SideItem::Stash(si) => {
                 if let Some(stx) = app.stashes.get(si) {
                     let lab = format!("{{{si}}} ");
-                    put(f, inner.x + 1, y, w - 1, &[(&lab, st(MAGENTA)), (&fit(&stx.msg, (w as usize).saturating_sub(lab.width() + 2)), st(FG))]);
+                    let avail = w.saturating_sub(indent(1) - inner.x + 2) as usize;
+                    put(f, indent(1), y, w, &[(&lab, st(MAGENTA)), (&fit(&stx.msg, avail.saturating_sub(lab.width())), st(FG))]);
                 }
             }
             SideItem::Worktree(wi) => {
                 if let Some(wt) = app.worktrees.get(wi) {
                     let name = wt.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     let br = wt.branch.clone().unwrap_or_else(|| "detached".into());
-                    let br = fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string();
-                    let rw = br.width() as u16;
-                    put(f, inner.x + 1, y, w.saturating_sub(rw + 2), &[(if wt.current { "✓ " } else { "⌂ " }, if wt.current { bold(GREEN) } else { st(CYAN) }), (&name, if wt.current { bold(FG) } else { st(FG) })]);
-                    put(f, inner.right() - rw - 1, y, rw, &[(&br, st(GREEN))]);
+                    put(f, indent(1), y, w, &[(if wt.current { "✓ " } else { "  " }, bold(GREEN)), (&name, if wt.current { bold(FG) } else { st(FG) })]);
+                    right.push((fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string(), st(GREEN)));
                 }
             }
             SideItem::Submodule(mi) => {
@@ -544,30 +631,20 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                         'U' => ("conflict".to_string(), RED),
                         _ => (sm.sha.clone(), FAINT),
                     };
-                    let rw = r.width() as u16;
-                    put(f, inner.x + 1, y, w.saturating_sub(rw + 2), &[("◫ ", st(DIM)), (&name, st(FG))]);
-                    put(f, inner.right() - rw - 1, y, rw, &[(&r, st(c))]);
+                    put(f, indent(1), y, w, &[("  ", Style::default()), (&name, st(FG))]);
+                    right.push((r, st(c)));
                 }
-            }
-            SideItem::Header { title, count, closed, .. } => {
-                let c = format!(" {count}");
-                put(f, inner.x + 1, y, w - 1, &[(if closed { "▸ " } else { "▾ " }, st(DIM)), (title, bold(DIM)), (&c, st(FAINT))]);
-            }
-            SideItem::Folder { label, depth, closed, .. } => {
-                let ind = " ".repeat(depth as usize * 2 - 1);
-                put(f, inner.x, y, w, &[(&ind, Style::default()), (if closed { "▸ " } else { "▾ " }, st(DIM)), (&label, st(DIM))]);
             }
             SideItem::Ref { idx, depth, label } => {
                 let r = &app.data.refs[idx];
                 let head = r.kind == RefKind::Local && app.data.head_branch.as_deref() == Some(&r.name);
-                let mut right: Vec<(String, Color)> = Vec::new();
                 if r.kind == RefKind::Local {
                     if let Some((a, b)) = app.data.ahead_behind(&r.name) {
                         if a > 0 {
-                            right.push((format!("↑{a}"), GREEN));
+                            right.push((format!("↑{a}"), st(GREEN)));
                         }
                         if b > 0 {
-                            right.push((format!(" ↓{b}"), YELLOW));
+                            right.push((format!("↓{b}"), st(YELLOW)));
                         }
                     }
                     if let (Some(pr), Some(fg)) = (app.prs.get(&r.name), &app.forge) {
@@ -577,34 +654,29 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                             "run" => ("…", YELLOW),
                             _ => ("", CYAN),
                         };
-                        right.push((format!(" {}{}{mark}", fg.num(), pr.number), c));
+                        right.push((format!("{}{}{mark}", fg.num(), pr.number), st(c)));
                     }
                     if app.worktrees.iter().any(|w| !w.current && w.branch.as_deref() == Some(r.name.as_str())) {
-                        right.push((" ⌂".into(), CYAN));
+                        right.push(("⌂".into(), st(CYAN)));
                     }
                 }
-                let right_s: String = right.iter().map(|(t, _)| t.as_str()).collect::<String>().trim_start().to_string();
-                let rw = right_s.width() as u16;
-                let (icon, name_style) = match r.kind {
-                    RefKind::Local if head => ("✓ ", bold(GREEN)),
-                    RefKind::Local => ("  ", st(FG)),
-                    RefKind::Remote => ("  ", st(RED)),
-                    RefKind::Tag => ("◆ ", st(YELLOW)),
+                let (icon, icon_style, name_style) = match r.kind {
+                    RefKind::Local if head => ("✓ ", bold(GREEN), bold(GREEN)),
+                    RefKind::Local => ("  ", st(FG), st(FG)),
+                    RefKind::Remote => ("  ", st(FG), st(DIM)),
+                    RefKind::Tag => ("  ", st(YELLOW), st(YELLOW)),
                 };
-                let ind = " ".repeat(depth as usize * 2 - 1);
-                let icon_style = if r.kind == RefKind::Tag { st(YELLOW) } else { bold(GREEN) };
-                let avail = w.saturating_sub(rw + 1 + ind.width() as u16 + 2) as usize;
-                let name = fit(&label, avail);
-                put(f, inner.x, y, w.saturating_sub(rw + 1), &[(&ind, Style::default()), (icon, icon_style), (&name, name_style)]);
-                if rw > 0 {
-                    let mut segs: Vec<(String, Style)> = right.iter().map(|(t, c)| (t.clone(), st(*c))).collect();
-                    if let Some(first) = segs.first_mut() {
-                        first.0 = first.0.trim_start().to_string();
-                    }
-                    let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
-                    put(f, inner.right() - rw - 1, y, rw, &b);
-                }
+                let x = indent(depth);
+                let rw: u16 = right.iter().map(|(t, _)| t.width() as u16 + 1).sum();
+                let avail = w.saturating_sub(x - inner.x + 2 + rw + 1) as usize;
+                put(f, x, y, w.saturating_sub(x - inner.x), &[(icon, icon_style), (&fit(&label, avail), name_style)]);
             }
+        }
+        if !right.is_empty() {
+            let segs: Vec<(String, Style)> = right.iter().enumerate().flat_map(|(k, (t, s))| if k == 0 { vec![(t.clone(), *s)] } else { vec![(" ".into(), Style::default()), (t.clone(), *s)] }).collect();
+            let rw: u16 = segs.iter().map(|(t, _)| t.width() as u16).sum();
+            let b: Vec<(&str, Style)> = segs.iter().map(|(t, s)| (t.as_str(), *s)).collect();
+            put(f, inner.right().saturating_sub(rw + 1), y, rw, &b);
         }
         if i == app.side_sel {
             f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, sel_bg(focused));
@@ -626,9 +698,31 @@ pub(crate) fn ref_explain(app: &App) -> String {
             let n = app.status.change_count();
             if n == 0 { "working tree clean".into() } else { format!("{n} changed file{} — Enter to stage & commit", if n == 1 { "" } else { "s" }) }
         }
-        Some(SideItem::AllCommits) => "the graph of every branch".into(),
-        Some(SideItem::Header { count, closed, .. }) => format!("{count} item{}{}", if *count == 1 { "" } else { "s" }, if *closed { " (collapsed)" } else { "" }),
-        Some(SideItem::Folder { .. }) => "folder".into(),
+        Some(SideItem::AllCommits) => if app.scope_all { "The graph of every branch".into() } else { "Only the history of the current branch".into() },
+        Some(SideItem::Spacer(_)) => String::new(),
+        Some(SideItem::Header { key, count, .. }) => {
+            let pl = |n: &usize, one: &str, many: &str| format!("{n} {}", if *n == 1 { one } else { many });
+            match key.as_str() {
+                "sec:branches" => format!("Branches on this computer · {}", pl(count, "branch", "branches")),
+                "sec:remotes" => {
+                    let names: Vec<&str> = app.remotes.iter().map(|(n, _)| n.as_str()).collect();
+                    format!("Branches on the server ({}) — updated by fetch · {}", if names.is_empty() { "—".to_string() } else { names.join(", ") }, pl(count, "branch", "branches"))
+                }
+                "sec:tags" => format!("Named versions · {}", pl(count, "tag", "tags")),
+                "sec:stashes" => format!("Changes put aside for later · {}", pl(count, "stash", "stashes")),
+                "sec:worktrees" => format!("Folders with a branch checked out · {}", pl(count, "folder", "folders")),
+                _ => format!("Other repositories inside this one · {count}"),
+            }
+        }
+        Some(SideItem::Remote { name, count, .. }) => {
+            let url = app.remotes.iter().find(|(n, _)| n == name).map(|(_, u)| short_url(u)).unwrap_or_default();
+            if *count == 0 {
+                format!("{name} → {url} · nothing fetched yet")
+            } else {
+                format!("{name} → {url} · {count} branch{}", if *count == 1 { "" } else { "es" })
+            }
+        }
+        Some(SideItem::Folder { label, .. }) => format!("Group of branches named {label}…"),
         Some(SideItem::Stash(i)) => app.stashes.get(*i).map(|s| format!("stash on {} · {}", if s.branch.is_empty() { "?" } else { &s.branch }, rel_time(s.time))).unwrap_or_default(),
         Some(SideItem::Worktree(i)) => app
             .worktrees
@@ -682,7 +776,7 @@ pub(crate) fn ref_explain(app: &App) -> String {
                     }
                     p.join(" · ")
                 }
-                RefKind::Remote => format!("{} on the remote", r.name),
+                RefKind::Remote => format!("{} — a branch on the server; checking it out makes a local copy", r.name),
                 RefKind::Tag => format!("tag at {}", r.target.to_hex_with_len(7)),
             }
         }
@@ -717,7 +811,8 @@ pub(crate) fn wrap(t: &str, w: usize) -> Vec<String> {
 
 pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     let n = app.data.commits.len();
-    let footer = if n == 0 { String::new() } else { format!("{}/{}", app.sel + 1, n) };
+    // "1/3000+" while older pages are not loaded yet
+    let footer = if n == 0 { String::new() } else { format!("{}/{}{}", app.sel + 1, n, if app.data.truncated { "+" } else { "" }) };
     let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
     let inner = panel(f, app, area, Focus::Commits, title, &footer);
     if n == 0 {
@@ -951,13 +1046,16 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
             y += 1;
         }
         // the full message, wrapped — but leave room for the file list
-        let room = (hb.saturating_sub(y) as usize / 2).max(2);
+        // a few lines here; the full message is in the full-screen review
+        let room = (hb.saturating_sub(y) as usize / 3).clamp(2, 3);
         let mut shown = 0;
-        let mut lines = c.body.lines().peekable();
+        let body = app.commit_body(&c);
+        let mut lines = body.lines().peekable();
         while let Some(l) = lines.next() {
             if shown >= room {
                 if y < hb {
-                    put(f, inner.x + 1, y, w - 1, &[("… (full-screen review shows the whole message)", st(FAINT))]);
+                    put(f, inner.x + 1, y, w - 1, &[("… more — + + opens full screen", st(DIM))]);
+                    app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::FullScreen));
                 }
                 y += 1;
                 break;
@@ -1010,19 +1108,60 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         app.diff_off = 0;
     }
     app.file_sel = app.file_sel.min(files.len() - 1);
-    if app.focus == Focus::Files || app.zoom == 1 {
-        if app.file_sel < app.file_off {
-            app.file_off = app.file_sel;
+    // folders like the Changes view (` switches tree / flat)
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    let rows = crate::filetree::path_rows(&paths, &app.log_closed, app.ch_tree);
+    let file_row_of = |i: usize| rows.iter().position(|r| matches!(r, crate::filetree::PRow::File { idx, .. } if *idx == i));
+    if app.file_sel_seen == usize::MAX {
+        // new commit: first file row (or the file someone asked for)
+        let first = rows.iter().position(|r| matches!(r, crate::filetree::PRow::File { .. })).unwrap_or(0);
+        app.file_row = if app.file_sel != 0 { file_row_of(app.file_sel).unwrap_or(first) } else { first };
+        if let Some(crate::filetree::PRow::File { idx, .. }) = rows.get(app.file_row) {
+            app.file_sel = *idx;
         }
-        if ih > 0 && app.file_sel >= app.file_off + ih {
-            app.file_off = app.file_sel + 1 - ih;
+        app.file_sel_seen = app.file_sel;
+    } else if app.file_sel != app.file_sel_seen {
+        // changed elsewhere (history, ] [, review): follow it
+        if let Some(r) = file_row_of(app.file_sel) {
+            app.file_row = r;
+        }
+        app.file_sel_seen = app.file_sel;
+    }
+    app.file_row = app.file_row.min(rows.len() - 1);
+    if app.focus == Focus::Files || app.zoom == 1 {
+        if app.file_row < app.file_off {
+            app.file_off = app.file_row;
+        }
+        if ih > 0 && app.file_row >= app.file_off + ih {
+            app.file_off = app.file_row + 1 - ih;
         }
     }
-    app.file_off = app.file_off.min(files.len().saturating_sub(ih.max(1)));
+    app.file_off = app.file_off.min(rows.len().saturating_sub(ih.max(1)));
     let focused = app.focus == Focus::Files;
-    for (row, i) in (app.file_off..files.len()).take(ih).enumerate() {
-        let fd = &files[i];
+    for (row, ri) in (app.file_off..rows.len()).take(ih).enumerate() {
         let yy = list.y + row as u16;
+        let (i, depth) = match &rows[ri] {
+            crate::filetree::PRow::Dir { label, depth, closed, files: fs, .. } => {
+                let (ad, dd): (usize, usize) = fs.iter().fold((0, 0), |(a, d), &k| (a + files[k].adds, d + files[k].dels));
+                let x = list.x + 3 + *depth as u16 * 2;
+                let _ = (ad, dd);
+                let c = if *closed { format!("{} files", fs.len()) } else { String::new() };
+                let room = (w as usize).saturating_sub((x - list.x) as usize + 3 + c.width() + 2);
+                let shown = fit(&format!("{label}/"), room).trim_end().to_string();
+                put(f, x, yy, w.saturating_sub(x - list.x), &[(if *closed { "▸ " } else { "▾ " }, st(DIM)), (&shown, bold(BLUE))]);
+                if !c.is_empty() {
+                    put(f, list.right().saturating_sub(c.width() as u16 + 1), yy, c.width() as u16, &[(&c, st(FAINT))]);
+                }
+                if ri == app.file_row {
+                    f.buffer_mut().set_style(Rect { x: list.x, y: yy, width: w, height: 1 }, sel_bg(focused));
+                }
+                app.hits.push((Rect { x: list.x, y: yy, width: w, height: 1 }, Hit::File(ri)));
+                continue;
+            }
+            crate::filetree::PRow::File { idx, depth, .. } => (*idx, *depth),
+        };
+        let fd = &files[i];
+        let tree_x = if app.ch_tree { 2 + depth as u16 * 2 } else { 0 };
         let (a, d) = counts_of(fd);
         let cw = (a.width() + d.width()) as u16;
         let status = fd.status.to_string();
@@ -1036,15 +1175,20 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
             'R' => st(MAGENTA),
             _ => st(FG),
         };
-        put(f, list.x + 1, yy, w.saturating_sub(cw + 3), &[(&status, bold(file_status_color(fd.status))), (" ", Style::default()), (dir, st(DIM)), (name, name_style)]);
+        // long paths: shorten the folder part first, keep the file name readable
+        let avail = (w as usize).saturating_sub(cw as usize + 5 + tree_x as usize);
+        let (dir_s, name_s) = if app.ch_tree { (String::new(), fit_path("", name, avail).1) } else { fit_path(dir, name, avail) };
+        put(f, list.x + 1, yy, 1, &[(&status, bold(file_status_color(fd.status)))]);
+        put(f, list.x + 3 + tree_x, yy, w.saturating_sub(cw + 3 + tree_x), &[(&dir_s, st(DIM)), (&name_s, name_style)]);
         if cw > 0 {
             put(f, list.right() - cw - 1, yy, cw, &[(&a, st(if fd.binary { CYAN } else { GREEN })), (&d, st(RED))]);
         }
-        if i == app.file_sel {
+        if ri == app.file_row {
             f.buffer_mut().set_style(Rect { x: list.x, y: yy, width: w, height: 1 }, sel_bg(focused));
         }
-        app.hits.push((Rect { x: list.x, y: yy, width: w, height: 1 }, Hit::File(i)));
+        app.hits.push((Rect { x: list.x, y: yy, width: w, height: 1 }, Hit::File(ri)));
     }
+    app.file_rows = rows;
 }
 
 pub(crate) fn draw_tree(f: &mut Frame, app: &mut App, area: Rect) {
@@ -1271,7 +1415,8 @@ pub(crate) fn changed_spans(s: &str, other: &str) -> Option<Vec<(usize, usize)>>
 }
 
 /// Draw code text: syntax colours + the word-level change highlight.
-pub(crate) fn put_code(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner: Option<&str>, hl: Option<&HLine>) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_code(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner: Option<&str>, hl: Option<&HLine>, skip: usize) {
     let base_bg = match l.kind {
         LineKind::Add => Some(ADD_BG),
         LineKind::Del => Some(DEL_BG),
@@ -1285,9 +1430,18 @@ pub(crate) fn put_code(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner:
     };
     let mut out: Vec<(String, Style)> = Vec::new();
     let mut ci = 0;
+    // display columns already drawn on earlier (wrapped) rows
+    let mut col = 0usize;
     for (c, t) in runs {
         let fg = if c == Color::Reset { FG } else { c };
         for ch in t.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if col < skip {
+                col += cw;
+                ci += 1;
+                continue;
+            }
+            col += cw;
             let strong = spans.as_ref().is_some_and(|v| v.iter().any(|&(a, b)| ci >= a && ci < b));
             let mut s = Style::default().fg(fg);
             if let Some(b) = if strong { Some(strong_bg) } else { base_bg } {
@@ -1305,7 +1459,7 @@ pub(crate) fn put_code(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner:
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner: Option<&str>, both_numbers: bool, hl: &Hl) {
+pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner: Option<&str>, both_numbers: bool, hl: &Hl, part: usize) {
     let (sign, sign_style, bg) = match l.kind {
         LineKind::Add => ("+", bold(GREEN), Some(ADD_BG)),
         LineKind::Del => ("-", bold(RED), Some(DEL_BG)),
@@ -1314,23 +1468,65 @@ pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner
     if let Some(bg) = bg {
         f.buffer_mut().set_style(Rect { x, y, width: w, height: 1 }, Style::default().bg(bg));
     }
-    let nums = if both_numbers {
+    let gutter = line_gutter(both_numbers);
+    let nums = if part > 0 {
+        " ".repeat(gutter - 2)
+    } else if both_numbers {
         format!("{}{} ", l.old.map(|n| format!("{n:>4}")).unwrap_or_else(|| "    ".into()), l.new.map(|n| format!(" {n:>4}")).unwrap_or_else(|| "     ".into()))
     } else {
         format!("{} ", l.new.or(l.old).map(|n| format!("{n:>4}")).unwrap_or_else(|| "    ".into()))
     };
+    // continuation rows of a wrapped line get a faint arrow instead of the +/- sign
+    let (sign, sign_style) = if part > 0 { ("↪", st(FAINT)) } else { (sign, sign_style) };
     let nx = put(f, x, y, w, &[(&nums, st(FAINT)), (sign, sign_style), (" ", Style::default())]);
     let h = hl.as_ref().and_then(|(b, i)| b.get(*i));
-    put_code(f, nx, y, w.saturating_sub(nx - x), l, partner, h);
-    if l.no_eol {
-        let tx = nx + l.text.width() as u16 + 1;
+    let code_w = (w as usize).saturating_sub(gutter).max(1);
+    put_code(f, nx, y, w.saturating_sub(nx - x), l, partner, h, part * code_w);
+    let last = part + 1 >= text_parts(&l.text, code_w);
+    if l.no_eol && last {
+        let used = l.text.width() - (part * code_w).min(l.text.width());
+        let tx = nx + used as u16 + 1;
         if tx + 4 < x + w {
             put(f, tx, y, x + w - tx, &[("⊘ no newline at end of file", st(FAINT))]);
         }
     }
 }
 
-pub(crate) fn draw_drow(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow) {
+/// Width of the line-number + sign columns of a diff line.
+pub(crate) fn line_gutter(both_numbers: bool) -> usize {
+    if both_numbers { 12 } else { 7 }
+}
+
+/// How many screen rows a text needs at this width.
+pub(crate) fn text_parts(t: &str, w: usize) -> usize {
+    t.width().div_ceil(w.max(1)).max(1)
+}
+
+/// Screen rows of a diff row when long lines wrap (split view and notes never wrap).
+pub(crate) fn row_parts(row: &DRow, w: u16, wrap: bool) -> usize {
+    if !wrap {
+        return 1;
+    }
+    match row {
+        DRow::Uni(l, _, _) => text_parts(&l.text, (w as usize).saturating_sub(line_gutter(true))),
+        DRow::Text(_, t, _) => text_parts(t, (w as usize).saturating_sub(7)),
+        _ => 1,
+    }
+}
+
+/// Every screen row: (diff row, part of it).
+pub(crate) fn visual_rows(rows: &[DRow], w: u16, wrap: bool) -> Vec<(usize, usize)> {
+    let mut v = Vec::with_capacity(rows.len());
+    for (i, r) in rows.iter().enumerate() {
+        for p in 0..row_parts(r, w, wrap) {
+            v.push((i, p));
+        }
+    }
+    v
+}
+
+
+pub(crate) fn draw_drow_part(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow, part: usize) {
     match row {
         DRow::Sep => {
             put(f, x, y, w, &[(&"┄".repeat(w as usize), st(BORDER))]);
@@ -1345,28 +1541,26 @@ pub(crate) fn draw_drow(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow) {
         DRow::Note(t, c) => {
             put(f, x + 1, y, w.saturating_sub(1), &[(t, st(*c))]);
         }
-        DRow::Uni(l, p, h) => draw_line(f, x, y, w, l, *p, true, h),
+        DRow::Uni(l, p, h) => draw_line(f, x, y, w, l, *p, true, h, part),
         DRow::Split(a, b) => {
             let half = (w.saturating_sub(1)) / 2;
             for (side, xx, ww) in [(a, x, half), (b, x + half + 1, w - half - 1)] {
                 match side {
-                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h),
+                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h, 0),
                     None => f.buffer_mut().set_style(Rect { x: xx, y, width: ww, height: 1 }, Style::default().bg(VOID)),
                 }
             }
             put(f, x + half, y, 1, &[("│", st(BORDER))]);
         }
         DRow::Text(n, t, h) => {
-            let nx = put(f, x, y, w, &[(&format!("{n:>5}  "), st(FAINT))]);
-            match h.as_ref().and_then(|(b, i)| b.get(*i)) {
-                Some(runs) => {
-                    let segs: Vec<(&str, Style)> = runs.iter().map(|(c, t)| (t.as_str(), st(if *c == Color::Reset { FG } else { *c }))).collect();
-                    put(f, nx, y, w.saturating_sub(nx - x), &segs);
-                }
-                None => {
-                    put(f, nx, y, w.saturating_sub(nx - x), &[(t, st(FG))]);
-                }
-            }
+            let gut = if part == 0 { format!("{n:>5}  ") } else { "    ↪  ".to_string() };
+            let nx = put(f, x, y, w, &[(&gut, st(FAINT))]);
+            let code_w = (w as usize).saturating_sub(7).max(1);
+            let skip = part * code_w;
+            // reuse the code painter: a context line with this text
+            let line = Line { kind: LineKind::Context, text: t.to_string(), raw: String::new(), no_eol: false, old: None, new: None };
+            let hl = h.as_ref().and_then(|(b, i)| b.get(*i));
+            put_code(f, nx, y, w.saturating_sub(nx - x), &line, None, hl, skip);
         }
     }
 }
@@ -1392,19 +1586,35 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
                 put(f, inner.x + 1, inner.y, inner.width - 1, &[("binary file", st(CYAN))]);
             }
             Ok(Some(lines)) => {
-                app.diff_off = app.diff_off.min(lines.len().saturating_sub(ih));
                 let path = app.tree.as_ref().and_then(|t| t.content.as_ref().map(|c| c.0.clone())).unwrap_or_default();
                 let texts: Vec<&str> = lines.iter().map(String::as_str).collect();
                 let block = app.hl.block(&path, &texts);
-                for (r, (i, l)) in lines.iter().enumerate().skip(app.diff_off).take(ih).enumerate() {
-                    let h = block.as_ref().map(|b| (b.clone(), i));
-                    draw_drow(f, inner.x, inner.y + r as u16, inner.width, &DRow::Text(i as u32 + 1, l, h));
+                let rows: Vec<DRow> = lines.iter().enumerate().map(|(i, l)| DRow::Text(i as u32 + 1, l, block.as_ref().map(|b| (b.clone(), i)))).collect();
+                let vr = visual_rows(&rows, inner.width, app.wrap);
+                app.diff_off = app.diff_off.min(vr.len().saturating_sub(ih));
+                for (k, &(ri, part)) in vr.iter().skip(app.diff_off).take(ih).enumerate() {
+                    draw_drow_part(f, inner.x, inner.y + k as u16, inner.width, &rows[ri], part);
                 }
             }
         }
         return;
     }
     let diff = app.selected_diff();
+    // a folder selected in Files: what changed inside it
+    if let Some(crate::filetree::PRow::Dir { path, files: fs, .. }) = app.file_on_dir().cloned()
+        && let Some(Ok(all)) = diff.as_deref()
+    {
+        let inner = panel(f, app, area, Focus::Diff, &format!("Folder · {path}/"), &format!("{} files", fs.len()));
+        let (ad, dd) = fs.iter().fold((0, 0), |(a, d), &k| (a + all[k].adds, d + all[k].dels));
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[(&format!("{} files changed  ", fs.len()), st(FG)), (&format!("+{ad}"), st(GREEN)), ("  ", Style::default()), (&format!("-{dd}"), st(RED))]);
+        for (r, &k) in fs.iter().enumerate().take(inner.height.saturating_sub(2) as usize) {
+            let fd = &all[k];
+            let (a, d) = counts_of(fd);
+            let rel = fd.path.strip_prefix(&format!("{path}/")).unwrap_or(&fd.path);
+            put(f, inner.x + 1, inner.y + 2 + r as u16, inner.width.saturating_sub(2), &[(&format!("{} ", fd.status), bold(file_status_color(fd.status))), (rel, st(FG)), ("  ", Style::default()), (&a, st(GREEN)), (&d, st(RED))]);
+        }
+        return;
+    }
     let file = match diff.as_deref() {
         Some(Ok(v)) => v.get(app.file_sel),
         _ => None,
@@ -1419,9 +1629,10 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if app.focus == Focus::Diff {
         app.page = ih;
     }
-    app.diff_off = app.diff_off.min(rows.len().saturating_sub(ih));
-    for (r, row) in rows.iter().skip(app.diff_off).take(ih).enumerate() {
-        draw_drow(f, inner.x, inner.y + r as u16, inner.width, row);
+    let vr = visual_rows(&rows, inner.width, app.wrap && !app.split);
+    app.diff_off = app.diff_off.min(vr.len().saturating_sub(ih));
+    for (k, &(ri, part)) in vr.iter().skip(app.diff_off).take(ih).enumerate() {
+        draw_drow_part(f, inner.x, inner.y + k as u16, inner.width, &rows[ri], part);
     }
 }
 
@@ -1437,11 +1648,9 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
     let mut heads = Vec::new();
     // the full commit message first (the Commit panel only has room for part of it)
     let comparing_here = app.compare_a.is_some_and(|a| a != app.sel) && app.stash_commit.is_none();
-    if let Some(c) = &c
-        && !comparing_here
-        && !c.body.trim().is_empty()
-    {
-        for l in c.body.lines() {
+    let body = c.as_ref().map(|c| app.commit_body(c)).unwrap_or_default();
+    if !comparing_here && !body.trim().is_empty() {
+        for l in body.lines() {
             rows.push(DRow::Note(l.to_string(), FG));
         }
         rows.push(DRow::Note(String::new(), FAINT));
@@ -1453,8 +1662,11 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
         rows.push(DRow::Note(String::new(), FAINT));
     }
     let ih = area.height.saturating_sub(3) as usize;
+    // long lines wrap: work in screen rows from here on
+    let vr = visual_rows(&rows, area.width.saturating_sub(2), app.wrap && !app.split);
+    let heads: Vec<usize> = heads.iter().map(|&h| vr.iter().position(|&(r, _)| r == h).unwrap_or(0)).collect();
     // the last file may start near the end: let it scroll to the top anyway
-    let max_off = rows.len().saturating_sub(ih).max(heads.last().copied().unwrap_or(0));
+    let max_off = vr.len().saturating_sub(ih).max(heads.last().copied().unwrap_or(0));
     app.rev_off = app.rev_off.min(max_off);
     let cur = heads.iter().filter(|&&h| h <= app.rev_off + 1).count().max(1);
     let comparing = app.compare_a.is_some_and(|a| a != app.sel) && app.stash_commit.is_none();
@@ -1491,8 +1703,8 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
     if diff.is_none() {
         put(f, inner.x + 1, inner.y + 1, inner.width - 1, &[("…", st(FAINT))]);
     }
-    for (r, row) in rows.iter().skip(app.rev_off).take(ih).enumerate() {
-        draw_drow(f, inner.x, inner.y + 1 + r as u16, inner.width, row);
+    for (k, &(ri, part)) in vr.iter().skip(app.rev_off).take(ih).enumerate() {
+        draw_drow_part(f, inner.x, inner.y + 1 + k as u16, inner.width, &rows[ri], part);
     }
 }
 
@@ -1545,6 +1757,14 @@ mod tests {
         assert_eq!(changed_spans("totally", "different"), None); // whole line → no inner highlight
         // only the changed words, not everything up to the end of the line
         assert_eq!(changed_spans("x = 2;    // tab changed", "x = 1;    // tab"), Some(vec![(4, 5), (17, 24)]));
+    }
+
+    #[test]
+    fn paths_keep_the_file_name() {
+        assert_eq!(fit_path("a/b/", "c.txt", 20), ("a/b/".into(), "c.txt".into()));
+        assert_eq!(fit_path("Practice/TuVung/audio/", "en-ava-accountant.mp3", 30), ("…/audio/".into(), "en-ava-accountant.mp3".into()));
+        let (d, n) = fit_path("x/", "en-ava-accountant.mp3", 12);
+        assert!(d.is_empty() && n.ends_with(".mp3") && n.contains('…'), "{n}");
     }
 
     #[test]
