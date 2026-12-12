@@ -1269,7 +1269,7 @@ const RVKEY='gitview-mockup-review';
 const loadReview=()=>{try{return Object.assign({items:{},general:''},JSON.parse(localStorage.getItem(RVKEY)||'{}'));}catch{return {items:{},general:''};}};
 const saveReview=R=>localStorage.setItem(RVKEY,JSON.stringify(R));
 const FEATURES=[
- {g:'GĐ1 — THAY KEIFU: XEM LỊCH SỬ',items:[
+ {g:'GĐ1 — XEM LỊCH SỬ',items:[
   ['graph','Graph commit tất cả nhánh','Mỗi lane một màu, đường merge cong, node HEAD có vòng tròn, merge commit là node rỗng. "Uncommitted changes" nằm trên cùng (nét đứt).',()=>{setView('history');pulse('#clist');}],
   ['refs','Nhãn nhánh / remote / tag trên commit','✓ = nhánh đang checkout · ☁ = đã đồng bộ với origin · viền đứt = remote lệch với local · ◆ vàng = tag.',()=>{setView('history');pulse($('.ref.head'));}],
   ['sidebar','Sidebar: nhánh, remote, tag, stash','Gom thư mục (feature/…), số ↑ahead ↓behind so với origin, ô lọc. Double-click nhánh = checkout.',()=>pulse('#sidebar')],

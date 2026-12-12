@@ -1741,7 +1741,7 @@ const saveReview=R=>localStorage.setItem(RVKEY,JSON.stringify(R));
 const go=(fn,id)=>()=>{closeAllP();fn&&fn();if(id)flash(id);render();};
 function closeAllP(){U.popups=[];}
 const FEATURES=[
- {g:'GĐ1 — THAY KEIFU: XEM LỊCH SỬ',items:[
+ {g:'GĐ1 — XEM LỊCH SỬ',items:[
   ['layout','Bố cục kiểu Fork + nhảy panel bằng số','Mỗi khung có số trên tiêu đề: [1] Refs [2] Changes [3] Commits [4] Files [5] Diff — gõ số là nhảy tới (2 lần nữa: Unstaged ↔ Staged), giống lazygit. Vẫn dùng được Tab / ←→ / click chuột.',go(()=>setView('log'),'log')],
   ['graph','Graph commit (1 kiểu duy nhất)','Vẽ bằng ảnh qua inline image của iTerm2: đường liền, cong mượt như Fork; vòng = HEAD, chấm rỗng = merge, nét đứt = chưa commit. Không có tuỳ chọn đổi kiểu.',go(()=>setView('log'),'log')],
   ['refs','Nhãn nhánh trên commit','Nền xanh = nhánh đang checkout · xanh lá = local · ⇅ đồng bộ origin · đỏ = remote lệch · ◆ tag.',go(()=>setView('log'),'log')],
