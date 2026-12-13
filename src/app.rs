@@ -66,13 +66,15 @@ impl Focus {
 
 #[derive(Clone, Debug)]
 pub enum SideItem {
+    /// The repository's name on top (Fork style) — Local Changes / All Commits sit under it.
+    Repo,
+    /// Thin line between the repository rows and the ref sections (never selected).
+    Rule,
     Changes,
     AllCommits,
     Header { key: String, title: &'static str, count: usize, closed: bool },
     /// A remote (`origin`) — its branches are listed under it.
     Remote { key: String, name: String, count: usize, closed: bool },
-    /// Blank line between sections (never selected).
-    Spacer(usize),
     Folder { key: String, label: String, depth: u16, closed: bool },
     /// `idx` into `RepoData::refs`; `label` is the last path part shown in the tree.
     Ref { idx: usize, depth: u16, label: String },
@@ -84,15 +86,21 @@ pub enum SideItem {
 impl SideItem {
     pub fn key(&self) -> String {
         match self {
+            SideItem::Repo => "repo".into(),
+            SideItem::Rule => "rule".into(),
             SideItem::Changes => "changes".into(),
             SideItem::AllCommits => "all".into(),
             SideItem::Header { key, .. } | SideItem::Folder { key, .. } | SideItem::Remote { key, .. } => key.clone(),
-            SideItem::Spacer(n) => format!("spacer:{n}"),
             SideItem::Ref { idx, .. } => format!("ref:{idx}"),
             SideItem::Stash(i) => format!("stash:{i}"),
             SideItem::Worktree(i) => format!("wt:{i}"),
             SideItem::Submodule(i) => format!("sub:{i}"),
         }
+    }
+
+    /// Rows that only shape the list (title, line) — skipped by ↑↓ and clicks.
+    pub fn is_decor(&self) -> bool {
+        matches!(self, SideItem::Repo | SideItem::Rule)
     }
 }
 
@@ -112,6 +120,18 @@ pub enum Hit {
     PaletteRow(usize),
     /// Inside a popup (clicks there don't close it).
     Popup,
+    /// The search box at the bottom of the Commits panel.
+    SearchBox,
+    /// The small ‹ / › in a panel title: hide / show the sidebar.
+    ToggleSidebar,
+    /// The × in the git command log's title.
+    HideCmdLog,
+    /// "↺ Reset layout" in the top bar.
+    ResetLayout,
+    /// The ▾ / ▸ on the main panel's title: fold / unfold it.
+    Fold,
+    /// A key in the bottom key bar: clicking it presses that key.
+    Key(KeyCode, KeyModifiers),
     /// OK / Yes (true) or Cancel (false) button of a form / confirmation.
     Button(bool),
     /// "… more" under a commit message: open the full-screen review.
@@ -190,6 +210,13 @@ pub struct App {
     pub view: View,
     pub focus: Focus,
     pub sidebar_visible: bool,
+    /// [3] Commits folded down to its title row (▸), Files / Diff take the height.
+    pub commits_folded: bool,
+    /// Set while drawing: the search field fits in the top bar (else the Commits panel shows it).
+    pub search_in_header: bool,
+    /// [2] Staged folded by hand: (folded, was the staged list empty then). Without it — or once
+    /// the list went from empty to not (or back) — Staged folds by itself exactly when empty.
+    pub staged_fold: Option<(bool, bool)>,
     pub collapsed: HashSet<String>,
     pub side: Vec<SideItem>,
     pub side_sel: usize,
@@ -332,6 +359,9 @@ impl App {
             view: View::Log,
             focus: Focus::Commits,
             sidebar_visible: true,
+            commits_folded: false,
+            search_in_header: true,
+            staged_fold: None,
             collapsed: HashSet::new(),
             side: Vec::new(),
             side_sel: 0,
@@ -441,11 +471,8 @@ impl App {
             self.rows.push(self.layouter.push(c));
         }
         self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
-        self.collapsed.clear();
-        if self.data.refs.iter().filter(|r| r.kind == RefKind::Tag).count() > 15 {
-            self.collapsed.insert("sec:tags".to_string());
-        }
         self.load_extras();
+        self.collapsed = self.default_collapsed();
         self.refresh_status();
         self.rebuild_side();
         if let Some(i) = self.side.iter().position(|s| matches!(s, SideItem::Ref { .. })) {
@@ -716,11 +743,11 @@ impl App {
             }
             return Ok(());
         }
-        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste, ratatui::crossterm::cursor::SetCursorStyle::DefaultUserShape);
         ratatui::restore();
         let status = cmd.status();
         *terminal = ratatui::init();
-        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+        let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste, ratatui::crossterm::cursor::SetCursorStyle::BlinkingBar);
         self.graph_cache = None;
         if let Err(e) = status {
             self.toast(format!("Couldn't start {}: {e}", ed.name));
@@ -912,18 +939,11 @@ impl App {
     pub fn rebuild_side(&mut self) {
         let keep = self.side.get(self.side_sel).map(SideItem::key);
         let data = &self.data;
-        let mut items = vec![SideItem::Changes, SideItem::AllCommits];
-        let mut spacers = 0;
-        let mut gap = |items: &mut Vec<SideItem>| {
-            spacers += 1;
-            items.push(SideItem::Spacer(spacers));
-        };
-        for (key, title, kind) in [("sec:branches", "BRANCHES", RefKind::Local), ("sec:remotes", "REMOTES", RefKind::Remote), ("sec:tags", "TAGS", RefKind::Tag)] {
+        // Fork layout: repo name → Local Changes / All Commits → a line → every section,
+        // always listed (even when empty), with no blank rows between them
+        let mut items = vec![SideItem::Repo, SideItem::Changes, SideItem::AllCommits, SideItem::Rule];
+        for (key, title, kind) in [("sec:branches", "Branches", RefKind::Local), ("sec:remotes", "Remotes", RefKind::Remote), ("sec:tags", "Tags", RefKind::Tag)] {
             let idx: Vec<usize> = (0..data.refs.len()).filter(|&i| data.refs[i].kind == kind).collect();
-            if idx.is_empty() && !(kind == RefKind::Remote && !self.remotes.is_empty()) {
-                continue;
-            }
-            gap(&mut items);
             let closed = self.collapsed.contains(key);
             items.push(SideItem::Header { key: key.into(), title, count: idx.len(), closed });
             if closed {
@@ -963,14 +983,10 @@ impl App {
             }
         }
         for (key, title, n, mk) in [
-            ("sec:stashes", "STASHES", self.stashes.len(), SideItem::Stash as fn(usize) -> SideItem),
-            ("sec:worktrees", "WORKTREES", self.worktrees.len(), SideItem::Worktree as fn(usize) -> SideItem),
-            ("sec:subs", "SUBMODULES", self.submodules.len(), SideItem::Submodule as fn(usize) -> SideItem),
+            ("sec:stashes", "Stashes", self.stashes.len(), SideItem::Stash as fn(usize) -> SideItem),
+            ("sec:worktrees", "Worktrees", self.worktrees.len(), SideItem::Worktree as fn(usize) -> SideItem),
+            ("sec:subs", "Submodules", self.submodules.len(), SideItem::Submodule as fn(usize) -> SideItem),
         ] {
-            if n == 0 {
-                continue;
-            }
-            gap(&mut items);
             let closed = self.collapsed.contains(key);
             items.push(SideItem::Header { key: key.into(), title, count: n, closed });
             if !closed {
@@ -984,6 +1000,52 @@ impl App {
             self.side_sel = i;
         }
         self.side_sel = self.side_sel.min(self.side.len().saturating_sub(1));
+        // never rest on the title / line rows
+        if self.side.get(self.side_sel).is_some_and(SideItem::is_decor)
+            && let Some(i) = self.side.iter().position(|s| !s.is_decor())
+        {
+            self.side_sel = i;
+        }
+    }
+
+    /// Sidebar folding at start: like Fork, tags and each remote are closed (their counts
+    /// show on the row).
+    pub fn default_collapsed(&self) -> HashSet<String> {
+        let mut c: HashSet<String> = self.remotes.iter().map(|(n, _)| format!("remote:{n}")).collect();
+        c.insert("sec:tags".to_string());
+        c
+    }
+
+    /// Something is hidden / zoomed / folded differently from the start: the reset button lights up.
+    pub fn layout_changed(&self) -> bool {
+        !self.sidebar_visible || self.zoom > 0 || self.show_cmd_log || self.commits_folded || self.staged_fold.is_some_and(|(_, e)| e == self.staged_empty()) || self.collapsed != self.default_collapsed()
+    }
+
+    pub fn staged_empty(&self) -> bool {
+        self.status.staged().next().is_none()
+    }
+
+    /// Is [2] Staged folded to its title row right now (by hand, or by itself while empty)?
+    pub fn staged_folded(&self) -> bool {
+        let empty = self.staged_empty();
+        match self.staged_fold {
+            Some((folded, was_empty)) if was_empty == empty => folded,
+            _ => empty,
+        }
+    }
+
+    /// The ▾ / ▸ on the main panel of the screen: fold / unfold [3] Commits or [2] Staged.
+    pub fn toggle_fold(&mut self) {
+        match self.view {
+            View::Log => self.commits_folded = !self.commits_folded,
+            View::Changes => self.staged_fold = Some((!self.staged_folded(), self.staged_empty())),
+        }
+        // the cursor never stays in a folded panel
+        let ps = self.panels();
+        if !ps.contains(&self.focus) {
+            self.focus = ps.iter().copied().find(|p| *p != Focus::Refs).unwrap_or(Focus::Diff);
+            self.note_side();
+        }
     }
 
     fn toggle_side(&mut self, i: usize) {
@@ -1135,7 +1197,8 @@ impl App {
     }
 
     pub fn filtering(&self) -> bool {
-        self.history.is_some() || self.search.as_ref().is_some_and(|s| !s.q.is_empty() && !s.typing)
+        // a message search filters live while typing; a code search (-S) only after Enter
+        self.history.is_some() || self.search.as_ref().is_some_and(|s| !s.q.is_empty() && (!s.typing || s.mode == SearchMode::Text))
     }
 
     fn jump_match(&mut self, dir: isize, include_current: bool) {
@@ -1201,10 +1264,16 @@ impl App {
         match focus {
             Focus::Refs => {
                 let mut i = mv(self.side_sel, self.side.len());
-                // blank separator rows are skipped
-                while matches!(self.side.get(i), Some(SideItem::Spacer(_))) {
-                    let next = (i as isize + d.signum()).clamp(0, self.side.len() as isize - 1) as usize;
+                // title / line rows are skipped; at the very top (the repo name) step down
+                // instead, so Home / PgUp land on Local Changes
+                let mut dir = d.signum();
+                while self.side.get(i).is_some_and(SideItem::is_decor) {
+                    let next = (i as isize + dir).clamp(0, self.side.len() as isize - 1) as usize;
                     if next == i {
+                        if dir < 0 {
+                            dir = 1;
+                            continue;
+                        }
                         i = self.side_sel;
                         break;
                     }
@@ -1319,9 +1388,18 @@ impl App {
             (View::Log, 2) => vec![Focus::Diff],
             (View::Log, 1) => vec![Focus::Files, Focus::Diff],
             (View::Changes, 2) => vec![Focus::CDiff],
-            (View::Changes, 1) => vec![Focus::Staged, Focus::Unstaged, Focus::CDiff],
+            (View::Changes, 1) => {
+                let mut v = vec![Focus::Staged, Focus::Unstaged, Focus::CDiff];
+                if self.staged_folded() {
+                    v.remove(0);
+                }
+                v
+            }
             (View::Log, _) => {
                 let mut v = vec![Focus::Commits, Focus::Files, Focus::Diff];
+                if self.commits_folded {
+                    v.remove(0);
+                }
                 if sb {
                     v.insert(0, Focus::Refs);
                 }
@@ -1329,6 +1407,9 @@ impl App {
             }
             (View::Changes, _) => {
                 let mut v = vec![Focus::Staged, Focus::Unstaged, Focus::CDiff];
+                if self.staged_folded() {
+                    v.remove(0);
+                }
                 if sb {
                     v.insert(0, Focus::Refs);
                 }
@@ -1391,7 +1472,16 @@ impl App {
     }
 
     fn jump_panel(&mut self, n: u8) {
-        if n != 5 && self.zoom > 0 {
+        // a panel that the review zoom shows too is just focused — the zoom stays; only a
+        // panel it hides (the sidebar, [3] Commits, the other screen) leaves the review
+        let ps = self.panels();
+        let shown_here = match n {
+            2 => self.view == View::Changes && ps.iter().any(|p| matches!(p, Focus::Staged | Focus::Unstaged)),
+            4 => self.view == View::Log && ps.contains(&Focus::Files),
+            5 => true,
+            _ => false,
+        };
+        if !shown_here && self.zoom > 0 {
             self.set_zoom(0);
         }
         match n {
@@ -1400,7 +1490,9 @@ impl App {
                 self.focus = Focus::Refs;
             }
             2 => {
-                if self.view == View::Changes && self.focus == Focus::Unstaged {
+                if self.view == View::Changes && self.focus == Focus::Unstaged && self.staged_folded() {
+                    // Staged is folded: stay in Unstaged
+                } else if self.view == View::Changes && self.focus == Focus::Unstaged {
                     self.focus = Focus::Staged;
                 } else if self.view == View::Changes && self.focus == Focus::Staged {
                     self.focus = Focus::Unstaged;
@@ -1411,6 +1503,7 @@ impl App {
             }
             3 => {
                 self.view = View::Log;
+                self.commits_folded = false;
                 self.focus = Focus::Commits;
             }
             4 => {
@@ -1747,10 +1840,13 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let act = match k.code {
             KeyCode::Char('q') => Act::Quit,
+            // `/` searches commits from any panel that doesn't use it itself
+            KeyCode::Char('/') if !ctrl => return self.start_search(),
             KeyCode::Char('?') => Act::Help,
             KeyCode::Char(':') => Act::Palette,
             KeyCode::Char('p') if ctrl => Act::Palette,
             KeyCode::Char('r') if ctrl => Act::RecentRepos,
+            KeyCode::Char('l') if ctrl => Act::ResetLayout,
             KeyCode::Char(c @ '1'..='5') => return self.jump_panel(c as u8 - b'0'),
             KeyCode::Tab | KeyCode::Right => return self.cycle(1),
             KeyCode::BackTab | KeyCode::Left => return self.cycle(-1),
@@ -1852,11 +1948,19 @@ impl App {
     }
 
     fn key_refs(&mut self, k: &KeyEvent) -> bool {
+        if k.code == KeyCode::Char('/') {
+            self.start_search();
+            return true;
+        }
         let Some(it) = self.side.get(self.side_sel).cloned() else { return false };
         let code = k.code;
         let act = match (&it, code) {
-            (SideItem::Changes, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewChanges,
-            (SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => Act::ViewLog,
+            // from the sidebar these only switch the screen; the cursor stays in the sidebar
+            (SideItem::Changes | SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.exec(if matches!(it, SideItem::Changes) { Act::ViewChanges } else { Act::ViewLog });
+                self.focus = Focus::Refs;
+                return true;
+            }
             (SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. }, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.toggle_side(self.side_sel);
                 return true;
@@ -1949,9 +2053,20 @@ impl App {
         true
     }
 
+    /// Open the search box of the graph (from any panel: `/`, the sidebar row, a click).
+    pub fn start_search(&mut self) {
+        self.view = View::Log;
+        self.commits_folded = false; // the results are shown there
+        if self.zoom > 0 {
+            self.set_zoom(0);
+        }
+        self.focus = Focus::Commits;
+        self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+    }
+
     fn key_commits(&mut self, k: &KeyEvent) -> bool {
         if k.code == KeyCode::Char('/') {
-            self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+            self.start_search();
             return true;
         }
         let Some(c) = self.data.commits.get(self.sel).cloned() else { return false };
@@ -1990,7 +2105,7 @@ impl App {
                 return true;
             }
             KeyCode::Char('/') => {
-                self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+                self.start_search();
                 return true;
             }
             KeyCode::Char('n') if self.filtering() => {
@@ -2323,8 +2438,29 @@ impl App {
                     return;
                 }
                 let right = btn == MouseButton::Right;
+                // a click outside the search box ends typing there (like Enter: the query stays
+                // as a filter, an empty box closes) — keys go back to the panels
+                if hit != Some(Hit::SearchBox) && self.search.as_ref().is_some_and(|s| s.typing) {
+                    self.finish_search();
+                }
                 match hit {
                     Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
+                    Some(Hit::Key(code, mods)) => {
+                        self.on_key(KeyEvent::new(code, mods));
+                    }
+                    // clicking the box again edits the current query instead of starting over
+                    Some(Hit::SearchBox) => match &mut self.search {
+                        Some(s) => {
+                            s.typing = true;
+                            self.view = View::Log;
+                            self.focus = Focus::Commits;
+                        }
+                        None => self.start_search(),
+                    },
+                    Some(Hit::ToggleSidebar) => self.exec(Act::ToggleSidebar),
+                    Some(Hit::HideCmdLog) => self.exec(Act::ToggleCmdLog),
+                    Some(Hit::ResetLayout) => self.exec(Act::ResetLayout),
+                    Some(Hit::Fold) => self.exec(Act::Fold),
                     Some(Hit::CommitInfo) => {
                         if let Some(id) = self.detail_commit().map(|c| c.id) {
                             self.exec(Act::CommitInfo(id));
@@ -2339,7 +2475,7 @@ impl App {
                     }
                     Some(Hit::Side(i)) => {
                         self.focus = Focus::Refs;
-                        if matches!(self.side.get(i), Some(SideItem::Spacer(_))) {
+                        if self.side.get(i).is_some_and(SideItem::is_decor) {
                             return;
                         }
                         if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. })) && !right {
