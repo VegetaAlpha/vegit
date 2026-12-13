@@ -317,6 +317,8 @@ pub struct App {
     pub job_args: HashMap<u64, Vec<String>>,
     /// When the current busy job started (a long wait may be a browser sign-in).
     pub busy_since: Option<Instant>,
+    /// The sidebar folds as last saved for this repo (written again only when they change).
+    pub saved_folds: Option<HashSet<String>>,
     /// No repository open (vegit started outside one): the start screen (clone / recent repos).
     pub start: bool,
     pub start_sel: usize,
@@ -465,6 +467,7 @@ impl App {
             auth_retry: false,
             job_args: HashMap::new(),
             busy_since: None,
+            saved_folds: None,
             start: false,
             start_sel: 0,
             cloning: None,
@@ -522,7 +525,14 @@ impl App {
         }
         self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
         self.load_extras();
+        // the sidebar opens the way it was left in this repo
         self.collapsed = self.default_collapsed();
+        let (open, closed) = sys::sidebar_folds(&self.data.workdir);
+        self.collapsed.extend(closed);
+        for k in &open {
+            self.collapsed.remove(k);
+        }
+        self.saved_folds = Some(self.collapsed.clone());
         self.refresh_status();
         self.rebuild_side();
         if let Some(i) = self.side.iter().position(|s| matches!(s, SideItem::Ref { .. })) {
@@ -1063,6 +1073,42 @@ impl App {
         {
             self.side_sel = i;
         }
+        self.remember_folds();
+    }
+
+    /// Save the sidebar folds of this repo when they changed: only what differs from the
+    /// defaults, and only groups that still exist (a deleted branch folder is forgotten).
+    fn remember_folds(&mut self) {
+        if self.start || self.saved_folds.as_ref() == Some(&self.collapsed) {
+            return;
+        }
+        let def = self.default_collapsed();
+        let mut open: Vec<String> = def.difference(&self.collapsed).filter(|k| self.fold_alive(k)).cloned().collect();
+        let mut closed: Vec<String> = self.collapsed.difference(&def).filter(|k| self.fold_alive(k)).cloned().collect();
+        open.sort();
+        closed.sort();
+        sys::save_sidebar_folds(&self.data.workdir, &open, &closed);
+        self.saved_folds = Some(self.collapsed.clone());
+    }
+
+    /// The group a fold key names is still there: a section, a remote, a folder of refs.
+    fn fold_alive(&self, key: &str) -> bool {
+        if key.starts_with("sec:") {
+            return true;
+        }
+        if let Some(r) = key.strip_prefix("remote:") {
+            return self.remotes.iter().any(|(n, _)| n == r) || self.data.refs.iter().any(|x| x.kind == RefKind::Remote && x.name.starts_with(&format!("{r}/")));
+        }
+        // dir:sec:branches:feature / dir:sec:remotes:origin/feature / dir:sec:tags:v1
+        let Some((sec, p)) = key.strip_prefix("dir:sec:").and_then(|r| r.split_once(':')) else { return false };
+        let kind = match sec {
+            "branches" => RefKind::Local,
+            "remotes" => RefKind::Remote,
+            "tags" => RefKind::Tag,
+            _ => return false,
+        };
+        let p = format!("{p}/");
+        self.data.refs.iter().any(|x| x.kind == kind && x.name.starts_with(&p))
     }
 
     /// `-` in the sidebar: close the open group the cursor is on, or the group the row is in
@@ -1113,7 +1159,8 @@ impl App {
 
     /// Something is hidden / zoomed / folded differently from the start: the reset button lights up.
     pub fn layout_changed(&self) -> bool {
-        !self.sidebar_visible || self.zoom > 0 || self.show_cmd_log || self.commits_folded || self.staged_fold.is_some_and(|(_, e)| e == self.staged_empty()) || self.collapsed != self.default_collapsed()
+        // (the sidebar's open / closed groups are remembered per repo: not "layout")
+        !self.sidebar_visible || self.zoom > 0 || self.show_cmd_log || self.commits_folded || self.staged_fold.is_some_and(|(_, e)| e == self.staged_empty())
     }
 
     pub fn staged_empty(&self) -> bool {
