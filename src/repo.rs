@@ -200,8 +200,36 @@ pub fn open(path: &Path) -> Result<RepoData> {
     let head_branch = repo.head_name().ok().flatten().map(|n| n.shorten().to_string());
     let head_id = repo.head_id().ok().map(|id| id.detach());
     let git_dir = std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
-    let upstreams = read_upstreams(&workdir);
+    let upstreams = upstreams_gix(&repo, &refs).unwrap_or_else(|| read_upstreams(&workdir));
     Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, loading: true, ..Default::default() })
+}
+
+/// Upstream of each local branch from the config (`branch.<b>.remote` / `.merge` mapped through
+/// the remote's fetch refspec — what `%(upstream:short)` prints), without a git process.
+/// `None` when gix cannot tell; then [`read_upstreams`] asks git.
+fn upstreams_gix(repo: &gix::Repository, refs: &[RefInfo]) -> Option<HashMap<String, Upstream>> {
+    use gix::remote::Direction::Fetch;
+    let mut m = HashMap::new();
+    for r in refs.iter().filter(|r| r.kind == RefKind::Local) {
+        let full: gix::refs::FullName = format!("refs/heads/{}", r.name).try_into().ok()?;
+        let Some(remote) = repo.branch_remote_name(r.name.as_str(), Fetch) else { continue };
+        let remote = match remote {
+            gix::remote::Name::Symbol(s) => s.to_string(),
+            // a URL as the remote: rare, let git describe it
+            gix::remote::Name::Url(_) => return None,
+        };
+        let merge = match repo.branch_remote_ref_name(full.as_ref(), Fetch) {
+            Some(Ok(n)) => n.as_bstr().to_string(),
+            Some(Err(_)) => return None,
+            None => continue,
+        };
+        let short = match repo.branch_remote_tracking_ref_name(full.as_ref(), Fetch) {
+            Some(Ok(n)) => n.as_ref().shorten().to_string(),
+            Some(Err(_)) | None => return None,
+        };
+        m.insert(r.name.clone(), Upstream { short, remote, merge });
+    }
+    Some(m)
 }
 
 fn read_upstreams(workdir: &Path) -> HashMap<String, Upstream> {
@@ -220,6 +248,32 @@ fn read_upstreams(workdir: &Path) -> HashMap<String, Upstream> {
         }
     }
     m
+}
+
+/// `git rev-list --parents` output: commit → parents.
+fn parse_parents(s: &str) -> HashMap<ObjectId, Vec<ObjectId>> {
+    s.lines()
+        .filter_map(|l| {
+            let mut ids = l.split_whitespace().filter_map(|h| ObjectId::from_hex(h.as_bytes()).ok());
+            Some((ids.next()?, ids.collect()))
+        })
+        .collect()
+}
+
+/// Commits reachable from `tip` inside `graph`. With `graph` = every local commit that no remote
+/// has, that is exactly `git rev-list --count tip --not --remotes`: an ancestor outside it is on
+/// a remote, and so is everything behind it.
+fn count_from(graph: &HashMap<ObjectId, Vec<ObjectId>>, tip: ObjectId) -> usize {
+    let mut seen = HashSet::new();
+    let mut todo = vec![tip];
+    while let Some(id) = todo.pop() {
+        if let Some(parents) = graph.get(&id)
+            && seen.insert(id)
+        {
+            todo.extend(parents.iter().copied());
+        }
+    }
+    seen.len()
 }
 
 /// `%(upstream:track,nobracket)`: "ahead 2, behind 1", "ahead 2", "behind 1", "" (even),
@@ -253,8 +307,8 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
         data.refs.iter().filter(|r| r.kind == RefKind::Local && data.upstreams.contains_key(&r.name)).map(|r| r.name.clone()).collect();
     // branches never pushed (no upstream) — only worth telling when there is a remote at all
     let has_remote = data.refs.iter().any(|r| r.kind == RefKind::Remote);
-    let new_branches: Vec<String> = if has_remote {
-        data.refs.iter().filter(|r| r.kind == RefKind::Local && !data.upstreams.contains_key(&r.name)).map(|r| r.name.clone()).collect()
+    let new_branches: Vec<(String, ObjectId)> = if has_remote {
+        data.refs.iter().filter(|r| r.kind == RefKind::Local && !data.upstreams.contains_key(&r.name)).map(|r| (r.name.clone(), r.target)).collect()
     } else {
         vec![]
     };
@@ -282,17 +336,20 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
                     }
                 }
             }
-            // commits of a never-pushed branch that no remote has yet
+            // commits of a never-pushed branch that no remote has yet: one git for all of them
+            // (every local commit no remote has, with its parents), then counted per branch here
             let mut u = HashMap::new();
-            for b in new_branches {
-                if let Ok(out) = Command::new("git")
+            if !new_branches.is_empty()
+                && let Ok(out) = Command::new("git")
                     .current_dir(&ab_dir)
-                    .args(["rev-list", "--count", &format!("refs/heads/{b}"), "--not", "--remotes"])
+                    .args(["rev-list", "--parents", "--branches", "--not", "--remotes"])
                     .stdin(std::process::Stdio::null())
                     .output()
-                    && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
-                {
-                    u.insert(b, n);
+                    && out.status.success()
+            {
+                let graph = parse_parents(&String::from_utf8_lossy(&out.stdout));
+                for (b, tip) in new_branches {
+                    u.insert(b, count_from(&graph, tip));
                 }
             }
             let _ = ab_tx.send(LoadMsg::AheadBehind(m, u));
@@ -448,6 +505,32 @@ mod tests {
         assert_eq!(parse_track("behind 4"), Some((0, 4)));
         assert_eq!(parse_track(""), Some((0, 0)));
         assert_eq!(parse_track("gone"), None);
+    }
+
+    /// `VEGIT_CMP_REPO=/opt/homebrew cargo test -- --ignored upstreams_match_git`: gix vs git.
+    #[test]
+    #[ignore]
+    fn upstreams_match_git() {
+        let dir = std::path::PathBuf::from(std::env::var("VEGIT_CMP_REPO").unwrap_or_else(|_| ".".into()));
+        let data = super::open(&dir).unwrap();
+        let repo = gix::open(&dir).unwrap();
+        let mine = super::upstreams_gix(&repo, &data.refs).expect("gix gave up");
+        let git = super::read_upstreams(&data.workdir);
+        assert_eq!(mine, git);
+        eprintln!("{} upstreams identical", git.len());
+    }
+
+    #[test]
+    fn counts_unpushed_commits_per_branch() {
+        use super::{count_from, parse_parents};
+        let h = |n: u8| format!("{n:040x}");
+        // local-only commits: 3 -> 2 -> (1 is on the remote); 5 -> 4 -> 2 (shares 2 with branch a)
+        let out = format!("{} {}\n{} {}\n{} {}\n{} {}\n", h(3), h(2), h(2), h(1), h(5), h(4), h(4), h(2));
+        let g = parse_parents(&out);
+        let id = |n: u8| gix::ObjectId::from_hex(h(n).as_bytes()).unwrap();
+        assert_eq!(count_from(&g, id(3)), 2);
+        assert_eq!(count_from(&g, id(5)), 3);
+        assert_eq!(count_from(&g, id(1)), 0); // pushed: not in the graph
     }
 
     use super::natural_cmp;

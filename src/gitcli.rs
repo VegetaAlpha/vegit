@@ -44,6 +44,18 @@ pub fn show_file(workdir: &Path, rev: &ObjectId, path: &str) -> Result<Option<Ve
     Ok(Some(text.lines().map(|l| l.trim_end_matches('\r').replace('\t', "    ")).collect()))
 }
 
+/// The message body of a commit (`git log -1 --format=%b`, trimmed), read with gix: it is asked
+/// for on every move in the commit list, and a git process per move adds up on Windows.
+pub fn commit_body(workdir: &Path, id: &ObjectId) -> String {
+    let from_gix = || -> Option<String> {
+        let repo = gix::open(workdir).ok()?;
+        let commit = repo.find_commit(*id).ok()?;
+        let msg = commit.message().ok()?;
+        Some(msg.body.map(|b| b.to_str_lossy().trim().to_string()).unwrap_or_default())
+    };
+    from_gix().unwrap_or_else(|| git(workdir, &["log", "-1", "--format=%b", &id.to_string()]).map(|s| s.trim().to_string()).unwrap_or_default())
+}
+
 /// Commit ids printed by `git log <args> --format=%H`.
 pub fn log_ids(workdir: &Path, args: &[&str]) -> Result<HashSet<ObjectId>> {
     let mut a = vec!["log", "--format=%H"];
@@ -323,10 +335,24 @@ pub fn parse_submodules(s: &str) -> Vec<Submodule> {
         .collect()
 }
 
-/// URL of a remote (`origin` by default).
-
 #[cfg(test)]
 mod tests {
+    /// `VEGIT_CMP_REPO=/opt/homebrew cargo test -- --ignored body_matches_git`: gix bodies vs git.
+    #[test]
+    #[ignore]
+    fn body_matches_git() {
+        let repo = std::path::PathBuf::from(std::env::var("VEGIT_CMP_REPO").unwrap_or_else(|_| ".".into()));
+        let ids = super::git(&repo, &["log", "--all", "--format=%H", "-n", "3000"]).unwrap();
+        let mut n = 0;
+        for h in ids.lines() {
+            let id = gix::ObjectId::from_hex(h.as_bytes()).unwrap();
+            let want = super::git(&repo, &["log", "-1", "--format=%b", h]).unwrap().trim().to_string();
+            assert_eq!(super::commit_body(&repo, &id), want, "commit {h}");
+            n += 1;
+        }
+        eprintln!("{n} commit bodies identical");
+    }
+
     #[test]
     fn parses_stash_worktree_submodule() {
         let a = "a".repeat(40);

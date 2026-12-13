@@ -922,7 +922,7 @@ impl App {
         if let Some(b) = self.bodies.get(&c.id) {
             return b.clone();
         }
-        let b: Rc<str> = git::ok(&self.data.workdir, &["log", "-1", "--format=%b", &c.id.to_string()]).map(|s| s.trim().to_string()).unwrap_or_default().into();
+        let b: Rc<str> = gitcli::commit_body(&self.data.workdir, &c.id).into();
         if self.bodies.len() > 500 {
             self.bodies.clear();
         }
