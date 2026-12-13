@@ -151,6 +151,8 @@ pub enum Act {
     /// Full details and message of a commit
     CommitInfo(ObjectId),
     RecentRepos,
+    /// The clone form (URL prefilled).
+    CloneForm(String),
     OpenRepo(std::path::PathBuf),
     WorktreeForm,
     WorktreeOpen(std::path::PathBuf),
@@ -463,6 +465,7 @@ pub enum FormKind {
     RemoteEdit { old: String },
     /// Message for an interactive-rebase line.
     IRebaseReword { index: usize },
+    Clone,
 }
 
 #[derive(Clone, Debug)]
@@ -560,7 +563,8 @@ pub enum SignIn {
     /// The GitHub CLI is signed in: answer with its account and token.
     Gh { login: String, token: String },
     /// Point the remote at its SSH address (the SSH key signs in), then run the command again.
-    Ssh { remote: String, url: String },
+    /// No remote: the repo being cloned — clone from its SSH address instead.
+    Ssh { remote: Option<String>, url: String },
     /// Paste a token (or a password, where the host takes one): the user name box is filled in.
     /// `page`: open the page that makes a token first.
     Token { page: Option<String>, user: String, what: &'static str },
@@ -570,7 +574,8 @@ impl SignIn {
     pub fn label(&self) -> String {
         match self {
             SignIn::Gh { login, .. } => format!("Use your GitHub CLI sign-in ({login}) — nothing to type"),
-            SignIn::Ssh { remote, .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
+            SignIn::Ssh { remote: Some(remote), .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
+            SignIn::Ssh { remote: None, .. } => "Clone with the SSH address instead — your SSH key signs in".into(),
             SignIn::Token { page: None, what, .. } => format!("Paste a {what} — user name filled in"),
             SignIn::Token { page: Some(_), .. } => "Make a new token in the browser, then paste it".into(),
         }

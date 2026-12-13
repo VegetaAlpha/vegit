@@ -315,12 +315,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ui2::draw_cmd_log(f, app, Rect { y: body.bottom() - h, height: h, ..body });
         body.height -= h;
     }
-    if !app.panels().contains(&app.focus) {
-        app.focus = *app.panels().last().unwrap_or(&Focus::Diff);
-    }
-    match app.view {
-        View::Log => draw_log_view(f, app, body),
-        View::Changes => ui2::draw_changes(f, app, body),
+    if app.start {
+        ui2::draw_start(f, app, body);
+    } else {
+        if !app.panels().contains(&app.focus) {
+            app.focus = *app.panels().last().unwrap_or(&Focus::Diff);
+        }
+        match app.view {
+            View::Log => draw_log_view(f, app, body),
+            View::Changes => ui2::draw_changes(f, app, body),
+        }
     }
     if app.blame.is_some() {
         draw_blame(f, app, area);
@@ -440,6 +444,12 @@ fn draw_search_field(f: &mut Frame, app: &mut App, r: Rect) {
 
 pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     f.buffer_mut().set_style(r, Style::default().bg(BAR_BG));
+    if app.start {
+        let v = concat!(" ", env!("CARGO_PKG_VERSION"), " ");
+        let x = put(f, r.x, r.y, r.width, &[(" vegit ", bold(BRIGHT)), (v, st(FAINT))]);
+        put(f, x + 1, r.y, r.width.saturating_sub(x + 1), &[("no repository open", st(DIM))]);
+        return;
+    }
     // long paths are shortened from the left so the branch and badges stay visible
     let full = home_path(&app.data.workdir);
     let budget = (r.width as usize / 3).max(16);
@@ -602,6 +612,9 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
     }
     if app.blame.is_some() {
         return h(&[("↑↓", "scroll"), ("Esc", "close")]);
+    }
+    if app.start {
+        return h(&[("↑↓", "select"), ("Enter", "open"), ("c", "clone a repository"), ("q", "quit")]);
     }
     if app.search.as_ref().is_some_and(|s| s.typing) {
         return h(&[("Enter", "search"), ("Tab", "message ↔ code content"), ("Esc", "cancel")]);

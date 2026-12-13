@@ -5,6 +5,7 @@ mod app;
 mod askpass;
 mod auth;
 mod changes;
+mod clone;
 mod diff;
 mod filetree;
 mod forge;
@@ -51,15 +52,45 @@ struct Args {
     html: Option<PathBuf>,
     /// `--ansi`: with `--snapshot`, print the frame with colours (`cat` it in a real terminal).
     ansi: bool,
+    /// `vegit clone URL [FOLDER]`: clone, then open the repo.
+    clone: Option<(String, Option<PathBuf>)>,
+}
+
+/// The repository at `path`, or — when `path` is a folder that isn't one — nothing: vegit then
+/// opens its start screen (clone / recent repos).
+fn open_or_start(path: &std::path::Path, open: impl FnOnce(&std::path::Path) -> Result<repo::RepoData>) -> Result<repo::RepoData> {
+    match open(path) {
+        Ok(d) => Ok(d),
+        Err(_) if path.is_dir() => Ok(repo::RepoData { workdir: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()), ..Default::default() }),
+        Err(e) => Err(e),
+    }
+}
+
+/// `vegit clone URL [FOLDER]`: start the clone (into FOLDER, or a folder named after the repo).
+fn begin_clone(app: &mut app::App, args: &Args) {
+    let Some((url, dir)) = &args.clone else { return };
+    let dest = match dir {
+        Some(d) => std::env::current_dir().map(|c| c.join(d)).unwrap_or_else(|_| d.clone()),
+        None => app.data.workdir.join(clone::repo_name(url).unwrap_or_else(|| "repo".into())),
+    };
+    if clone::free(&dest) {
+        app.start_clone(url, dest);
+    } else {
+        app.clone_form(url);
+        app.toast(format!("{} already exists and isn't empty — pick another folder", ui::home_path(&dest)));
+    }
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { path: PathBuf::from("."), limit: DEFAULT_LIMIT, snapshot: None, graph_png: None, keys: String::new(), html: None, ansi: false };
+    let mut a = Args { path: PathBuf::from("."), limit: DEFAULT_LIMIT, snapshot: None, graph_png: None, keys: String::new(), html: None, ansi: false, clone: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("vegit {} — git TUI\n\nUSAGE: vegit [PATH] [--limit N]   (N = commits per page, default 3000)", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "vegit {} — git TUI\n\nUSAGE: vegit [PATH] [--limit N]   (N = commits per page, default 3000)\n       vegit clone URL [FOLDER]  (clone, then open it)\n\nOutside a repository vegit opens its start screen: clone a repo or pick a recent one.",
+                    env!("CARGO_PKG_VERSION")
+                );
                 std::process::exit(0);
             }
             "-V" | "--version" => {
@@ -77,6 +108,11 @@ fn parse_args() -> Result<Args> {
             "--keys" => a.keys = it.next().context("--keys needs a string")?,
             "--graph-png" => a.graph_png = Some(it.next().context("--graph-png needs a file")?.into()),
             s if s.starts_with('-') => bail!("unknown option {s}"),
+            "clone" if a.clone.is_none() => {
+                let url = it.next().context("vegit clone needs a URL")?;
+                let dir = it.next().filter(|d| !d.starts_with('-')).map(PathBuf::from);
+                a.clone = Some((url, dir));
+            }
             s => a.path = PathBuf::from(s),
         }
     }
@@ -120,11 +156,12 @@ fn main() -> Result<()> {
         // a <Wait> stops at one, the next keys answer it
         let asks = std::env::var_os("VEGIT_SNAPSHOT_ASKPASS").and_then(|_| askpass::serve());
         git::init_env(asks.as_ref().map(|(a, _)| a.clone()));
-        let data = repo::load(&args.path, args.limit)?;
+        let data = if args.clone.is_some() { open_or_start(&args.path, |_| bail!("cloning"))? } else { open_or_start(&args.path, |p| repo::load(p, args.limit))? };
         let mut app = app::App::new(data, Picker::halfblocks(), None);
         if let Some((_, rx)) = asks {
             app.ask_rx = Some(rx);
         }
+        begin_clone(&mut app, &args);
         app.limit = args.limit;
         // --html screenshots show the graph image, like iTerm2 / kitty
         app.text_graph = args.html.is_none();
@@ -166,9 +203,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // `vegit clone URL`: start with no repository, the clone opens it
+    let data = if args.clone.is_some() { open_or_start(&args.path, |_| bail!("cloning"))? } else { open_or_start(&args.path, repo::open)? };
+    let start = data.git_dir.as_os_str().is_empty();
     // refs first (fast), history streams in the background
-    let data = repo::open(&args.path)?;
-    let loader = repo::spawn_history(&data, args.limit, true);
+    let loader = (!start).then(|| repo::spawn_history(&data, args.limit, true));
     let mut terminal = ratatui::init();
     // the terminal's own cursor (shown only in the search field) blinks as a thin bar
     execute!(std::io::stdout(), EnableMouseCapture, SetCursorStyle::BlinkingBar)?;
@@ -182,9 +221,10 @@ fn main() -> Result<()> {
         lc_terminal: lc_terminal.as_deref(),
     };
     picker.set_protocol_type(termimg::choose(&detected));
-    let mut app = app::App::new(data, picker, Some(loader));
+    let mut app = app::App::new(data, picker, loader);
     app.limit = args.limit;
     app.start_services();
+    begin_clone(&mut app, &args);
     let result = app.run(&mut terminal);
     let _ = execute!(std::io::stdout(), DisableMouseCapture, SetCursorStyle::DefaultUserShape);
     ratatui::restore();

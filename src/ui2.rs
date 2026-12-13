@@ -923,3 +923,54 @@ pub fn draw_palette(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let _ = View::Log;
 }
+
+// ------------------------------------------------------------------ start screen (no repository)
+
+pub fn draw_start(f: &mut Frame, app: &mut App, body: Rect) {
+    let items = app.start_items();
+    let w = body.width.saturating_sub(4).min(84);
+    let rows = items.len() as u16 + if items.len() > 1 { 3 } else { 4 };
+    let h = (rows + 4).min(body.height);
+    let area = Rect { x: body.x + (body.width - w) / 2, y: body.y + body.height.saturating_sub(h) / 3, width: w, height: h };
+    let inner = panel_box(f, area, "Open a repository");
+    let mut y = inner.y + 1;
+    for (i, it) in items.iter().enumerate() {
+        if y >= inner.bottom() {
+            break;
+        }
+        if i == 1 {
+            put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(&"─".repeat(inner.width.saturating_sub(2) as usize), st(BORDER))]);
+            put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("Recent", bold(BRIGHT))]);
+            y += 2;
+        }
+        let row = Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 };
+        match it {
+            None => {
+                put(f, row.x + 2, y, row.width.saturating_sub(2), &[("+ ", st(GREEN)), ("Clone a repository…", bold(FG))]);
+            }
+            Some(p) => {
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let path = crate::ui::home_path(p);
+                put(f, row.x + 4, y, row.width.saturating_sub(4), &[(&format!("{name:<22} "), st(FG)), (&path, st(DIM))]);
+            }
+        }
+        if i == app.start_sel {
+            f.buffer_mut().set_style(row, Style::default().bg(rgb(SEL)));
+        }
+        app.hits.push((row, Hit::Start(i)));
+        y += 1;
+    }
+    if items.len() == 1 && y + 1 < inner.bottom() {
+        put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("No recent repos yet — or start vegit inside one: vegit ~/path/to/repo", st(FAINT))]);
+    }
+}
+
+/// A plain rounded box with a title (not a focusable panel).
+fn panel_box(f: &mut Frame, area: Rect, title: &str) -> Rect {
+    use ratatui::widgets::{Block, BorderType, Borders, Clear};
+    f.render_widget(Clear, area);
+    let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(st(BORDER)).title(ratatui::text::Span::styled(format!(" {title} "), bold(BRIGHT)));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    inner
+}

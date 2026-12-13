@@ -108,6 +108,8 @@ impl SideItem {
 pub enum Hit {
     Panel(Focus),
     Side(usize),
+    /// A row of the start screen (no repository open).
+    Start(usize),
     Commit(usize),
     File(usize),
     CItem(Side, usize),
@@ -312,6 +314,13 @@ pub struct App {
     pub job_args: HashMap<u64, Vec<String>>,
     /// When the current busy job started (a long wait may be a browser sign-in).
     pub busy_since: Option<Instant>,
+    /// No repository open (vegit started outside one): the start screen (clone / recent repos).
+    pub start: bool,
+    pub start_sel: usize,
+    /// The URL being cloned (sign-in offers its SSH address).
+    pub cloning: Option<String>,
+    /// Picked "clone with the SSH address": the failed clone runs again with it.
+    pub clone_url_swap: Option<String>,
 
     // ---- repo extras
     pub stashes: Vec<StashInfo>,
@@ -453,6 +462,10 @@ impl App {
             auth_retry: false,
             job_args: HashMap::new(),
             busy_since: None,
+            start: false,
+            start_sel: 0,
+            cloning: None,
+            clone_url_swap: None,
             stashes: Vec::new(),
             worktrees: Vec::new(),
             submodules: Vec::new(),
@@ -491,7 +504,11 @@ impl App {
             info_vis: 20,
             jump_pending: false,
         };
-        app.init_repo_state();
+        // no repository: the start screen, nothing to read
+        app.start = app.data.git_dir.as_os_str().is_empty();
+        if !app.start {
+            app.init_repo_state();
+        }
         app
     }
 
@@ -539,6 +556,9 @@ impl App {
             None => None,
         };
         git::init_env(addr);
+        if self.start {
+            return;
+        }
         crate::highlight::warm_up();
         self.watch();
         self.load_prs();
@@ -586,6 +606,7 @@ impl App {
 
     /// Switch the app to another repository (worktree, submodule, recent repo).
     pub fn reset_with(&mut self, data: RepoData) {
+        self.start = false;
         self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all));
         self.data = data;
         self.rows.clear();
@@ -1870,6 +1891,9 @@ impl App {
         if !self.popups.is_empty() {
             return self.popup_key(k);
         }
+        if self.start {
+            return self.key_start(k);
+        }
         let page = self.page.max(1) as isize;
         if let Some(b) = &mut self.blame {
             let n = b.lines.len();
@@ -2569,6 +2593,10 @@ impl App {
                     self.finish_search();
                 }
                 match hit {
+                    Some(Hit::Start(i)) => {
+                        self.start_sel = i;
+                        self.start_open();
+                    }
                     Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
                     Some(Hit::Key(code, mods)) => {
                         self.on_key(KeyEvent::new(code, mods));
