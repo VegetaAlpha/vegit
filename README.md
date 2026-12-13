@@ -13,7 +13,8 @@ macOS, Windows and Linux.
   Terminal), unified / split diffs with changed-word highlight and syntax colours,
   search by message or content, compare, blame, file history.
 - **Changes** — staged and unstaged files as folder trees; stage a file, a folder, a
-  hunk or single lines; commit, amend, discard.
+  hunk or single lines; commit, amend, discard; **absorb** (`F`) moves each staged fix
+  into the commit of the branch that wrote those lines.
 
   ![Changes: stage single lines](images/changes.png)
 

@@ -256,6 +256,7 @@ impl App {
             Act::Drop(id) => self.do_drop(id),
             Act::MoveCommit(id, d) => self.do_move(id, d),
             Act::AmendInto(id) => self.do_amend_into(id),
+            Act::Absorb => self.do_absorb(),
             Act::CherryPick(ids) => self.cherry_pick(ids),
             Act::Revert(ids) => self.revert(ids),
             Act::ResetForm(id) => {
@@ -1246,6 +1247,9 @@ impl App {
             out.push(Row::Header("Changes".into()));
             add(&mut out, "commit ", "c", "Type a message, Enter to commit");
             add(&mut out, "stage all", "a", "Stage everything");
+            if self.status.staged().next().is_some() {
+                add(&mut out, "absorb", "F", "Move each staged fix into the commit that wrote those lines");
+            }
             add(&mut out, "stash push ", "s", "Put everything aside");
         }
         out
@@ -1299,6 +1303,7 @@ impl App {
             Cmd::new("commit", "c", "Commit staged changes — type a message, or Enter for the commit dialog", |_, t| if t.is_empty() { Act::CommitForm(false) } else { Act::QuickCommit(t.into()) })
                 .text(true, "<message>  (optional — empty opens the commit dialog)"),
             Cmd::act("amend", "A", "Amend the last commit", Act::CommitForm(true)),
+            Cmd::act("absorb", "F", "Move each staged fix into the commit of this branch that wrote those lines", Act::Absorb),
             Cmd::new("stage", "Space", "Stage a file, or everything", |a, _| if a[0] == "all" { Act::StageAll } else { Act::Stage(vec![a[0].clone()]) }).choice(false, all_stage),
             Cmd::new("unstage", "Space", "Unstage a file, or everything", |a, _| if a[0] == "all" { Act::UnstageAll } else { Act::Unstage(vec![a[0].clone()]) }).choice(false, all_unstage),
             Cmd::new("discard", "d", "Throw away unstaged changes of a file", |a, _| confirm("Discard changes?", vec![format!("Unstaged changes in {} will be deleted permanently.", a[0])], "Discard", true, Act::Discard(vec![a[0].clone()])))
@@ -1698,6 +1703,11 @@ impl App {
         }
         let Some(it) = self.cur_item(side) else { return };
         let paths = it.paths(&self.status);
+        let absorb = if self.status.staged().next().is_some() {
+            item("F", "Absorb staged fixes into the commits that wrote those lines", Act::Absorb)
+        } else {
+            disabled("F", "Absorb staged fixes into the commits that wrote those lines", "Nothing staged")
+        };
         let m = match it {
             CItem::Dir { path, closed, files, .. } => {
                 let (st, _) = crate::changes::dir_status(&self.status, &path, &files, side);
@@ -1709,6 +1719,7 @@ impl App {
                     items.push(danger("d", "Discard whole folder…", confirm("Discard folder?", vec![format!("All unstaged changes in {path}/ ({} files) will be deleted permanently.", files.len())], "Discard", true, Act::Discard(paths.clone()))));
                 }
                 items.push(item("s", "Stash this folder only", Act::StashFiles(paths.clone())));
+                items.push(absorb.clone());
                 items.push(if st == '?' { item("i", "Add folder to .gitignore", Act::Ignore(format!("{path}/"))) } else { disabled("i", "Add folder to .gitignore", "Only for untracked folders") });
                 items.push(SEP);
                 items.push(item("`", "Toggle view: tree / flat list", Act::ToggleChangesTree));
@@ -1735,6 +1746,7 @@ impl App {
                         items.push(danger("d", "Discard changes…", confirm("Discard changes?", vec![format!("Unstaged changes in {} will be deleted permanently.", e.path)], "Discard", true, Act::Discard(paths.clone()))));
                     }
                     items.push(item("s", "Stash this file only", Act::StashFiles(paths.clone())));
+                    items.push(absorb.clone());
                     items.push(if e.untracked { item("i", "Add to .gitignore", Act::Ignore(e.path.clone())) } else { disabled("i", "Add to .gitignore", "Only for untracked files") });
                     items.push(SEP);
                     items.push(item("`", "Toggle view: tree / flat list", Act::ToggleChangesTree));
@@ -2003,6 +2015,7 @@ pub fn help() -> Info {
         k("d / D", "discard / discard options"),
         k("i", "add to .gitignore"),
         k("c / A", "commit / amend"),
+        k("F", "absorb: move each staged fix into the commit of this branch that wrote those lines"),
         k("e", "open in your editor (VS Code, Zed, … or $EDITOR)"),
         vec![],
         t("DIFF IN CHANGES"),

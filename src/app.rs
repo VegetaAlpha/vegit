@@ -2327,6 +2327,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_stage(side),
             KeyCode::Char('a') => self.exec(if side.staged() { Act::UnstageAll } else { Act::StageAll }),
             KeyCode::Char('v') => self.exec(Act::ChangesRange),
+            KeyCode::Char('F') => self.exec(Act::Absorb),
             KeyCode::Esc if self.range_f.is_some() => self.range_f = None,
             KeyCode::Char('d') if !side.staged() => {
                 let paths = self.range_paths(side);
