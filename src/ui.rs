@@ -949,6 +949,22 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
         }
         app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::Side(i)));
     }
+    // sticky header: scrolled deep into a long group (hundreds of tags), its title row is out of
+    // view — pin it on the first row, with a − at the end; a click on it closes the group (for
+    // mouse users; the key is `-`)
+    let first = app.side_off;
+    if list_h > 1
+        && let Some(h) = (0..=first.min(app.side.len().saturating_sub(1))).rev().find(|&j| matches!(app.side[j], SideItem::Header { .. }))
+        && h < first
+        && let SideItem::Header { title, closed: false, .. } = app.side[h].clone()
+    {
+        let y = inner.y;
+        f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, Style::default().bg(BAR_BG));
+        put(f, inner.x, y, w, &[(&" ".repeat(w as usize), Style::default().bg(BAR_BG))]);
+        put(f, x0, y, w - 1, &[("▾ ", st(FAINT).bg(BAR_BG)), (title, bold(BRIGHT).bg(BAR_BG))]);
+        put(f, inner.right().saturating_sub(2), y, 1, &[("−", bold(BRIGHT).bg(BAR_BG))]);
+        app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::Side(h)));
+    }
 }
 
 pub(crate) fn wrap(t: &str, w: usize) -> Vec<String> {
