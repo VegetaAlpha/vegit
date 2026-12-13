@@ -9,10 +9,12 @@ NestedInstallerFiles:
 Dependencies:
   PackageDependencies:
   - PackageIdentifier: Git.Git
-ReleaseDate: 2026-12-12
+  # vegit.exe (MSVC) needs VCRUNTIME140.dll: winget installs it only when missing
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+ReleaseDate: 2026-12-13
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/VegetaAlpha/vegit-releases/releases/download/v0.1.1/vegit-v0.1.1-x86_64-pc-windows-msvc.zip
-  InstallerSha256: EF2732CFBC9E94EEF744F8E6363710F74AD7786D5A8A11ED1140885CB7571A58
+  InstallerUrl: https://github.com/VegetaAlpha/vegit/releases/download/v0.1.1/vegit-v0.1.1-x86_64-pc-windows-msvc.zip
+  InstallerSha256: FF3600A2C961DAFFC3FE7CB3855A1DF17E7BCAC65CBA8CCA282B8557DC9995DC
 ManifestType: installer
 ManifestVersion: 1.6.0

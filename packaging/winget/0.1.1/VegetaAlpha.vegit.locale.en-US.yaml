@@ -5,9 +5,9 @@ PackageLocale: en-US
 Publisher: VegetaAlpha
 PublisherUrl: https://github.com/VegetaAlpha
 PackageName: vegit
-PackageUrl: https://github.com/VegetaAlpha/vegit-releases
-License: Proprietary
-LicenseUrl: https://github.com/VegetaAlpha/vegit-releases/blob/main/LICENSE
+PackageUrl: https://github.com/VegetaAlpha/vegit
+License: MIT
+LicenseUrl: https://github.com/VegetaAlpha/vegit/blob/main/LICENSE
 ShortDescription: Fast git client in the terminal - commit graph, staging, history editing.
 Moniker: vegit
 Tags:
