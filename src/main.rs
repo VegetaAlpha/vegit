@@ -26,6 +26,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
+use ratatui::crossterm::cursor::SetCursorStyle;
 use ratatui::crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use ratatui::crossterm::execute;
 use ratatui_image::picker::Picker;
@@ -144,14 +145,15 @@ fn main() -> Result<()> {
     let data = repo::open(&args.path)?;
     let loader = repo::spawn_history(&data, args.limit, true);
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    // the terminal's own cursor (shown only in the search field) blinks as a thin bar
+    execute!(std::io::stdout(), EnableMouseCapture, SetCursorStyle::BlinkingBar)?;
     // Ask the terminal which image protocol it speaks (kitty / iTerm2 / Sixel); fall back to halfblocks.
     let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let mut app = app::App::new(data, picker, Some(loader));
     app.limit = args.limit;
     app.start_services();
     let result = app.run(&mut terminal);
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, SetCursorStyle::DefaultUserShape);
     ratatui::restore();
     result
 }

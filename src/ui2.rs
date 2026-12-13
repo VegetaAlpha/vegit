@@ -62,8 +62,18 @@ pub fn draw_changes(f: &mut Frame, app: &mut App, body: Rect) {
     }
     .min(main.width / 2);
     // staged on top, what is still to stage below (like SourceTree / VS Code)
-    let sh = main.height / 2;
-    draw_list(f, app, Side::Staged, Rect { width: lw, height: sh, ..main });
+    // Staged folds to its title row by itself while empty (or by hand: ▾ / ▸)
+    let staged_folded = app.staged_folded();
+    let sh = if staged_folded {
+        let n = app.status.staged().count();
+        panel(f, app, Rect { width: lw, height: 2, ..main }, Focus::Staged, &format!("Staged ({n} file{})", if n == 1 { "" } else { "s" }), "");
+        2
+    } else {
+        main.height / 2
+    };
+    if !staged_folded {
+        draw_list(f, app, Side::Staged, Rect { width: lw, height: sh, ..main });
+    }
     draw_list(f, app, Side::Unstaged, Rect { y: main.y + sh, width: lw, height: main.height - sh, ..main });
     draw_cdiff(f, app, Rect { x: main.x + lw, width: main.width - lw, ..main });
 }
@@ -209,7 +219,7 @@ fn draw_list(f: &mut Frame, app: &mut App, side: Side, area: Rect) {
                     };
                     let cw = cs.width() as u16;
                     let name_style = match ch {
-                        '?' | 'A' => st(GREEN),
+                        '?' | 'A' => st(ADD_FG),
                         'D' => st(RED).add_modifier(Modifier::CROSSED_OUT),
                         _ => st(FG),
                     };
@@ -224,7 +234,7 @@ fn draw_list(f: &mut Frame, app: &mut App, side: Side, area: Rect) {
                     put(f, x, y, avail.saturating_sub(cw + 2), &[(dir, st(DIM)), (name, name_style)]);
                     if cw > 0 {
                         let (pa, pd) = cs.split_once(' ').map(|(a, d)| (a.to_string(), format!(" {d}"))).unwrap_or_else(|| if a > 0 { (cs.clone(), String::new()) } else { (String::new(), cs.clone()) });
-                        put(f, inner.right() - cw - 1, y, cw, &[(&pa, st(GREEN)), (&pd, st(RED))]);
+                        put(f, inner.right() - cw - 1, y, cw, &[(&pa, st(ADD_FG)), (&pd, st(RED))]);
                     }
                 }
             }
@@ -238,7 +248,7 @@ fn draw_list(f: &mut Frame, app: &mut App, side: Side, area: Rect) {
 
 fn status_color(c: char) -> Color {
     match c {
-        '?' | 'A' => GREEN,
+        '?' | 'A' => ADD_FG,
         'M' => YELLOW,
         'D' | 'U' => RED,
         'R' => MAGENTA,
@@ -402,7 +412,7 @@ fn draw_resolver(f: &mut Frame, app: &mut App, area: Rect, path: &str) {
                     Some(c) => {
                         rows.push((vec![(format!("  ✓ Chosen: {}", c.label()), bold(GREEN)), ("   u: undo".into(), st(DIM))], None, Some(bi)));
                         for l in s.result() {
-                            rows.push((vec![("    + ".into(), st(GREEN)), (l, st(FG))], Some(ADD_BG), None));
+                            rows.push((vec![("    + ".into(), st(ADD_FG)), (l, st(FG))], Some(ADD_BG), None));
                         }
                     }
                     None => {
@@ -479,10 +489,11 @@ pub fn draw_cmd_log(f: &mut Frame, app: &mut App, r: Rect) {
     let b = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(st(BORDER))
-        .title(TLine::from(Span::styled(" Git log — every write is a real git command ", st(TITLE))))
+        .title(TLine::from(vec![Span::styled(" ×", bold(DIM)), Span::styled(" Git log — every write is a real git command ", st(TITLE))]))
         .title_bottom(TLine::from(Span::styled(format!(" {} commands ", app.cmd_log.len()), st(FAINT))).right_aligned());
     let inner = b.inner(r);
     f.render_widget(b, r);
+    app.hits.push((Rect { x: r.x + 1, y: r.y, width: 2, height: 1 }, Hit::HideCmdLog));
     let mut lines: Vec<(Vec<(String, Style)>,)> = Vec::new();
     for (t, cmd, out, ok) in &app.cmd_log {
         let secs = t.rem_euclid(86400);
@@ -539,7 +550,7 @@ fn draw_input(f: &mut Frame, x: u16, y: u16, w: u16, t: &TextInput, focused: boo
         if cx >= x + w - 1 {
             break;
         }
-        let s = if focused && i == t.cur { Style::default().fg(Color::Black).bg(FG) } else { Style::default().fg(FG).bg(INPUT_BG) };
+        let s = if focused && i == t.cur { Style::default().fg(INK).bg(FG) } else { Style::default().fg(FG).bg(INPUT_BG) };
         cx = put(f, cx, y, x + w - cx, &[(&ch.to_string(), s)]);
     }
     if focused && t.cur >= chars.len() && cx < x + w {
@@ -600,7 +611,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
             let y = inner.bottom().saturating_sub(1);
             let yes = format!(" {} ", c.yes);
             let x0 = inner.x + 2;
-            let x = put(f, x0, y, inner.width, &[(&yes, bold(Color::Black).bg(if c.danger { RED } else { GREEN }))]);
+            let x = put(f, x0, y, inner.width, &[(&yes, bold(INK).bg(if c.danger { RED } else { GREEN }))]);
             let x2 = put(f, x + 2, y, inner.width, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
             app.hits.push((Rect { x: x0, y, width: x - x0, height: 1 }, Hit::Button(true)));
             app.hits.push((Rect { x: x + 2, y, width: x2 - x - 2, height: 1 }, Hit::Button(false)));
@@ -630,19 +641,21 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
             let prompt = a.prompt.clone();
             let input = a.input.clone();
             let lines = wrap(&prompt, 64);
-            let inner = frame(f, app, area, 72, lines.len() as u16 + 6, if input.masked { "Password / passphrase" } else { "git asks" }, false);
+            let inner = frame(f, app, area, 72, lines.len() as u16 + 8, if input.masked { "Password / passphrase" } else { "git asks" }, false);
             for (i, l) in lines.iter().enumerate() {
                 put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
             }
             let y = inner.y + 2 + lines.len() as u16;
             draw_input(f, inner.x + 2, y, inner.width.saturating_sub(4), &input, true);
             put(f, inner.x + 2, y + 2, inner.width.saturating_sub(4), &[("Asked by git / ssh — vegit doesn't store it", st(FAINT))]);
+            buttons(f, app, inner.x + 2, y + 4, "Send");
         }
         Popup::IRebase(ir) => {
             let ir = ir.clone();
-            let inner = frame(f, app, area, 96, ir.items.len() as u16 + 4, &format!("Interactive rebase after {} — newest on top", ir.label), false);
-            for (i, it) in ir.items.iter().enumerate().take(inner.height.saturating_sub(2) as usize) {
+            let inner = frame(f, app, area, 96, ir.items.len() as u16 + 6, &format!("Interactive rebase after {} — newest on top", ir.label), false);
+            for (i, it) in ir.items.iter().enumerate().take(inner.height.saturating_sub(4) as usize) {
                 let y = inner.y + i as u16;
+                app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::MenuItem(i)));
                 let (word, ws) = match it.action {
                     RAction::Pick => ("pick  ", bold(BLUE)),
                     RAction::Reword => ("reword", bold(YELLOW)),
@@ -657,7 +670,8 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                     f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(rgb(SEL)));
                 }
             }
-            put(f, inner.x + 1, inner.bottom().saturating_sub(1), inner.width.saturating_sub(2), &[("squash / fixup join a commit into the one below it", st(FAINT))]);
+            put(f, inner.x + 1, inner.bottom().saturating_sub(3), inner.width.saturating_sub(2), &[("squash / fixup join a commit into the one below it", st(FAINT))]);
+            buttons(f, app, inner.x + 1, inner.bottom().saturating_sub(1), "Start rebase");
         }
         Popup::Form(fm) => {
             let fm = fm.clone();
@@ -670,7 +684,8 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 }
             };
             let body_h: u16 = fm.fields.iter().map(|x| field_h(&x.kind) + 1).sum::<u16>() + fm.desc.len() as u16 + if fm.desc.is_empty() { 0 } else { 1 };
-            let inner = frame(f, app, area, fm.width, body_h + 3, &fm.title, false);
+            // + a blank row between the last field and the buttons
+            let inner = frame(f, app, area, fm.width, body_h + 4, &fm.title, false);
             let w = inner.width.saturating_sub(4);
             let x = inner.x + 2;
             let mut y = inner.y + 1;
@@ -686,10 +701,23 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                     break;
                 }
                 let foc = i == fm.fi;
-                let ls = if foc { bold(GREEN) } else { st(TITLE) };
+                // field titles look like the sidebar sections: BOLD CAPITALS
+                let ls = if foc { bold(GREEN) } else { bold(TITLE) };
+                let title = fl.label.to_uppercase();
+                // every field can be clicked: a text box takes the focus, a check box toggles,
+                // a radio option is picked
+                match &fl.kind {
+                    FieldKind::Radio(opts, _) => {
+                        for k in 0..opts.len() {
+                            app.hits.push((Rect { x, y: y + 1 + k as u16, width: w, height: 1 }, Hit::FormField(i, k)));
+                        }
+                    }
+                    FieldKind::Note(_) => {}
+                    k => app.hits.push((Rect { x, y, width: w, height: field_h(k) }, Hit::FormField(i, 0))),
+                }
                 match &fl.kind {
                     FieldKind::Text(t) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         draw_input(f, x, y + 1, w, t, foc);
                         if t.text.is_empty() && !fl.hint.is_empty() && !foc {
                             put(f, x + 1, y + 1, w.saturating_sub(2), &[(&fl.hint, st(FAINT).bg(INPUT_BG))]);
@@ -703,7 +731,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                         }
                     }
                     FieldKind::Area(t) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         let rows = field_h(&fl.kind) - 1;
                         let (cl, cc) = t.cursor_line_col();
                         let lines: Vec<String> = t.value().split('\n').map(str::to_string).collect();
@@ -723,7 +751,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                                     let l = &shown;
                                     let cx = x + 1 + l.chars().take(cc).collect::<String>().width() as u16;
                                     let ch = l.chars().nth(cc).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-                                    put(f, cx, yy, 1, &[(&ch, Style::default().fg(Color::Black).bg(FG))]);
+                                    put(f, cx, yy, 1, &[(&ch, Style::default().fg(INK).bg(FG))]);
                                 }
                             } else if foc && li == cl {
                                 put(f, x + 1, yy, 1, &[(" ", Style::default().bg(FG))]);
@@ -735,7 +763,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                         put(f, x, y, w, &[(mark, if foc { bold(GREEN) } else { st(FG) }), (&fl.label, ls), (&format!("  {}", fl.hint), st(FAINT))]);
                     }
                     FieldKind::Radio(opts, sel) => {
-                        put(f, x, y, w, &[(&fl.label, ls)]);
+                        put(f, x, y, w, &[(&title, ls)]);
                         for (k, (_, lab, desc)) in opts.iter().enumerate() {
                             let on = k == *sel;
                             put(f, x + 1, y + 1 + k as u16, w.saturating_sub(1), &[(if on { "(•) " } else { "( ) " }, if on { bold(GREEN) } else { st(DIM) }), (lab, if on { bold(FG) } else { st(FG) }), (&format!("  {desc}"), st(FAINT))]);
@@ -747,14 +775,18 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 }
                 y += field_h(&fl.kind) + 1;
             }
-            let by = inner.bottom().saturating_sub(1);
-            let ok = format!(" {} ", fm.ok);
-            let nx = put(f, x, by, w, &[(&ok, bold(Color::Black).bg(GREEN))]);
-            let n2 = put(f, nx + 2, by, w, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
-            app.hits.push((Rect { x, y: by, width: nx - x, height: 1 }, Hit::Button(true)));
-            app.hits.push((Rect { x: nx + 2, y: by, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
+            buttons(f, app, x, inner.bottom().saturating_sub(1), &fm.ok);
         }
     }
+}
+
+/// The OK / Cancel buttons every popup ends with (clickable).
+fn buttons(f: &mut Frame, app: &mut App, x: u16, y: u16, ok: &str) {
+    let ok = format!(" {ok} ");
+    let nx = put(f, x, y, 40, &[(&ok, bold(INK).bg(GREEN))]);
+    let n2 = put(f, nx + 2, y, 12, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
+    app.hits.push((Rect { x, y, width: nx - x, height: 1 }, Hit::Button(true)));
+    app.hits.push((Rect { x: nx + 2, y, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
 }
 
 // ------------------------------------------------------------------ command bar

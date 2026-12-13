@@ -468,7 +468,7 @@ impl App {
             self.log_cmd(&format!("git {}", args.join(" ")), &out);
             self.push_undo(before, label);
             self.reload();
-            self.toast("Done, but your local changes conflicted when put back — they are kept in STASHES");
+            self.toast("Done, but your local changes conflicted when put back — they are kept in Stashes");
             return;
         }
         self.log_cmd(&format!("git {}", args.join(" ")), &out);
@@ -828,7 +828,7 @@ impl App {
         self.checkout(&target);
         let out = self.git_out(&["stash", "pop"]);
         if !out.ok {
-            self.toast("Checked out, but the stash didn't apply cleanly — it's kept in STASHES");
+            self.toast("Checked out, but the stash didn't apply cleanly — it's kept in Stashes");
         }
         self.reload();
     }
@@ -1121,7 +1121,7 @@ let before_head = before.head_id;
         }
         match self.git_logged(&args) {
             Some(out) if out.contains("No local changes to save") => self.toast("Nothing to stash with these options"),
-            Some(_) => self.toast("Stashed — see STASHES in the sidebar"),
+            Some(_) => self.toast("Stashed — see Stashes in the sidebar"),
             None => {}
         }
         self.reload();
@@ -1152,7 +1152,7 @@ let before_head = before.head_id;
         }
         self.reload();
         if out.ok {
-            self.toast(if pop { "Stash popped" } else { "Stash applied (kept in STASHES)" });
+            self.toast(if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" });
         } else if self.status.conflicts() > 0 {
             self.toast("The stash conflicts with your changes — resolve, then mark resolved");
             self.goto_conflicts();

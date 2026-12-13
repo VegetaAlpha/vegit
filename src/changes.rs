@@ -717,7 +717,7 @@ impl App {
             self.toast(if more > 0 {
                 format!("Resolved {path} · {more} conflicted file(s) left")
             } else if no_op {
-                "All conflicts resolved — the stash is still kept in STASHES; drop it when you're done".to_string()
+                "All conflicts resolved — the stash is still kept in Stashes; drop it when you're done".to_string()
             } else {
                 "All conflicts resolved — continue / commit now".to_string()
             });
