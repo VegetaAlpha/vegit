@@ -595,12 +595,12 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         Focus::Refs => match app.side.get(app.side_sel).cloned() {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
-            Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("\\", "hide sidebar"), ("^r", "recent repos")]),
-            Some(SideItem::Remote { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("x", "menu")]),
+            Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
-            Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("R", "rename"), ("d", "drop")]),
+            Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("d", "drop"), ("R", "rename")]),
             Some(SideItem::Worktree(i)) => {
                 if app.worktrees.get(i).is_some_and(|w| w.main || w.current) {
                     h(&[("n", "new worktree")])
@@ -612,11 +612,11 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Ref { idx, .. }) => match app.data.refs[idx].kind {
                 RefKind::Local => {
                     let pr = app.forge.as_ref().map(|f| f.abbr()).unwrap_or("PR");
-                    let mut x = h(&[("↑↓", "select"), ("Space", "checkout"), ("b", "new branch from it"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("r", "rebase"), ("d", "delete")]);
-                    x.insert(5, ("o", pr.to_string()));
+                    let mut x = h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("r", "rebase"), ("=", "compare")]);
+                    x.insert(6, ("o", pr.to_string()));
                     x
                 }
-                _ => h(&[("↑↓", "select"), ("Space", "checkout"), ("b", "new branch from it"), ("Enter", "go to commit"), ("=", "compare"), ("m", "merge"), ("d", "delete")]),
+                _ => h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("=", "compare")]),
             },
             None => vec![],
         },
@@ -627,7 +627,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         Focus::Commits => {
             // the selected commit: Space checks it out (not when it already is HEAD), b branches from it
             let at_head = app.data.commits.get(app.sel).is_some_and(|c| Some(c.id) == app.data.head_id);
-            let mut v = h(&[("↑↓", "select"), ("Enter", "files"), ("Space", "checkout"), ("b", "new branch"), ("r", "reword"), ("/", "search")]);
+            let mut v = h(&[("Enter", "files"), ("Space", "checkout"), ("b", "new branch"), ("/", "search"), ("r", "reword")]);
             if at_head {
                 v.retain(|(k, _)| *k != "Space");
             }
@@ -635,7 +635,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         }
         Focus::Files if app.tree.is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("t", "back to changed files"), ("B", "blame"), ("H", "file history")]),
         Focus::Files if app.file_on_dir().is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("`", "tree / flat"), ("+", "full screen")]),
-        Focus::Files => h(&[("Enter", "diff"), ("I", "commit info"), ("+", "full screen"), ("B", "blame")]),
+        Focus::Files => h(&[("Enter", "diff"), ("+", "full screen"), ("B", "blame"), ("I", "commit info")]),
         Focus::Diff if app.tree.is_some() => h(&[("↑↓", "scroll"), ("]/[", "next/prev file"), ("B", "blame"), ("H", "file history"), (if app.zoom == 0 { "Enter" } else { "Esc" }, if app.zoom == 0 { "zoom" } else { "exit zoom" })]),
         Focus::Diff if app.zoom == 2 => h(&[("↑↓", "scroll"), ("Enter", "edit file"), ("]/[", "next/prev file"), ("}/{", "older/newer commit"), ("_", "smaller"), ("Esc", "exit review")]),
         Focus::Diff => {
@@ -657,19 +657,17 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
                         }
                     }
                     Some(CItem::Dir { closed, .. }) => {
-                        let mut x = h(&[("↑↓", "select"), ("Space", if un { "stage folder" } else { "unstage folder" }), ("Enter", if closed { "open" } else { "collapse" })]);
+                        let mut x = h(&[("Space", if un { "stage folder" } else { "unstage folder" }), ("c", "commit"), ("Enter", if closed { "open" } else { "collapse" })]);
                         if un {
                             x.push(("d", "discard".into()));
                         }
-                        x.push(("c", "commit".into()));
                         x
                     }
                     _ => {
-                        let mut x = h(&[("Space", if un { "stage" } else { "unstage" }), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff")]);
+                        let mut x = h(&[("Space", if un { "stage" } else { "unstage" }), ("c", "commit"), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff")]);
                         if un {
                             x.push(("d", "discard".into()));
                         }
-                        x.push(("c", "commit".into()));
                         x
                     }
                 }
@@ -688,24 +686,29 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             None => h(&[("↑↓", "scroll"), ("Space", if app.last_side == Side::Staged { "unstage folder" } else { "stage folder" }), ("Esc", "back")]),
             Some((side, _)) => {
                 let st_ = side == Side::Staged;
-                let mut x = h(&[("↑↓", "line"), ("Space", if st_ { "unstage line" } else { "stage line" }), ("v", "select range"), ("a", if st_ { "unstage hunk" } else { "stage hunk" })]);
+                let mut x = h(&[("Space", if st_ { "unstage line" } else { "stage line" }), ("a", if st_ { "unstage hunk" } else { "stage hunk" }), ("]/[", "next/prev file"), ("v", "select range")]);
                 if !st_ {
                     x.push(("d", "discard".into()));
                 }
-                x.extend(h(&[("Enter", if app.zoom == 2 { "edit file" } else { "zoom" }), ("]/[", "next/prev file"), ("Esc", if app.vstart.is_some() { "clear range" } else { "back" })]));
+                x.extend(h(&[("Enter", if app.zoom == 2 { "edit file" } else { "zoom" }), ("Esc", if app.vstart.is_some() { "clear range" } else { "back" })]));
                 x
             }
         },
     };
-    // search works from the sidebar too
+    // most used first: the panel's top 3 actions, then fetch / pull / push (everyday, on every
+    // panel), the panel's other actions, search from the sidebar, undo / menu, and at the end
+    // reset layout (only while something is hidden) + commands / help. A narrow bar drops keys
+    // from the end, so the least used go first.
+    let at = v.len().min(3);
+    v.splice(at..at, h(&[("f", "fetch"), ("p", "pull"), ("P", "push")]));
     if app.focus == Focus::Refs {
-        v.insert(0, ("/", "search".into()));
+        v.push(("/", "search".into()));
     }
+    v.extend(h(&[("z", "undo"), ("x", "menu")]));
     if app.layout_changed() {
-        v.insert(0, ("^l", "reset layout".into()));
+        v.push(("^l", "reset layout".into()));
     }
-    // fetch / pull / push are everyday keys: on every panel, never pushed off the bar
-    v.extend(h(&[("x", "menu"), ("z", "undo"), ("f", "fetch"), ("p", "pull"), ("P", "push"), (":", "commands"), ("?", "help")]));
+    v.extend(h(&[(":", "commands"), ("?", "help")]));
     v
 }
 
@@ -729,9 +732,9 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
     let mut x = r.x + 1;
     let mut seen = std::collections::HashSet::new();
     let all: Vec<(&str, String)> = hints(app).into_iter().filter(|(k, d)| !obvious(k, d) && seen.insert(*k)).collect();
-    // fetch / pull / push (everyday) and ": commands" / "? help" (the way in when a key is
-    // forgotten) always stay visible, at the right end
-    let essential = |k: &str| matches!(k, "f" | "p" | "P" | ":" | "?");
+    // ": commands" / "? help" (the way in when a key is forgotten) and "^l reset layout" (the way
+    // back when something got hidden) always stay visible, at the right end
+    let essential = |k: &str| matches!(k, "^l" | ":" | "?");
     let tail_w: u16 = all.iter().filter(|(k, _)| essential(k)).map(|(k, d)| (k.width() + d.width() + 3) as u16).sum();
     let mut shown_all = true;
     for (k, d) in all.iter().filter(|(k, _)| !essential(k)) {
