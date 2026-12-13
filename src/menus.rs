@@ -74,7 +74,9 @@ impl App {
             }
             Act::ViewChanges => {
                 self.view = View::Changes;
-                self.refresh_status();
+                if !self.status_fresh() {
+                    self.refresh_status();
+                }
                 self.focus = if self.status.conflicts() > 0 { Focus::CDiff } else { Focus::Unstaged };
                 if self.status.conflicts() > 0 {
                     self.goto_conflicts();
@@ -124,13 +126,13 @@ impl App {
             Act::Search(q) => {
                 self.view = View::Log;
                 self.focus = Focus::Commits;
-                self.search = Some(Search { q, typing: true, mode: SearchMode::Text, content_hits: None });
+                self.search = Some(Search { q, typing: true, mode: SearchMode::Text, content_hits: None, jumped: None });
                 self.finish_search();
             }
             Act::Grep(q) => {
                 self.view = View::Log;
                 self.focus = Focus::Commits;
-                self.search = Some(Search { q, typing: true, mode: SearchMode::Content, content_hits: None });
+                self.search = Some(Search { q, typing: true, mode: SearchMode::Content, content_hits: None, jumped: None });
                 self.finish_search();
             }
             Act::CompareWith(name) => {

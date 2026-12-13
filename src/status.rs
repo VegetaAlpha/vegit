@@ -226,9 +226,26 @@ pub fn load(workdir: &Path, git_dir: &Path) -> Status {
     }
     st.entries = parse_porcelain(&o.stdout);
     if !st.entries.is_empty() {
-        let u = git::run(workdir, &["diff", "--numstat", "-z", "--no-ext-diff"]);
+        // the follow-up reads do not depend on each other: run them at once (each git costs
+        // ~100 ms on a Windows machine with an antivirus — in a row they added up)
+        let untracked = st.entries.iter().any(|e| e.untracked);
+        let added = st.entries.iter().any(|e| e.x == 'A' || e.x == 'D');
+        let (u, s, dirs, head_dirs) = std::thread::scope(|sc| {
+            let u = sc.spawn(|| git::run(workdir, &["diff", "--numstat", "-z", "--no-ext-diff"]));
+            let s = sc.spawn(|| git::run(workdir, &["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"]));
+            // folders that are new as a whole ("normal" lists them as `dir/`)
+            let dirs = untracked.then(|| {
+                sc.spawn(|| {
+                    let mut c = git::command(workdir, &["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
+                    c.env("GIT_OPTIONAL_LOCKS", "0");
+                    git::run_with(c, None)
+                })
+            });
+            let head_dirs = added.then(|| sc.spawn(|| git::run(workdir, &["ls-tree", "-r", "-d", "--name-only", "HEAD"])));
+            let done = |h: std::thread::ScopedJoinHandle<'_, git::Out>| h.join().unwrap_or_default();
+            (done(u), done(s), dirs.map(done), head_dirs.map(done))
+        });
         st.counts_u = parse_numstat(&u.stdout);
-        let s = git::run(workdir, &["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"]);
         st.counts_s = parse_numstat(&s.stdout);
         for e in st.entries.iter().filter(|e| e.untracked) {
             let p = workdir.join(&e.path);
@@ -241,20 +258,16 @@ pub fn load(workdir: &Path, git_dir: &Path) -> Status {
                 st.counts_u.insert(e.path.clone(), (n, 0));
             }
         }
-    }
-    if st.entries.iter().any(|e| e.untracked) {
-        let mut c = git::command(workdir, &["status", "--porcelain=v2", "-z", "--untracked-files=normal"]);
-        c.env("GIT_OPTIONAL_LOCKS", "0");
-        let o = git::run_with(c, None);
-        for rec in o.stdout.split('\0') {
-            if let Some(d) = rec.strip_prefix("? ").and_then(|p| p.strip_suffix('/')) {
-                st.untracked_dirs.insert(d.to_string());
+        if let Some(o) = dirs {
+            for rec in o.stdout.split('\0') {
+                if let Some(d) = rec.strip_prefix("? ").and_then(|p| p.strip_suffix('/')) {
+                    st.untracked_dirs.insert(d.to_string());
+                }
             }
         }
-    }
-    if st.entries.iter().any(|e| e.x == 'A' || e.x == 'D') {
-        let o = git::run(workdir, &["ls-tree", "-r", "-d", "--name-only", "HEAD"]);
-        st.head_dirs = o.stdout.lines().map(str::to_string).collect();
+        if let Some(o) = head_dirs {
+            st.head_dirs = o.stdout.lines().map(str::to_string).collect();
+        }
     }
     st.op = detect_op(workdir, git_dir);
     if st.op.is_none() && (st.conflicts() > 0 || st.entries.iter().any(|e| e.in_staged())) && git_dir.join("SQUASH_MSG").exists() {
