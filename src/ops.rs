@@ -1003,6 +1003,178 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------- remotes
+
+    /// Fetch URL of a configured remote.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        self.remotes.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone())
+    }
+
+    /// The web page for a remote / branch / tag, or why there is none.
+    pub fn web_url(&self, w: &Web) -> Result<(String, &'static str), String> {
+        let forge_of = |remote: &str| -> Result<forge::Forge, String> {
+            let url = self.remote_url(remote).ok_or_else(|| format!("No remote named '{remote}'"))?;
+            forge::detect(&url).ok_or_else(|| format!("'{remote}' is not on GitHub / GitLab / Gitea / Bitbucket"))
+        };
+        // `origin/feature/x` → ("origin", "feature/x"); the longest remote name wins
+        let split_remote = |n: &str| -> Option<(String, String)> {
+            self.remotes.iter().filter_map(|(r, _)| n.strip_prefix(&format!("{r}/")).map(|b| (r.clone(), b.to_string()))).min_by_key(|(_, b)| b.len())
+        };
+        let (f, url) = match w {
+            Web::Remote(r) => {
+                let f = forge_of(r)?;
+                let u = f.base.clone();
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Remote) => {
+                let (r, b) = split_remote(n).ok_or_else(|| format!("No remote for {n}"))?;
+                let f = forge_of(&r)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Local) => {
+                let up = self.data.upstreams.get(n).ok_or_else(|| format!("'{n}' isn't on a remote yet — push it first"))?;
+                let b = up.merge.strip_prefix("refs/heads/").unwrap_or(&up.merge).to_string();
+                let f = forge_of(&up.remote)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Tag) => {
+                let f = self.forge.clone().ok_or_else(|| "No GitHub / GitLab / Gitea / Bitbucket remote".to_string())?;
+                let u = f.tag_url(n);
+                (f, u)
+            }
+        };
+        Ok((url, f.name()))
+    }
+
+    pub fn open_web(&mut self, w: &Web) {
+        match self.web_url(w) {
+            Ok((url, _)) => self.open_url(&url),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Re-read refs + remotes after a remote changed, keep the cursor on `select` (a sidebar key).
+    fn remotes_changed(&mut self, select: Option<String>) {
+        self.reload();
+        self.forge = self.remotes.first().and_then(|(_, u)| forge::detect(u));
+        if let Some(k) = select
+            && let Some(i) = self.side.iter().position(|s| s.key() == k)
+        {
+            self.side_sel = i;
+        }
+    }
+
+    pub fn remote_form(&mut self, edit: Option<String>) {
+        let f = match edit {
+            None => {
+                let name = if self.remotes.iter().any(|(n, _)| n == "origin") { "upstream" } else { "origin" };
+                let mut f = Form::new(
+                    "Add remote",
+                    vec![text("n", "Name", name, "origin"), text("u", "URL", "", "git@github.com:owner/repo.git"), check("f", "Fetch it now", true, "git fetch")],
+                    "Add",
+                    FormKind::RemoteAdd,
+                );
+                f.desc = vec!["Another copy of the repo (GitHub, GitLab, a fork…) to fetch / push.".into()];
+                // the name is filled in: start in the URL field
+                f.fi = 1;
+                f
+            }
+            Some(n) => {
+                let url = self.remote_url(&n).unwrap_or_default();
+                Form::new(
+                    format!("Edit remote {n}"),
+                    vec![text("n", "Name", &n, ""), text("u", "URL", &url, ""), note("Local branches keep tracking it after a rename.")],
+                    "Save",
+                    FormKind::RemoteEdit { old: n },
+                )
+            }
+        };
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// Submit of the add / edit remote form. `Err` = show the form again with this message.
+    pub fn remote_submit(&mut self, kind: &FormKind, name: &str, url: &str, fetch: bool) -> Result<(), (String, Option<FormKind>)> {
+        let (n, u) = (name.trim(), url.trim());
+        if n.is_empty() {
+            return Err(("Enter a name".into(), None));
+        }
+        if u.is_empty() {
+            return Err(("Enter the URL".into(), None));
+        }
+        match kind {
+            FormKind::RemoteAdd => {
+                let out = self.git_out(&["remote", "add", n, u]);
+                if !out.ok {
+                    return Err((out.error_line(), None));
+                }
+                // folded like every remote at start (Fork); its branch count shows on the row
+                self.collapsed.insert(format!("remote:{n}"));
+                self.remotes_changed(Some(format!("remote:{n}")));
+                if fetch {
+                    self.spawn_job(vec!["fetch".into(), "--prune".into(), n.into()], &format!("fetching {n}…"), After::Fetch);
+                } else {
+                    self.toast(format!("Added remote {n}"));
+                }
+            }
+            FormKind::RemoteEdit { old } => {
+                let old_url = self.remote_url(old).unwrap_or_default();
+                if n == old && u == old_url {
+                    self.toast("Nothing changed");
+                    return Ok(());
+                }
+                if n != old {
+                    let out = self.git_out(&["remote", "rename", old, n]);
+                    if !out.ok {
+                        return Err((out.error_line(), None));
+                    }
+                    if self.collapsed.remove(&format!("remote:{old}")) {
+                        self.collapsed.insert(format!("remote:{n}"));
+                    }
+                }
+                if u != old_url {
+                    let out = self.git_out(&["remote", "set-url", n, u]);
+                    if !out.ok {
+                        // the rename went through: the form now edits the new name
+                        self.remotes_changed(Some(format!("remote:{n}")));
+                        return Err((out.error_line(), Some(FormKind::RemoteEdit { old: n.to_string() })));
+                    }
+                }
+                self.remotes_changed(Some(format!("remote:{n}")));
+                self.toast(format!("Saved remote {n}"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Ask before removing a remote: say what goes away (nothing on the server).
+    pub fn remote_remove_ask(&mut self, n: String) {
+        let tracking = self.data.upstreams.values().filter(|u| u.remote == n).count();
+        let mut lines = vec![
+            format!("git remote remove {n}"),
+            format!("Its branches ({n}/…) disappear from this computer. Nothing changes on the server."),
+        ];
+        if tracking > 0 {
+            lines.push(if tracking == 1 {
+                "1 local branch stops tracking it (its commits stay).".to_string()
+            } else {
+                format!("{tracking} local branches stop tracking it (their commits stay).")
+            });
+        }
+        lines.push("Add it again with the same URL + fetch to get its branches back.".into());
+        self.exec(confirm(format!("Remove remote {n}?"), lines, "Remove", true, Act::RemoteRemoveNow(n)));
+    }
+
+    pub fn remote_remove(&mut self, n: &str) {
+        if self.git_logged(&["remote", "remove", n]).is_some() {
+            self.collapsed.remove(&format!("remote:{n}"));
+            self.toast(format!("Removed remote {n}"));
+        }
+        self.remotes_changed(Some("sec:remotes".into()));
+    }
+
     /// GitHub: open PRs per branch via the `gh` CLI, in the background.
     pub fn load_prs(&mut self) {
         let Some(f) = &self.forge else { return };

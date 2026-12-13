@@ -2064,6 +2064,19 @@ impl App {
                 return true;
             }
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:worktrees" => Act::WorktreeForm,
+            (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:remotes" => Act::RemoteAddForm,
+            (SideItem::Remote { name, .. }, _) => match code {
+                KeyCode::Char('n') => Act::RemoteAddForm,
+                KeyCode::Char('f') => Act::RemoteFetch(name.clone()),
+                KeyCode::Char('R') => Act::RemoteEditForm(name.clone()),
+                KeyCode::Char('d') => Act::RemoteRemove(name.clone()),
+                KeyCode::Char('o') => Act::OpenWeb(crate::popup::Web::Remote(name.clone())),
+                KeyCode::Char('y') => match self.remote_url(name) {
+                    Some(u) => Act::Copy(u),
+                    None => return false,
+                },
+                _ => return false,
+            },
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:subs" => Act::SubAddForm,
             (SideItem::Header { key, .. }, KeyCode::Char('u')) if key == "sec:subs" => Act::SubUpdate(None),
             (SideItem::Ref { idx, .. }, _) => {

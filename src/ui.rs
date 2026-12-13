@@ -603,9 +603,10 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = match app.focus {
         Focus::Refs => match app.side.get(app.side_sel).cloned() {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
+            Some(SideItem::Header { key, .. }) if key == "sec:remotes" => h(&[("Enter", "open / close"), ("n", "add remote")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("-", "close group")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
@@ -853,12 +854,18 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             SideItem::Remote { name, count, closed, .. } => {
-                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&name, st(FG))]);
+                // room for "▸ name" before the right-hand text (the name is cut, never overdrawn)
+                let room = w.saturating_sub(indent(1) - inner.x + 2 + 1) as usize;
                 if count == 0 {
-                    right.push(("not fetched".into(), st(DIM)));
+                    // "not fetched" only when it fits next to the whole name
+                    if name.width() + 1 + "not fetched".len() <= room {
+                        right.push(("not fetched".into(), st(DIM)));
+                    }
                 } else if closed {
                     right.push((count.to_string(), st(DIM)));
                 }
+                let rw = right.iter().map(|(t, _)| t.width() + 1).sum::<usize>();
+                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&fit(&name, room.saturating_sub(rw)), st(FG))]);
             }
             SideItem::Folder { label, depth, closed, key } => {
                 // how many branches are inside (shown while it's closed)

@@ -1,5 +1,7 @@
 //! Executing actions, popup keys, the `:` command bar, the `x` menus and the help page.
 
+use std::collections::HashMap;
+
 use gix::ObjectId;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -175,6 +177,12 @@ impl App {
             },
             Act::PushForm(b) => self.push_form(b),
             Act::OpenPr(b) => self.open_pr(b),
+            Act::OpenWeb(w) => self.open_web(&w),
+            Act::RemoteAddForm => self.remote_form(None),
+            Act::RemoteEditForm(n) => self.remote_form(Some(n)),
+            Act::RemoteRemove(n) => self.remote_remove_ask(n),
+            Act::RemoteRemoveNow(n) => self.remote_remove(&n),
+            Act::RemoteFetch(n) => self.spawn_job(vec!["fetch".into(), "--prune".into(), n.clone()], &format!("fetching {n}…"), crate::ops::After::Fetch),
             Act::OpenCommitWeb(id) => match self.forge.clone() {
                 Some(f) => self.open_url(&f.commit_url(&id.to_string())),
                 None => self.toast("No GitHub / GitLab / Gitea / Bitbucket remote"),
@@ -776,6 +784,15 @@ impl App {
                 }
                 self.reload();
             }
+            FormKind::RemoteAdd | FormKind::RemoteEdit { .. } => {
+                if let Err((msg, kind)) = self.remote_submit(&f.kind, &f.get("n"), &f.get("u"), f.flag("f")) {
+                    let mut f = f;
+                    if let Some(k) = kind {
+                        f.kind = k;
+                    }
+                    reopen(self, f, &msg);
+                }
+            }
             FormKind::SubmoduleAdd => {
                 let (u, p) = (f.get("u").trim().to_string(), f.get("p").trim().to_string());
                 if u.is_empty() {
@@ -1223,6 +1240,9 @@ impl App {
                 add(&mut out, &format!("rebase {n}"), "r", &format!("Replay {head} on top of it"));
                 add(&mut out, &format!("compare {n}"), "=", &format!("What differs from {head}"));
             }
+            if let Ok((_, host)) = self.web_url(&Web::Ref(n.clone(), kind)) {
+                add(&mut out, &format!("browse {n}"), "x w", &format!("View it on {host}"));
+            }
             if kind == RefKind::Local {
                 let abbr = self.forge.as_ref().map(|f| f.req()).unwrap_or("Pull Request");
                 add(&mut out, &format!("pr {n}"), "o", &format!("Create / open its {abbr}"));
@@ -1231,6 +1251,17 @@ impl App {
                     add(&mut out, &format!("branch delete {n}"), "d", "Delete it");
                 }
             }
+        }
+        if self.focus == Focus::Refs
+            && let Some(SideItem::Remote { name, .. }) = self.side.get(self.side_sel).cloned()
+        {
+            out.push(Row::Header(format!("For the selected remote  {name}  {}", self.remote_url(&name).unwrap_or_default())));
+            add(&mut out, &format!("remote fetch {name}"), "f", "Download its new commits");
+            if let Ok((_, host)) = self.web_url(&Web::Remote(name.clone())) {
+                add(&mut out, &format!("remote browse {name}"), "o", &format!("Open it on {host}"));
+            }
+            add(&mut out, &format!("remote edit {name}"), "R", "Change its name / URL");
+            add(&mut out, &format!("remote remove {name}"), "d", "Remove it from this repo");
         }
         if self.view == View::Changes {
             let side = self.last_side;
@@ -1282,6 +1313,11 @@ impl App {
         let tags: Vec<(String, String)> = self.branch_names(&[RefKind::Tag]);
         let abbr = self.forge.as_ref().map(|f| f.req()).unwrap_or("Pull Request");
         let host = self.forge.as_ref().map(|f| f.name()).unwrap_or("the web");
+        let rems: Vec<(String, String)> = self.remotes.clone();
+        // branches with a page on the server (pushed local ones, remote ones) + tags
+        let web_refs: Vec<(String, String)> = self.branch_names(&[RefKind::Local, RefKind::Remote, RefKind::Tag]).into_iter().filter(|(n, d)| (d != "branch" && d != "current branch") || self.data.upstreams.contains_key(n)).collect();
+        let kinds: HashMap<String, RefKind> = self.data.refs.iter().map(|r| (r.name.clone(), r.kind)).collect();
+        let kind_of = move |n: &str| kinds.get(n).copied().unwrap_or(RefKind::Local);
         let bis = self.status.bisecting;
         let mut all_stage = vec![("all".to_string(), "everything".to_string())];
         all_stage.extend(unstaged.clone());
@@ -1393,6 +1429,18 @@ impl App {
                 vec![Cmd::act("update", "u", "Init + update all submodules", Act::SubUpdate(None)), Cmd::act("add", "n", "Add a submodule", Act::SubAddForm)],
             )
             .alias(&["sub"]),
+            Cmd::group(
+                "remote",
+                "Add / edit / remove the remotes (GitHub, GitLab, a fork…)",
+                vec![
+                    Cmd::act("add", "n", "Add a remote (name + URL)", Act::RemoteAddForm),
+                    Cmd::new("edit", "R", "Change a remote's name / URL", |a, _| Act::RemoteEditForm(a[0].clone())).choice(false, rems.clone()),
+                    Cmd::new("remove", "d", "Remove a remote from this repo", |a, _| Act::RemoteRemove(a[0].clone())).choice(false, rems.clone()),
+                    Cmd::new("fetch", "f", "Fetch one remote", |a, _| Act::RemoteFetch(a[0].clone())).choice(false, rems.clone()),
+                    Cmd::new("browse", "o", "Open a remote's page in the browser", |a, _| Act::OpenWeb(Web::Remote(a[0].clone()))).choice(false, rems),
+                ],
+            ),
+            Cmd::new("browse", "x w", format!("View a branch or tag on {host}"), move |a, _| Act::OpenWeb(Web::Ref(a[0].clone(), kind_of(&a[0])))).choice(false, web_refs),
             Cmd::new("search", "/", "Find commits by message / author / SHA", |_, t| Act::Search(t.into())).text(false, "<text>"),
             Cmd::new("grep", "", "Find commits whose code added/removed <text>  (git log -S)", |_, t| Act::Grep(t.into())).text(false, "<code text>  e.g. todo!"),
             Cmd::new("review", "+", "Big diff for reviewing (+ bigger, _ smaller, Esc exit)", |a, _| match a.first().map(String::as_str) {
@@ -1452,6 +1500,15 @@ impl App {
         }
     }
 
+    /// "View on GitHub" (or GitLab / Gitea / Bitbucket) — greyed out with the reason when there is
+    /// no web page.
+    fn web_item(&self, key: &str, w: Web) -> Option<MItem> {
+        match self.web_url(&w) {
+            Ok((_, host)) => item(key, format!("View on {host}"), Act::OpenWeb(w)),
+            Err(why) => disabled(key, "View on remote", &why),
+        }
+    }
+
     fn ref_menu(&mut self) {
         let head = self.head_name();
         let Some(item_) = self.side.get(self.side_sel).cloned() else { return };
@@ -1482,6 +1539,7 @@ impl App {
                                 item("O", "Push with options… (force, tags)", Act::PushForm(Some(n.clone()))),
                                 if is_cur { item("L", "Pull with options… (rebase)", Act::PullForm) } else { disabled("L", "Pull with options…", "Check the branch out first") },
                                 item("o", pr_label, Act::OpenPr(Some(n.clone()))),
+                                self.web_item("w", Web::Ref(n.clone(), RefKind::Local)),
                                 SEP,
                                 cur_or("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
                                 SEP,
@@ -1501,6 +1559,7 @@ impl App {
                             item("m", format!("Merge into '{head}'…"), Act::MergeForm(Some(n.clone()))),
                             item("r", format!("Rebase '{head}' onto '{n}'"), Act::RebaseOnto(n.clone())),
                             item("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
+                            self.web_item("w", Web::Ref(n.clone(), RefKind::Remote)),
                             SEP,
                             danger("d", "Delete remote branch…", confirm("Delete remote branch?", vec![remote_delete_cmd(&n), "This affects everyone using the remote.".into()], "Delete", true, Act::DeleteRemoteBranch(n.clone()))),
                             item("y", "Copy name", Act::Copy(n.clone())),
@@ -1512,6 +1571,7 @@ impl App {
                             item("Space", "Checkout tag (detached)", Act::Checkout(n.clone())),
                             item("=", format!("Compare '{head}' → '{n}'"), Act::CompareWith(n.clone())),
                             item("P", "Push tag to origin", Act::PushTag(n.clone())),
+                            self.web_item("w", Web::Ref(n.clone(), RefKind::Tag)),
                             danger("d", "Delete tag…", confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n.clone()))),
                             danger("D", "Delete tag on origin…", confirm(format!("Delete tag {n} on origin?"), vec![format!("git push origin --delete refs/tags/{n}"), "This affects everyone using the remote.".into()], "Delete", true, Act::DeleteRemoteTag(n.clone()))),
                             item("y", "Copy name", Act::Copy(n.clone())),
@@ -1558,6 +1618,27 @@ impl App {
                         danger("d", "Remove submodule…", confirm("Remove submodule?", vec![s.path.clone(), "git rm + remove from .gitmodules".into()], "Remove", true, Act::SubRemove(s.path.clone()))),
                     ],
                 )
+            }
+            SideItem::Remote { name, .. } => {
+                let url = self.remote_url(&name);
+                Menu::new(
+                    format!("Remote {name}"),
+                    vec![
+                        item("f", format!("Fetch {name}"), Act::RemoteFetch(name.clone())),
+                        self.web_item("o", Web::Remote(name.clone())),
+                        match url {
+                            Some(u) => item("y", "Copy URL", Act::Copy(u)),
+                            None => disabled("y", "Copy URL", "Not a configured remote"),
+                        },
+                        SEP,
+                        item("R", "Edit name / URL…", Act::RemoteEditForm(name.clone())),
+                        item("n", "Add remote…", Act::RemoteAddForm),
+                        danger("d", "Remove remote…", Act::RemoteRemove(name.clone())),
+                    ],
+                )
+            }
+            SideItem::Header { key, .. } if key == "sec:remotes" => {
+                Menu::new("Remotes", vec![item("n", "Add remote…", Act::RemoteAddForm), item("f", "Fetch all (git fetch --all --prune)", Act::Fetch)])
             }
             SideItem::Header { key, .. } if key == "sec:worktrees" => Menu::new("Worktrees", vec![item("n", "New worktree…", Act::WorktreeForm)]),
             SideItem::Header { key, .. } if key == "sec:subs" => Menu::new("Submodules", vec![item("n", "Add submodule…", Act::SubAddForm), item("u", "Update all (git submodule update --init --recursive)", Act::SubUpdate(None))]),
@@ -1981,6 +2062,7 @@ pub fn help() -> Info {
         t("REMOTE & BRANCHES"),
         k("f / p / P", "fetch / pull / push — instant (options: x on a branch, or :push / :pull)"),
         k("o", "create / open a Pull Request (GitHub · Gitea · Bitbucket) or Merge Request (GitLab)"),
+        k("x w", "view a branch / tag / commit on GitHub · GitLab · Gitea · Bitbucket (:browse)"),
         k("b", "new branch"),
         k("m / r", "merge / rebase"),
         k("M", "merge / rebase in progress: continue / skip / abort"),
@@ -1990,10 +2072,11 @@ pub fn help() -> Info {
         k("Space", "checkout branch · apply stash"),
         k("Enter", "jump to commit · open a group / worktree · view stash"),
         k("=", "compare the current branch → this branch"),
-        k("d", "delete branch / tag / stash / worktree"),
-        k("R", "rename branch / stash"),
+        k("d", "delete branch / tag / stash / worktree · remove remote"),
+        k("R", "rename branch / stash · edit remote (name / URL)"),
         k("g", "pop stash"),
-        k("n / u", "new worktree · add submodule / update submodule"),
+        k("n / u", "new worktree · add submodule / update submodule · add remote"),
+        k("f / o", "on a remote: fetch it / open its page"),
         vec![],
         t("COMMITS (graph)"),
         k("Enter", "show the commit's files"),

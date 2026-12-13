@@ -56,6 +56,14 @@ pub enum Act {
     PushForm(Option<String>),
     OpenPr(Option<String>),
     OpenCommitWeb(ObjectId),
+    /// Open a remote / branch / tag page in the browser ("View on GitHub").
+    OpenWeb(Web),
+    RemoteAddForm,
+    RemoteEditForm(String),
+    /// Ask first (what goes away), then `RemoteRemoveNow`.
+    RemoteRemove(String),
+    RemoteRemoveNow(String),
+    RemoteFetch(String),
     // ---- refs
     Checkout(String),
     CheckoutCommit(ObjectId, String),
@@ -145,6 +153,15 @@ pub enum Act {
     Confirm(Box<Confirm>),
     /// Behave as if this key was pressed (menu items that mirror a key).
     Key(KeyCode),
+}
+
+/// What "View on GitHub / GitLab / …" opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Web {
+    /// The repo page of a remote (by remote name).
+    Remote(String),
+    /// A local branch (through its upstream), a remote branch (`origin/x`) or a tag.
+    Ref(String, crate::repo::RefKind),
 }
 
 // ---------------------------------------------------------------- text input
@@ -430,6 +447,8 @@ pub enum FormKind {
     Push,
     WorktreeNew,
     SubmoduleAdd,
+    RemoteAdd,
+    RemoteEdit { old: String },
     /// Message for an interactive-rebase line.
     IRebaseReword { index: usize },
 }
