@@ -1,14 +1,25 @@
 name: CI
+# The repo is private: Actions minutes count ×2 on Windows and ×10 on macOS (2,000 a month).
+# So: only main and pull requests (not every branch / develop / tag — Release builds tags), not
+# for docs or packaging, a newer push cancels the older run, and no macOS — the dev machine is
+# a Mac where test + clippy run before every push (Release still builds the macOS binaries).
 on:
   push:
+    branches: [main]
+    paths-ignore: ["**.md", "packaging/**", "scripts/**"]
   pull_request:
+    paths-ignore: ["**.md", "packaging/**", "scripts/**"]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
