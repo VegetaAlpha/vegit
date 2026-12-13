@@ -29,6 +29,9 @@ pub(crate) const TITLE: Color = Color::Rgb(0xae, 0xb3, 0xbd);
 pub(crate) const DIM: Color = Color::Rgb(0x8f, 0x95, 0xa1);
 pub(crate) const FAINT: Color = Color::Rgb(0x6e, 0x74, 0x80);
 pub(crate) const FG: Color = Color::Rgb(0xd4, 0xd7, 0xdd);
+/// Text on a coloured background (buttons, badges). A real near-black: the terminal's own
+/// "black" is often a grey in the user's theme, which makes a button look disabled.
+pub(crate) const INK: Color = Color::Rgb(0x12, 0x13, 0x16);
 pub(crate) const BRIGHT: Color = Color::Rgb(0xf2, 0xf4, 0xf8);
 /// Ref labels on the graph (Fork's colours): branches, remote-only branches, tags.
 pub(crate) const BRANCH: Color = Color::Rgb(0xf0, 0xa4, 0x5d);
@@ -504,19 +507,19 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     for (v, t) in &tabs {
         let on = app.view == *v;
         let w = t.width() as u16;
-        put(f, tx, r.y, w, &[(t, if on { bold(Color::Black).bg(GREEN) } else { st(DIM) })]);
+        put(f, tx, r.y, w, &[(t, if on { bold(INK).bg(GREEN) } else { st(DIM) })]);
         app.hits.push((Rect { x: tx, y: r.y, width: w, height: 1 }, Hit::Tab(*v)));
         tx += w + 1;
     }
     let lim = right_x.saturating_sub(1);
-    let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(Color::Black).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
+    let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(INK).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
     if let Some(b) = &app.data.head_branch
         && let Some((a, be)) = app.data.ahead_behind(b)
     {
         let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
         x = put(f, x, r.y, lim.saturating_sub(x), &[(&s1, st(if a > 0 { GREEN } else { DIM })), (&s2, st(if be > 0 { YELLOW } else { DIM }))]);
     }
-    let badge = |f: &mut Frame, x: u16, t: &str, bg: Color| put(f, x + 2, r.y, lim.saturating_sub(x + 2), &[(t, bold(Color::Black).bg(bg))]);
+    let badge = |f: &mut Frame, x: u16, t: &str, bg: Color| put(f, x + 2, r.y, lim.saturating_sub(x + 2), &[(t, bold(INK).bg(bg))]);
     if let Some(op) = &app.status.op {
         let t = match (op.kind, op.step) {
             (OpKind::Rebase, Some((a, b))) => format!(" REBASING {a}/{b} "),
@@ -1024,20 +1027,21 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         }
         let mut segs: Vec<(String, Style)> = Vec::new();
         if app.compare_a == Some(i) {
-            segs.push((" A ".into(), bold(Color::Black).bg(MAGENTA)));
+            segs.push((" A ".into(), bold(INK).bg(MAGENTA)));
             segs.push((" ".into(), Style::default()));
         } else if app.compare_a.is_some() && i == app.sel {
-            segs.push((" B ".into(), bold(Color::Black).bg(MAGENTA)));
+            segs.push((" B ".into(), bold(INK).bg(MAGENTA)));
             segs.push((" ".into(), Style::default()));
         }
         if app.data.head_branch.is_none() && app.data.head_id == Some(c.id) {
-            segs.push((" HEAD ".into(), bold(Color::Black).bg(RED)));
+            segs.push((" HEAD ".into(), bold(INK).bg(RED)));
             segs.push((" ".into(), Style::default()));
         }
         // labels are coloured text in [ ], no background: a filled cell always touches the
         // labels of the rows above / below, which reads as one blurred block. Fork's colours:
         // branches orange (the current one with ●), remote-only branches a faded orange, tags
-        // lavender; a remote that a local branch here tracks is not shown again.
+        // lavender; a remote that a local branch here tracks is not shown again — its name is
+        // added faint inside the branch's label instead (no remote name = not pushed).
         let tracked: Vec<String> = app
             .data
             .refs_at(&c.id)
@@ -1064,6 +1068,15 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             let fg = style.fg.unwrap_or(FG);
             segs.push(("[".into(), st(fg)));
             segs.push((text, style));
+            // pushed and in step with its remote branch (which is then not shown on its own):
+            // the remote's name, faint, inside the same label — `[develop · origin]`
+            if r.kind == RefKind::Local
+                && let Some(u) = app.data.upstreams.get(&r.name)
+                && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short)
+            {
+                let remote = u.short.split_once('/').map_or(u.short.as_str(), |(rm, _)| rm);
+                segs.push((format!(" · {remote}"), st(BRANCH_DIM)));
+            }
             segs.push(("]".into(), st(fg)));
             segs.push((" ".into(), Style::default()));
         }
@@ -1174,11 +1187,11 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
     if comparing {
         let a = app.data.commits[app.compare_a.unwrap_or(0)].clone();
         if y < hb {
-            put(f, inner.x, y, w, &[(" A ", bold(Color::Black).bg(MAGENTA)), (&format!(" {} ", a.short), st(YELLOW)), (&a.summary, st(FG))]);
+            put(f, inner.x, y, w, &[(" A ", bold(INK).bg(MAGENTA)), (&format!(" {} ", a.short), st(YELLOW)), (&a.summary, st(FG))]);
         }
         y += 1;
         if y < hb {
-            put(f, inner.x, y, w, &[(" B ", bold(Color::Black).bg(MAGENTA)), (&format!(" {} ", c.short), st(YELLOW)), (&c.summary, st(FG))]);
+            put(f, inner.x, y, w, &[(" B ", bold(INK).bg(MAGENTA)), (&format!(" {} ", c.short), st(YELLOW)), (&c.summary, st(FG))]);
         }
         y += 1;
         if y < hb {
@@ -1852,7 +1865,7 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
         if comparing {
             let a = app.compare_a.and_then(|a| app.data.commits.get(a)).cloned();
             let (ash, asum) = a.map(|a| (a.short, a.summary)).unwrap_or_default();
-            put(f, inner.x, inner.y, inner.width, &[(" A ", bold(Color::Black).bg(MAGENTA)), (&format!(" {ash} "), st(YELLOW)), (&asum, st(FG)), ("   →   ", st(DIM)), (" B ", bold(Color::Black).bg(MAGENTA)), (&format!(" {} ", c.short), st(YELLOW)), (&c.summary, st(FG))]);
+            put(f, inner.x, inner.y, inner.width, &[(" A ", bold(INK).bg(MAGENTA)), (&format!(" {ash} "), st(YELLOW)), (&asum, st(FG)), ("   →   ", st(DIM)), (" B ", bold(INK).bg(MAGENTA)), (&format!(" {} ", c.short), st(YELLOW)), (&c.summary, st(FG))]);
         } else {
             put(f, inner.x, inner.y, inner.width, &[(&format!(" {} ", c.short), bold(YELLOW)), (&c.summary, bold(FG)), (&format!("   {} · {}", c.author, full_date(c.time, c.tz)), st(DIM))]);
         }

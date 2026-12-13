@@ -550,7 +550,7 @@ fn draw_input(f: &mut Frame, x: u16, y: u16, w: u16, t: &TextInput, focused: boo
         if cx >= x + w - 1 {
             break;
         }
-        let s = if focused && i == t.cur { Style::default().fg(Color::Black).bg(FG) } else { Style::default().fg(FG).bg(INPUT_BG) };
+        let s = if focused && i == t.cur { Style::default().fg(INK).bg(FG) } else { Style::default().fg(FG).bg(INPUT_BG) };
         cx = put(f, cx, y, x + w - cx, &[(&ch.to_string(), s)]);
     }
     if focused && t.cur >= chars.len() && cx < x + w {
@@ -611,7 +611,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
             let y = inner.bottom().saturating_sub(1);
             let yes = format!(" {} ", c.yes);
             let x0 = inner.x + 2;
-            let x = put(f, x0, y, inner.width, &[(&yes, bold(Color::Black).bg(if c.danger { RED } else { GREEN }))]);
+            let x = put(f, x0, y, inner.width, &[(&yes, bold(INK).bg(if c.danger { RED } else { GREEN }))]);
             let x2 = put(f, x + 2, y, inner.width, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
             app.hits.push((Rect { x: x0, y, width: x - x0, height: 1 }, Hit::Button(true)));
             app.hits.push((Rect { x: x + 2, y, width: x2 - x - 2, height: 1 }, Hit::Button(false)));
@@ -751,7 +751,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                                     let l = &shown;
                                     let cx = x + 1 + l.chars().take(cc).collect::<String>().width() as u16;
                                     let ch = l.chars().nth(cc).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-                                    put(f, cx, yy, 1, &[(&ch, Style::default().fg(Color::Black).bg(FG))]);
+                                    put(f, cx, yy, 1, &[(&ch, Style::default().fg(INK).bg(FG))]);
                                 }
                             } else if foc && li == cl {
                                 put(f, x + 1, yy, 1, &[(" ", Style::default().bg(FG))]);
@@ -783,7 +783,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
 /// The OK / Cancel buttons every popup ends with (clickable).
 fn buttons(f: &mut Frame, app: &mut App, x: u16, y: u16, ok: &str) {
     let ok = format!(" {ok} ");
-    let nx = put(f, x, y, 40, &[(&ok, bold(Color::Black).bg(GREEN))]);
+    let nx = put(f, x, y, 40, &[(&ok, bold(INK).bg(GREEN))]);
     let n2 = put(f, nx + 2, y, 12, &[(" Cancel ", st(FG).bg(INPUT_BG))]);
     app.hits.push((Rect { x, y, width: nx - x, height: 1 }, Hit::Button(true)));
     app.hits.push((Rect { x: nx + 2, y, width: n2 - nx - 2, height: 1 }, Hit::Button(false)));
