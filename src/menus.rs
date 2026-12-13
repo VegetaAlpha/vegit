@@ -108,8 +108,7 @@ impl App {
                 self.commits_folded = false;
                 self.staged_fold = None;
                 self.set_zoom(0);
-                self.collapsed = self.default_collapsed();
-                self.rebuild_side();
+                // the sidebar's open / closed groups stay: they are remembered per repo
                 self.toast("Layout reset");
             }
             Act::ToggleScope => {

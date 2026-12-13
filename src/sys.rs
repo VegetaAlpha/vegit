@@ -27,6 +27,42 @@ fn write_list(name: &str, items: &[String]) {
     }
 }
 
+/// The sidebar groups the user opened / closed in a repo, compared with the defaults
+/// (`sidebar.json` in the config folder: `{ "<repo path>": { "open": [...], "closed": [...] } }`).
+pub fn sidebar_folds(repo: &Path) -> (Vec<String>, Vec<String>) {
+    let all = read_folds();
+    let get = |k: &str| -> Vec<String> {
+        all.get(repo.display().to_string())
+            .and_then(|r| r.get(k))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    (get("open"), get("closed"))
+}
+
+pub fn save_sidebar_folds(repo: &Path, open: &[String], closed: &[String]) {
+    let Some(d) = config_dir() else { return };
+    let mut all = read_folds();
+    let Some(map) = all.as_object_mut() else { return };
+    let key = repo.display().to_string();
+    if open.is_empty() && closed.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, serde_json::json!({ "open": open, "closed": closed }));
+    }
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join("sidebar.json"), serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+fn read_folds() -> serde_json::Value {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("sidebar.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 pub fn recent_repos() -> Vec<PathBuf> {
     read_list("recent-repos").into_iter().map(PathBuf::from).filter(|p| p.exists()).collect()
 }
