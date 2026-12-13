@@ -561,10 +561,9 @@ pub enum SignIn {
     Gh { login: String, token: String },
     /// Point the remote at its SSH address (the SSH key signs in), then run the command again.
     Ssh { remote: String, url: String },
-    /// Open the page that makes a token, then type the user name and paste the token.
-    Token { page: String, user: String },
-    /// Just type user name and password / token.
-    Type,
+    /// Paste a token (or a password, where the host takes one): the user name box is filled in.
+    /// `page`: open the page that makes a token first.
+    Token { page: Option<String>, user: String, what: &'static str },
 }
 
 impl SignIn {
@@ -572,8 +571,8 @@ impl SignIn {
         match self {
             SignIn::Gh { login, .. } => format!("Use your GitHub CLI sign-in ({login}) — nothing to type"),
             SignIn::Ssh { remote, .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
-            SignIn::Token { .. } => "Create a token — opens the page, then paste it here".into(),
-            SignIn::Type => "Type user name and password / token".into(),
+            SignIn::Token { page: None, what, .. } => format!("Paste a {what} — user name filled in"),
+            SignIn::Token { page: Some(_), .. } => "Make a new token in the browser, then paste it".into(),
         }
     }
 }

@@ -1179,12 +1179,16 @@ impl App {
             }
         }
         let kind = mine.first().and_then(|(_, u)| forge::detect(u)).map(|f| f.kind);
-        if let Some(page) = auth::token_page(&p.host, &p.base, kind) {
-            let user = gh.map(|(l, _)| l).or_else(|| mine.first().and_then(|(_, u)| auth::owner(u))).unwrap_or_default();
-            v.push(SignIn::Token { page, user });
+        let page = auth::token_page(&p.host, &p.base, kind);
+        if page.is_none() && v.is_empty() {
+            return v; // nothing to offer: just the user name box
         }
-        if !v.is_empty() {
-            v.push(SignIn::Type);
+        let user = gh.map(|(l, _)| l).or_else(|| mine.first().and_then(|(_, u)| auth::owner(u))).unwrap_or_default();
+        // the big hosts only take tokens; a self-hosted server may take the account password
+        let what = if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") { "token" } else { "token or password" };
+        v.push(SignIn::Token { page: None, user: user.clone(), what });
+        if page.is_some() {
+            v.push(SignIn::Token { page, user, what });
         }
         v
     }
@@ -1207,15 +1211,16 @@ impl App {
                     self.toast(format!("'{remote}' now uses SSH ({url}) — trying again"));
                 }
             }
-            SignIn::Token { page, user } => {
-                self.open_url(&page);
+            SignIn::Token { page, user, what } => {
+                a.note = match page {
+                    Some(p) => {
+                        self.open_url(&p);
+                        "Make the token in the browser, Send your user name here, then paste the token as the password".into()
+                    }
+                    None => format!("Send your user name, then paste the {what} as the password"),
+                };
                 a.choices.clear();
                 a.input = TextInput::new(&user);
-                a.note = "Make the token in the browser, Send your user name here, then paste the token as the password".into();
-                self.popups.push(Popup::Ask(a));
-            }
-            SignIn::Type => {
-                a.choices.clear();
                 self.popups.push(Popup::Ask(a));
             }
         }
