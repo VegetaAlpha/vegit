@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: VegetaAlpha.vegit
+PackageVersion: 0.1.5
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+- RelativeFilePath: vegit.exe
+  PortableCommandAlias: vegit
+Dependencies:
+  PackageDependencies:
+  - PackageIdentifier: Git.Git
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
+ReleaseDate: 2026-12-13
+Installers:
+- Architecture: x64
+  InstallerUrl: https://github.com/VegetaAlpha/vegit-releases/releases/download/v0.1.5/vegit-v0.1.5-x86_64-pc-windows-msvc.zip
+  InstallerSha256: FBEDF477F52B206EFF476D002C988525693C254EC8183BF3A12BA225985D848A
+ManifestType: installer
+ManifestVersion: 1.6.0
