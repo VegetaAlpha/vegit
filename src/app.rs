@@ -250,6 +250,10 @@ pub struct App {
 
     pub picker: Picker,
     pub graph_cache: Option<(GraphKey, Protocol)>,
+    /// Where the graph sits in the last frame, drawn or hidden by a popup (`--html` screenshots).
+    pub graph_rect: Option<ratatui::layout::Rect>,
+    /// No image protocol (Terminal.app, plain xterm…): draw the graph with characters.
+    pub text_graph: bool,
     pub hl: Highlighter,
 
     pub zoom: u8,
@@ -349,6 +353,7 @@ impl App {
     pub fn new(data: RepoData, picker: Picker, loader: Option<Receiver<LoadMsg>>) -> Self {
         let (job_tx, job_rx) = mpsc::channel();
         let (pr_tx, pr_rx) = mpsc::channel();
+        let text_graph = picker.protocol_type() == ratatui_image::picker::ProtocolType::Halfblocks;
         let mut app = App {
             data,
             rows: Vec::new(),
@@ -390,6 +395,8 @@ impl App {
             pending: false,
             picker,
             graph_cache: None,
+            graph_rect: None,
+            text_graph,
             hl: Highlighter::default(),
             zoom: 0,
             rev_off: 0,

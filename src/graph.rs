@@ -213,6 +213,81 @@ pub fn render(rows: &[GraphRow], cells_w: u16, o: &RenderOpts) -> RgbaImage {
     img
 }
 
+/// One graph cell drawn with a character, for terminals that cannot show images (Terminal.app,
+/// plain xterm…): halfblocks shrink the picture to 1×2 dots per cell and the thin lines vanish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextCell {
+    pub ch: char,
+    pub rgb: (u8, u8, u8),
+}
+
+/// The graph row as characters, `cells_w` cells wide: lane `i` sits in cell `2i + 1` like the
+/// image, curves become rounded corners (`╭ ╮ ╰ ╯`), nodes `●` (merge `○`, HEAD `◉`).
+pub fn text_row(row: &GraphRow, cells_w: u16, head: bool) -> Vec<Option<TextCell>> {
+    const UP: u8 = 1;
+    const DOWN: u8 = 2;
+    const LEFT: u8 = 4;
+    const RIGHT: u8 = 8;
+    let n = cells_w as usize;
+    let mut mask = vec![0u8; n];
+    let mut rgb: Vec<Option<(u8, u8, u8)>> = vec![None; n];
+    let color = |lane: usize| LANE_COLORS[lane % LANE_COLORS.len()];
+    let x = |lane: usize| 2 * lane + 1;
+    // vertical parts win the colour of a shared cell: the lane you follow down stays one colour
+    let mut vert = |cell: usize, bits: u8, lane: usize, mask: &mut Vec<u8>| {
+        if cell < n {
+            mask[cell] |= bits;
+            rgb[cell] = Some(color(lane));
+        }
+    };
+    let mut horiz = Vec::new();
+    for i in row.pass() {
+        vert(x(i), UP | DOWN, i, &mut mask);
+    }
+    for i in row.merge_in() {
+        vert(x(i), UP | if i > row.col { LEFT } else { RIGHT }, i, &mut mask);
+        horiz.push(i);
+    }
+    for j in row.parents().filter(|&j| j != row.col) {
+        vert(x(j), DOWN | if j > row.col { LEFT } else { RIGHT }, j, &mut mask);
+        horiz.push(j);
+    }
+    for lane in horiz {
+        let (a, b) = (x(lane.min(row.col)), x(lane.max(row.col)));
+        for cell in a + 1..b.min(n) {
+            mask[cell] |= LEFT | RIGHT;
+            rgb[cell].get_or_insert(color(lane));
+        }
+    }
+    let mut out: Vec<Option<TextCell>> = mask
+        .iter()
+        .zip(&rgb)
+        .map(|(&m, &c)| {
+            let ch = match m {
+                0 => return None,
+                m if m == UP | DOWN || m == UP || m == DOWN => '│',
+                m if m == LEFT | RIGHT || m == LEFT || m == RIGHT => '─',
+                m if m == UP | LEFT => '╯',
+                m if m == UP | RIGHT => '╰',
+                m if m == DOWN | LEFT => '╮',
+                m if m == DOWN | RIGHT => '╭',
+                m if m == UP | DOWN | LEFT => '┤',
+                m if m == UP | DOWN | RIGHT => '├',
+                m if m == LEFT | RIGHT | DOWN => '┬',
+                m if m == LEFT | RIGHT | UP => '┴',
+                // a lane crossing a horizontal one: draw the lane on top — `┼` would read as a join
+                _ => '│',
+            };
+            Some(TextCell { ch, rgb: c.unwrap_or(color(0)) })
+        })
+        .collect();
+    if x(row.col) < n {
+        let ch = if head { '◉' } else if row.is_merge { '○' } else { '●' };
+        out[x(row.col)] = Some(TextCell { ch, rgb: color(row.col) });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,6 +344,24 @@ mod tests {
         assert_eq!(rows[1].parents().collect::<Vec<_>>(), vec![0]); // curves back into lane 0 inside its own row
         assert_eq!(rows[2].col, 0);
         assert!(rows[2].from_above && rows[2].merge_in().next().is_none());
+    }
+
+    #[test]
+    fn text_row_draws_merges_and_forks() {
+        let rows = run(vec![c(4, &[3, 2]), c(3, &[1]), c(2, &[1]), c(1, &[])]);
+        let s = |r: &GraphRow, head| text_row(r, cells_for_lanes(2), head).iter().map(|c| c.map_or(' ', |c| c.ch)).collect::<String>();
+        assert_eq!(s(&rows[0], true), " ◉─╮ ");
+        assert_eq!(s(&rows[1], false), " ● │ ");
+        assert_eq!(s(&rows[2], false), " ├─● "); // lane 0 passes, 2 curves back into it
+        assert_eq!(s(&rows[3], false), " ●   ");
+    }
+
+    #[test]
+    fn text_row_lane_stays_on_top_of_a_crossing() {
+        // 3 = merge(1, 7) in lane 0 while lane 1 (8 -> 2) passes: the curve to lane 2 goes under it
+        let rows = run(vec![c(9, &[3]), c(8, &[2]), c(3, &[1, 7])]);
+        let s: String = text_row(&rows[2], cells_for_lanes(3), false).iter().map(|c| c.map_or(' ', |c| c.ch)).collect();
+        assert_eq!(s, " ○─│─╮ ");
     }
 
     #[test]

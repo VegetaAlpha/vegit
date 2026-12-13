@@ -17,6 +17,7 @@ mod patch;
 mod popup;
 mod repo;
 mod select;
+mod shot;
 mod status;
 mod sys;
 mod ui;
@@ -43,10 +44,14 @@ struct Args {
     graph_png: Option<PathBuf>,
     /// `--keys "…"`: with `--snapshot`, press these keys before rendering.
     keys: String,
+    /// `--html FILE`: with `--snapshot`, also write the frame as HTML (README screenshots).
+    html: Option<PathBuf>,
+    /// `--ansi`: with `--snapshot`, print the frame with colours (`cat` it in a real terminal).
+    ansi: bool,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { path: PathBuf::from("."), limit: DEFAULT_LIMIT, snapshot: None, graph_png: None, keys: String::new() };
+    let mut a = Args { path: PathBuf::from("."), limit: DEFAULT_LIMIT, snapshot: None, graph_png: None, keys: String::new(), html: None, ansi: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -64,6 +69,8 @@ fn parse_args() -> Result<Args> {
                 let (w, h) = v.split_once('x').context("--snapshot needs WxH")?;
                 a.snapshot = Some((w.parse()?, h.parse()?));
             }
+            "--ansi" => a.ansi = true,
+            "--html" => a.html = Some(it.next().context("--html needs a file")?.into()),
             "--keys" => a.keys = it.next().context("--keys needs a string")?,
             "--graph-png" => a.graph_png = Some(it.next().context("--graph-png needs a file")?.into()),
             s if s.starts_with('-') => bail!("unknown option {s}"),
@@ -110,6 +117,8 @@ fn main() -> Result<()> {
         let data = repo::load(&args.path, args.limit)?;
         let mut app = app::App::new(data, Picker::halfblocks(), None);
         app.limit = args.limit;
+        // --html screenshots show the graph image, like iTerm2 / kitty
+        app.text_graph = args.html.is_none();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h))?;
         // first frame sets panel sizes (paging, review offsets), then keys, then the real frame
         term.draw(|f| ui::draw(f, &mut app))?;
@@ -122,6 +131,13 @@ fn main() -> Result<()> {
             }
         }
         let buf = term.backend().buffer().clone();
+        if let Some(file) = &args.html {
+            shot::write(&app, &buf, file)?;
+        }
+        if args.ansi {
+            print!("{}", shot::ansi(&buf));
+            return Ok(());
+        }
         let mut out = std::io::stdout().lock();
         for y in 0..h {
             // like a real terminal: a wide char (emoji, CJK) covers the next cell
