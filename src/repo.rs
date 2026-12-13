@@ -68,6 +68,8 @@ pub struct RepoData {
     pub unpushed: HashMap<String, usize>,
     /// Configured upstream per local branch (`branch.<b>.remote` / `.merge`).
     pub upstreams: HashMap<String, Upstream>,
+    /// This repo is a submodule: the working folder of the repo it belongs to.
+    pub superproject: Option<PathBuf>,
     /// `remote.pushDefault`: the remote `P` pushes to (see `App::default_remote`).
     pub push_default: Option<String>,
     /// Git Credential Manager signs in over HTTPS (it opens a browser window by itself):
@@ -209,11 +211,41 @@ pub fn open(path: &Path) -> Result<RepoData> {
     let cfg = repo.config_snapshot();
     let push_default = cfg.string("remote.pushDefault").map(|s| s.to_string()).filter(|s| !s.is_empty());
     let cred_manager = cfg!(windows) || cfg.string("credential.helper").is_some_and(|h| h.to_string().contains("manager"));
-    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, cred_manager, loading: true, ..Default::default() })
+    let superproject = superproject(&workdir, &git_dir);
+    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, cred_manager, superproject, loading: true, ..Default::default() })
 }
 
 /// Upstream of each local branch from the config (`branch.<b>.remote` / `.merge` mapped through
 /// the remote's fetch refspec — what `%(upstream:short)` prints), without a git process.
+/// The repo this one is a submodule of, from the folders alone (no git process): a submodule's
+/// git dir lives in `<parent git dir>/modules/…`. First the nearest folder above with a `.git`
+/// (the direct parent, nested submodules too); else — a linked worktree of a submodule may sit
+/// anywhere — the folder before `.git/modules` in the git dir's path.
+fn superproject(workdir: &Path, git_dir: &Path) -> Option<PathBuf> {
+    let gd = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+    let mut up = workdir.parent();
+    while let Some(dir) = up {
+        let dot = dir.join(".git");
+        let pgd = if dot.is_dir() {
+            Some(dot)
+        } else if dot.is_file() {
+            // "gitdir: <path>" (a worktree or a submodule itself)
+            std::fs::read_to_string(&dot).ok().and_then(|t| t.strip_prefix("gitdir:").map(|p| dir.join(p.trim())))
+        } else {
+            None
+        };
+        if let Some(pgd) = pgd {
+            let pgd = std::fs::canonicalize(&pgd).unwrap_or(pgd);
+            return gd.starts_with(pgd.join("modules")).then(|| dir.to_path_buf());
+        }
+        up = dir.parent();
+    }
+    let comps: Vec<_> = gd.components().collect();
+    let i = comps.windows(2).position(|w| w[0].as_os_str() == ".git" && w[1].as_os_str() == "modules")?;
+    let top: PathBuf = comps[..i].iter().collect();
+    top.join(".git").is_dir().then_some(top)
+}
+
 /// `None` when gix cannot tell; then [`read_upstreams`] asks git.
 fn upstreams_gix(repo: &gix::Repository, refs: &[RefInfo]) -> Option<HashMap<String, Upstream>> {
     use gix::remote::Direction::Fetch;

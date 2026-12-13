@@ -68,6 +68,8 @@ impl Focus {
 pub enum SideItem {
     /// The repository's name on top (Fork style) — Local Changes / All Commits sit under it.
     Repo,
+    /// "‹ parent": this repo is a submodule — back to the repo it belongs to.
+    Parent,
     /// Thin line between the repository rows and the ref sections (never selected).
     Rule,
     Changes,
@@ -87,6 +89,7 @@ impl SideItem {
     pub fn key(&self) -> String {
         match self {
             SideItem::Repo => "repo".into(),
+            SideItem::Parent => "parent".into(),
             SideItem::Rule => "rule".into(),
             SideItem::Changes => "changes".into(),
             SideItem::AllCommits => "all".into(),
@@ -993,6 +996,9 @@ impl App {
         // Fork layout: repo name → Local Changes / All Commits → a line → every section,
         // always listed (even when empty), with no blank rows between them
         let mut items = vec![SideItem::Repo, SideItem::Changes, SideItem::AllCommits, SideItem::Rule];
+        if self.data.superproject.is_some() {
+            items.insert(0, SideItem::Parent);
+        }
         for (key, title, kind) in [("sec:branches", "Branches", RefKind::Local), ("sec:remotes", "Remotes", RefKind::Remote), ("sec:tags", "Tags", RefKind::Tag)] {
             let idx: Vec<usize> = (0..data.refs.len()).filter(|&i| data.refs[i].kind == kind).collect();
             let closed = self.collapsed.contains(key);
@@ -2087,6 +2093,10 @@ impl App {
         let code = k.code;
         let act = match (&it, code) {
             // from the sidebar these only switch the screen; the cursor stays in the sidebar
+            (SideItem::Parent, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.exec(Act::OpenParent);
+                return true;
+            }
             (SideItem::Changes | SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.exec(if matches!(it, SideItem::Changes) { Act::ViewChanges } else { Act::ViewLog });
                 self.focus = Focus::Refs;
@@ -2630,6 +2640,10 @@ impl App {
                         self.focus = Focus::Refs;
                         if self.side.get(i).is_some_and(SideItem::is_decor) {
                             return;
+                        }
+                        // "‹ parent" is a link: one click goes back
+                        if matches!(self.side.get(i), Some(SideItem::Parent)) && !right {
+                            return self.exec(Act::OpenParent);
                         }
                         if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. })) && !right {
                             self.toggle_side(i);
