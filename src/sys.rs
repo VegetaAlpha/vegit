@@ -61,7 +61,7 @@ pub fn copy(text: &str) -> bool {
     write!(out, "\x1b]52;c;{b64}\x07").is_ok() && out.flush().is_ok()
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for ch in data.chunks(3) {

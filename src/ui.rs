@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TLine, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
+use ratatui_image::protocol::{Protocol, iterm2::Iterm2};
 use ratatui_image::{Image, Resize};
 use unicode_width::UnicodeWidthStr;
 
@@ -513,7 +514,14 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         tx += w + 1;
     }
     let lim = right_x.saturating_sub(1);
-    let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(INK).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
+    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " ");
+    let mut x = put(
+        f,
+        r.x,
+        r.y,
+        lim,
+        &[(" vegit ", bold(INK).bg(BLUE)), (version, st(FAINT)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))],
+    );
     if let Some(b) = &app.data.head_branch {
         if let Some((a, be)) = app.data.ahead_behind(b) {
             let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
@@ -1027,16 +1035,26 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     if !app.text_graph && app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
         let fs = app.picker.font_size();
         let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied()).filter(|&i| i >= off && i < end).map(|i| i - off);
+        // 2× for the iTerm2 protocol (sharp on Retina), see termimg
+        let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
         let img = graph::render(
             &app.rows[off..end],
             gw,
-            &RenderOpts { cell_w: fs.width as f32, cell_h: fs.height as f32, selected: key.sel, selected_rgb: if focused { SEL } else { SEL_DIM }, head },
+            &RenderOpts {
+                cell_w: fs.width as f32 * scale,
+                cell_h: fs.height as f32 * scale,
+                selected: key.sel,
+                selected_rgb: if focused { SEL } else { SEL_DIM },
+                head,
+            },
         );
-        app.graph_cache = app
-            .picker
-            .new_protocol(DynamicImage::ImageRgba8(img), Size::new(gw, (end - off) as u16), Resize::Fit(None))
-            .ok()
-            .map(|p| (key, p));
+        let size = Size::new(gw, (end - off) as u16);
+        let proto = if scale > 1.0 {
+            crate::termimg::iterm2_in_cells(&DynamicImage::ImageRgba8(img), size).map(|data| Protocol::ITerm2(Iterm2 { data, size, is_tmux: false }))
+        } else {
+            app.picker.new_protocol(DynamicImage::ImageRgba8(img), size, Resize::Fit(None)).ok()
+        };
+        app.graph_cache = proto.map(|p| (key, p));
     }
     let r = Rect { x: inner.x, y: inner.y, width: gw, height: (end - off) as u16 };
     if app.text_graph {
@@ -1727,7 +1745,14 @@ pub(crate) fn text_parts(t: &str, w: usize) -> usize {
     t.width().div_ceil(w.max(1)).max(1)
 }
 
-/// Screen rows of a diff row when long lines wrap (split view and notes never wrap).
+/// The two columns of the split view: (left x offset, left width), (right x offset, right width).
+fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
+    let half = w.saturating_sub(1) / 2;
+    ((0, half), (half + 1, w.saturating_sub(half + 1)))
+}
+
+/// Screen rows of a diff row when long lines wrap (notes never wrap). In the split view each
+/// side wraps in its own column and the row is as tall as the taller side.
 pub(crate) fn row_parts(row: &DRow, w: u16, wrap: bool) -> usize {
     if !wrap {
         return 1;
@@ -1735,6 +1760,13 @@ pub(crate) fn row_parts(row: &DRow, w: u16, wrap: bool) -> usize {
     match row {
         DRow::Uni(l, _, _) => text_parts(&l.text, (w as usize).saturating_sub(line_gutter(true))),
         DRow::Text(_, t, _) => text_parts(t, (w as usize).saturating_sub(7)),
+        DRow::Split(a, b) => {
+            let ((_, lw), (_, rw)) = split_cols(w);
+            let side = |s: &Option<(&Line, Option<&str>, Hl)>, sw: u16| {
+                s.as_ref().map_or(1, |(l, _, _)| text_parts(&l.text, (sw as usize).saturating_sub(line_gutter(false))))
+            };
+            side(a, lw).max(side(b, rw))
+        }
         _ => 1,
     }
 }
@@ -1768,14 +1800,21 @@ pub(crate) fn draw_drow_part(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow, 
         }
         DRow::Uni(l, p, h) => draw_line(f, x, y, w, l, *p, true, h, part),
         DRow::Split(a, b) => {
-            let half = (w.saturating_sub(1)) / 2;
-            for (side, xx, ww) in [(a, x, half), (b, x + half + 1, w - half - 1)] {
+            let ((lx, lw), (rx, rw)) = split_cols(w);
+            for (side, xx, ww) in [(a, x + lx, lw), (b, x + rx, rw)] {
+                let fill = |f: &mut Frame, bg: Color| f.buffer_mut().set_style(Rect { x: xx, y, width: ww, height: 1 }, Style::default().bg(bg));
                 match side {
-                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h, 0),
-                    None => f.buffer_mut().set_style(Rect { x: xx, y, width: ww, height: 1 }, Style::default().bg(VOID)),
+                    // this side already ended on an earlier screen row: keep its colour, no text
+                    Some((l, _, _)) if part >= text_parts(&l.text, (ww as usize).saturating_sub(line_gutter(false))) => match l.kind {
+                        LineKind::Add => fill(f, ADD_BG),
+                        LineKind::Del => fill(f, DEL_BG),
+                        LineKind::Context => {}
+                    },
+                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h, part),
+                    None => fill(f, VOID),
                 }
             }
-            put(f, x + half, y, 1, &[("│", st(BORDER))]);
+            put(f, x + lx + lw, y, 1, &[("│", st(BORDER))]);
         }
         DRow::Text(n, t, h) => {
             let gut = if part == 0 { format!("{n:>5}  ") } else { "    ↪  ".to_string() };
@@ -1855,7 +1894,7 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if app.focus == Focus::Diff {
         app.page = ih;
     }
-    let vr = visual_rows(&rows, inner.width, app.wrap && !app.split);
+    let vr = visual_rows(&rows, inner.width, app.wrap);
     app.diff_off = app.diff_off.min(vr.len().saturating_sub(ih));
     for (k, &(ri, part)) in vr.iter().skip(app.diff_off).take(ih).enumerate() {
         draw_drow_part(f, inner.x, inner.y + k as u16, inner.width, &rows[ri], part);
@@ -1889,7 +1928,7 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let ih = area.height.saturating_sub(3) as usize;
     // long lines wrap: work in screen rows from here on
-    let vr = visual_rows(&rows, area.width.saturating_sub(2), app.wrap && !app.split);
+    let vr = visual_rows(&rows, area.width.saturating_sub(2), app.wrap);
     let heads: Vec<usize> = heads.iter().map(|&h| vr.iter().position(|&(r, _)| r == h).unwrap_or(0)).collect();
     // the last file may start near the end: let it scroll to the top anyway
     let max_off = vr.len().saturating_sub(ih).max(heads.last().copied().unwrap_or(0));
