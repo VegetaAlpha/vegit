@@ -595,8 +595,8 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         Focus::Refs => match app.side.get(app.side_sel).cloned() {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
-            Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("←", "close"), ("→", "open"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("←", "close"), ("→", "open")]),
+            Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("-", "close group")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
@@ -612,11 +612,11 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Ref { idx, .. }) => match app.data.refs[idx].kind {
                 RefKind::Local => {
                     let pr = app.forge.as_ref().map(|f| f.abbr()).unwrap_or("PR");
-                    let mut x = h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("r", "rebase"), ("=", "compare"), ("←", "close group")]);
+                    let mut x = h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("r", "rebase"), ("=", "compare"), ("-", "close group")]);
                     x.insert(6, ("o", pr.to_string()));
                     x
                 }
-                _ => h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("=", "compare"), ("←", "close group")]),
+                _ => h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("=", "compare"), ("-", "close group")]),
             },
             None => vec![],
         },

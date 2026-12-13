@@ -1013,9 +1013,9 @@ impl App {
         }
     }
 
-    /// ← / → in the sidebar. Returns false when there is nothing to open / close (the key then
-    /// moves between panels as usual).
-    fn side_tree_key(&mut self, left: bool) -> bool {
+    /// `-` in the sidebar: close the open group the cursor is on, or the group the row is in
+    /// (moving up to it). Returns false when there is nothing to close.
+    fn side_close_group(&mut self) -> bool {
         let depth = |it: &SideItem| -> Option<u16> {
             match it {
                 SideItem::Header { .. } => Some(0),
@@ -1029,13 +1029,6 @@ impl App {
         let Some(d) = depth(&it) else { return false };
         let group = matches!(it, SideItem::Header { .. } | SideItem::Remote { .. } | SideItem::Folder { .. });
         let closed = matches!(it, SideItem::Header { closed: true, .. } | SideItem::Remote { closed: true, .. } | SideItem::Folder { closed: true, .. });
-        if !left {
-            if group && closed {
-                self.toggle_side(i);
-                return true;
-            }
-            return false;
-        }
         if group && !closed {
             self.toggle_side(i);
             return true;
@@ -2015,8 +2008,9 @@ impl App {
             self.start_search();
             return true;
         }
-        // like a file tree: ← closes the group the row is in (and moves up to it), → opens it
-        if matches!(k.code, KeyCode::Left | KeyCode::Right) && self.side_tree_key(k.code == KeyCode::Left) {
+        // `-` closes the group the row is in and moves up to it (← / → stay "change panel",
+        // like everywhere else); Enter on a group's row opens / closes it
+        if k.code == KeyCode::Char('-') && self.side_close_group() {
             return true;
         }
         let Some(it) = self.side.get(self.side_sel).cloned() else { return false };
