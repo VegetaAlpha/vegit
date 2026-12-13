@@ -592,7 +592,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("\\", "hide sidebar"), ("^r", "recent repos")]),
-            Some(SideItem::Remote { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("f", "fetch"), ("x", "menu")]),
+            Some(SideItem::Remote { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("x", "menu")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
@@ -623,7 +623,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         Focus::Commits => {
             // the selected commit: Space checks it out (not when it already is HEAD), b branches from it
             let at_head = app.data.commits.get(app.sel).is_some_and(|c| Some(c.id) == app.data.head_id);
-            let mut v = h(&[("↑↓", "select"), ("Enter", "files"), ("Space", "checkout"), ("b", "new branch"), ("r", "reword"), ("/", "search"), ("f", "fetch"), ("p", "pull"), ("P", "push")]);
+            let mut v = h(&[("↑↓", "select"), ("Enter", "files"), ("Space", "checkout"), ("b", "new branch"), ("r", "reword"), ("/", "search")]);
             if at_head {
                 v.retain(|(k, _)| *k != "Space");
             }
@@ -700,7 +700,8 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
     if app.layout_changed() {
         v.insert(0, ("^l", "reset layout".into()));
     }
-    v.extend(h(&[(":", "commands"), ("x", "menu"), ("z", "undo"), ("?", "help")]));
+    // fetch / pull / push are everyday keys: on every panel, never pushed off the bar
+    v.extend(h(&[("x", "menu"), ("z", "undo"), ("f", "fetch"), ("p", "pull"), ("P", "push"), (":", "commands"), ("?", "help")]));
     v
 }
 
@@ -724,8 +725,9 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
     let mut x = r.x + 1;
     let mut seen = std::collections::HashSet::new();
     let all: Vec<(&str, String)> = hints(app).into_iter().filter(|(k, d)| !obvious(k, d) && seen.insert(*k)).collect();
-    // ": commands" and "? help" are the way in when a key is forgotten: they always stay visible
-    let essential = |k: &str| matches!(k, ":" | "?");
+    // fetch / pull / push (everyday) and ": commands" / "? help" (the way in when a key is
+    // forgotten) always stay visible, at the right end
+    let essential = |k: &str| matches!(k, "f" | "p" | "P" | ":" | "?");
     let tail_w: u16 = all.iter().filter(|(k, _)| essential(k)).map(|(k, d)| (k.width() + d.width() + 3) as u16).sum();
     let mut shown_all = true;
     for (k, d) in all.iter().filter(|(k, _)| !essential(k)) {

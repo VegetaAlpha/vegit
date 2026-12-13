@@ -190,7 +190,22 @@ impl App {
                 if self.data.head_branch.as_deref() == Some(n.as_str()) {
                     return self.toast("Can't delete the checked-out branch");
                 }
-                self.delete_branch(&n, false)
+                // always ask first (one question, even for an unmerged branch): say whether its
+                // commits live on elsewhere and whether the remote still has a copy
+                let wd = self.data.workdir.clone();
+                let in_head = crate::git::ok(&wd, &["merge-base", "--is-ancestor", &n, "HEAD"]).is_ok();
+                let up = self.data.upstreams.get(&n).map(|u| u.short.clone());
+                let in_up = up.as_ref().is_some_and(|u| crate::git::ok(&wd, &["merge-base", "--is-ancestor", &n, u]).is_ok());
+                let mut lines = vec![if in_head || in_up {
+                    "Its commits are already merged — nothing is lost.".to_string()
+                } else {
+                    "Not merged: its commits aren't in your current branch.".to_string()
+                }];
+                if let Some(u) = &up {
+                    lines.push(format!("The remote copy {u} stays (only this computer's branch goes)."));
+                }
+                lines.push("z brings it back while vegit is open.".into());
+                self.exec(confirm(format!("Delete branch {n}?"), lines, "Delete", true, Act::ForceDeleteBranch(n)))
             }
             Act::ForceDeleteBranch(n) => self.delete_branch(&n, true),
             Act::DeleteRemoteBranch(n) => {
