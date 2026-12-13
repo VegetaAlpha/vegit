@@ -212,6 +212,9 @@ pub struct App {
     pub sidebar_visible: bool,
     /// [3] Commits folded down to its title row (▸), Files / Diff take the height.
     pub commits_folded: bool,
+    /// The sidebar view follows its selection (keys / clicks); the mouse wheel turns it off so
+    /// the list can scroll away from the selected row.
+    pub side_follow: bool,
     /// Set while drawing: the search field fits in the top bar (else the Commits panel shows it).
     pub search_in_header: bool,
     /// [2] Staged folded by hand: (folded, was the staged list empty then). Without it — or once
@@ -360,6 +363,7 @@ impl App {
             focus: Focus::Commits,
             sidebar_visible: true,
             commits_folded: false,
+            side_follow: true,
             search_in_header: true,
             staged_fold: None,
             collapsed: HashSet::new(),
@@ -1009,6 +1013,44 @@ impl App {
         }
     }
 
+    /// `-` in the sidebar: close the open group the cursor is on, or the group the row is in
+    /// (moving up to it). Returns false when there is nothing to close.
+    fn side_close_group(&mut self) -> bool {
+        let depth = |it: &SideItem| -> Option<u16> {
+            match it {
+                SideItem::Header { .. } => Some(0),
+                SideItem::Remote { .. } | SideItem::Stash(_) | SideItem::Worktree(_) | SideItem::Submodule(_) => Some(1),
+                SideItem::Folder { depth, .. } | SideItem::Ref { depth, .. } => Some(*depth),
+                _ => None, // repo name, Local Changes, All Commits, the line
+            }
+        };
+        let i = self.side_sel;
+        let Some(it) = self.side.get(i).cloned() else { return false };
+        let Some(d) = depth(&it) else { return false };
+        let group = matches!(it, SideItem::Header { .. } | SideItem::Remote { .. } | SideItem::Folder { .. });
+        let closed = matches!(it, SideItem::Header { closed: true, .. } | SideItem::Remote { closed: true, .. } | SideItem::Folder { closed: true, .. });
+        if group && !closed {
+            self.toggle_side(i);
+            return true;
+        }
+        // a row inside a group (or a closed group): go up to the group it is in and close it
+        let parent = (0..i).rev().find(|&j| {
+            let s = &self.side[j];
+            matches!(s, SideItem::Header { .. } | SideItem::Remote { .. } | SideItem::Folder { .. }) && depth(s).is_some_and(|pd| pd < d)
+        });
+        match parent {
+            Some(p) => {
+                if !matches!(self.side[p], SideItem::Header { closed: true, .. } | SideItem::Remote { closed: true, .. } | SideItem::Folder { closed: true, .. }) {
+                    self.toggle_side(p);
+                } else {
+                    self.select_side(p);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Sidebar folding at start: like Fork, tags and each remote are closed (their counts
     /// show on the row).
     pub fn default_collapsed(&self) -> HashSet<String> {
@@ -1058,6 +1100,7 @@ impl App {
             self.collapsed.insert(key);
         }
         self.side_sel = i;
+        self.side_follow = true;
         self.rebuild_side();
     }
 
@@ -1158,6 +1201,7 @@ impl App {
             return;
         }
         self.side_sel = i.min(self.side.len() - 1);
+        self.side_follow = true;
         if let SideItem::Ref { idx, .. } = self.side[self.side_sel] {
             let target = self.data.refs[idx].target;
             if let Some(&ci) = self.data.index.get(&target) {
@@ -1189,11 +1233,19 @@ impl App {
         }
         match s.mode {
             SearchMode::Content => s.content_hits.as_ref().is_none_or(|h| h.contains(&c.id)),
-            SearchMode::Text => {
+            SearchMode::Text => text_match(c, &s.q.to_lowercase(), s.content_hits.as_ref()),
+        }
+    }
+
+    /// How many loaded commits match the search (the "N found" of the search field). The query
+    /// is lower-cased once here, not once per commit: this runs on every key while typing.
+    pub fn match_count(&self) -> usize {
+        match &self.search {
+            Some(s) if !s.q.is_empty() && s.mode == SearchMode::Text && self.history.is_none() => {
                 let q = s.q.to_lowercase();
-                // bodies aren't in memory: `git log --grep` found the commits whose message matches
-                c.summary.to_lowercase().contains(&q) || c.author.to_lowercase().contains(&q) || c.id.to_string().starts_with(&q) || s.content_hits.as_ref().is_some_and(|h| h.contains(&c.id))
+                self.data.commits.iter().filter(|c| text_match(c, &q, s.content_hits.as_ref())).count()
             }
+            _ => (0..self.data.commits.len()).filter(|&i| self.is_match(i)).count(),
         }
     }
 
@@ -1358,7 +1410,10 @@ impl App {
     fn scroll_view(&mut self, focus: Focus, d: isize) {
         let add = |v: usize| (v as isize + d).max(0) as usize;
         match focus {
-            Focus::Refs => self.side_off = add(self.side_off).min(self.side.len().saturating_sub(1)),
+            Focus::Refs => {
+                self.side_follow = false;
+                self.side_off = add(self.side_off).min(self.side.len().saturating_sub(1));
+            }
             Focus::Commits => {
                 self.follow = false;
                 self.off = add(self.off).min(self.data.commits.len().saturating_sub(1));
@@ -1951,6 +2006,11 @@ impl App {
     fn key_refs(&mut self, k: &KeyEvent) -> bool {
         if k.code == KeyCode::Char('/') {
             self.start_search();
+            return true;
+        }
+        // `-` closes the group the row is in and moves up to it (← / → stay "change panel",
+        // like everywhere else); Enter on a group's row opens / closes it
+        if k.code == KeyCode::Char('-') && self.side_close_group() {
             return true;
         }
         let Some(it) = self.side.get(self.side_sel).cloned() else { return false };
@@ -2625,5 +2685,63 @@ fn tree_items(names: &[(String, usize)], prefix: &str, depth: u16, keyp: &str, c
         if !closed {
             tree_items(&sub, &format!("{prefix}{g}/"), depth + 1, keyp, collapsed, out);
         }
+    }
+}
+
+/// A message search hit: subject or author contains `q` (already lower-case), the SHA starts with
+/// it, or `git log --grep` found it in the body. No allocation per commit for ASCII queries.
+fn text_match(c: &CommitInfo, q: &str, body_hits: Option<&HashSet<ObjectId>>) -> bool {
+    contains_ci(&c.summary, q) || contains_ci(&c.author, q) || sha_prefix(&c.id, q) || body_hits.is_some_and(|h| h.contains(&c.id))
+}
+
+/// `hay` contains `needle` (lower-case), ignoring case.
+fn contains_ci(hay: &str, needle: &str) -> bool {
+    if needle.is_ascii() {
+        let n = needle.as_bytes();
+        n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        hay.to_lowercase().contains(needle)
+    }
+}
+
+/// The commit's SHA starts with `q` (lower-case hex), compared on the raw bytes.
+fn sha_prefix(id: &ObjectId, q: &str) -> bool {
+    let b = id.as_bytes();
+    q.len() <= b.len() * 2
+        && q.bytes().enumerate().all(|(i, ch)| {
+            let nib = if i % 2 == 0 { b[i / 2] >> 4 } else { b[i / 2] & 0xf };
+            let want = match ch {
+                b'0'..=b'9' => ch - b'0',
+                b'a'..=b'f' => ch - b'a' + 10,
+                _ => return false,
+            };
+            nib == want
+        })
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn contains_ignoring_case() {
+        assert!(contains_ci("Fix Bug in Parser", "bug in"));
+        assert!(contains_ci("ABC", "abc"));
+        assert!(!contains_ci("abc", "abd"));
+        assert!(contains_ci("anything", ""));
+        assert!(contains_ci("Sửa LỖI giao diện", "lỗi")); // non-ASCII falls back to to_lowercase
+        assert!(!contains_ci("ab", "abc"));
+    }
+
+    #[test]
+    fn sha_prefix_on_bytes() {
+        let id = ObjectId::from_hex(b"9adeced0123456789abcdef0123456789abcdef0").unwrap();
+        assert!(sha_prefix(&id, "9adeced"));
+        assert!(sha_prefix(&id, "9a"));
+        assert!(sha_prefix(&id, "9"));
+        assert!(!sha_prefix(&id, "9adecee"));
+        assert!(!sha_prefix(&id, "fix")); // not hex
+        assert!(sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef0"));
+        assert!(!sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef00"));
     }
 }

@@ -1940,6 +1940,7 @@ pub fn help() -> Info {
         k("@", "show / hide the git command log"),
         k("\\", "show / hide the sidebar"),
         k("^l", "reset the layout (bring hidden panels back)"),
+        k("-", "sidebar: close the group the row is in"),
         k("| / w", "diff unified-split / ignore whitespace"),
         k("q", "quit"),
         vec![],

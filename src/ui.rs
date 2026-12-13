@@ -400,7 +400,7 @@ fn draw_search_field(f: &mut Frame, app: &mut App, r: Rect) {
     let icon = if code { " -S " } else { " / " };
     let icon_st = on(bold(BLUE));
     let count = if !q.is_empty() && (!typing || !code) {
-        let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
+        let n = app.match_count();
         format!("{n} found ")
     } else {
         String::new()
@@ -596,7 +596,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("-", "close group")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
@@ -612,11 +612,11 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Ref { idx, .. }) => match app.data.refs[idx].kind {
                 RefKind::Local => {
                     let pr = app.forge.as_ref().map(|f| f.abbr()).unwrap_or("PR");
-                    let mut x = h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("r", "rebase"), ("=", "compare")]);
+                    let mut x = h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("r", "rebase"), ("=", "compare"), ("-", "close group")]);
                     x.insert(6, ("o", pr.to_string()));
                     x
                 }
-                _ => h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("=", "compare")]),
+                _ => h(&[("Space", "checkout"), ("Enter", "go to commit"), ("m", "merge"), ("b", "new branch"), ("d", "delete"), ("=", "compare"), ("-", "close group")]),
             },
             None => vec![],
         },
@@ -766,6 +766,9 @@ fn key_hit(app: &mut App, k: &str, area: Rect) {
         "Esc" => Some((KeyCode::Esc, none)),
         "Tab" => Some((KeyCode::Tab, none)),
         "Space" => Some((KeyCode::Char(' '), none)),
+        "←" => Some((KeyCode::Left, none)),
+        "→" => Some((KeyCode::Right, none)),
+        "↑↓" | "←→" => None,
         _ => {
             let mut cs = k.chars();
             match (cs.next(), cs.next(), cs.next()) {
@@ -787,6 +790,9 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let list_h = inner.height as usize;
     if app.focus == Focus::Refs {
         app.page = list_h;
+    }
+    // keep the selected row in view — unless the mouse wheel scrolled the list away from it
+    if app.focus == Focus::Refs && app.side_follow {
         if app.side_sel < app.side_off {
             app.side_off = app.side_sel;
         }
@@ -942,6 +948,22 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
             f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, sel_bg(focused));
         }
         app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::Side(i)));
+    }
+    // sticky header: scrolled deep into a long group (hundreds of tags), its title row is out of
+    // view — pin it on the first row, with a − at the end; a click on it closes the group (for
+    // mouse users; the key is `-`)
+    let first = app.side_off;
+    if list_h > 1
+        && let Some(h) = (0..=first.min(app.side.len().saturating_sub(1))).rev().find(|&j| matches!(app.side[j], SideItem::Header { .. }))
+        && h < first
+        && let SideItem::Header { title, closed: false, .. } = app.side[h].clone()
+    {
+        let y = inner.y;
+        f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, Style::default().bg(BAR_BG));
+        put(f, inner.x, y, w, &[(&" ".repeat(w as usize), Style::default().bg(BAR_BG))]);
+        put(f, x0, y, w - 1, &[("▾ ", st(FAINT).bg(BAR_BG)), (title, bold(BRIGHT).bg(BAR_BG))]);
+        put(f, inner.right().saturating_sub(2), y, 1, &[("−", bold(BRIGHT).bg(BAR_BG))]);
+        app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::Side(h)));
     }
 }
 
@@ -1142,13 +1164,13 @@ pub(crate) fn commit_bar(app: &App, show_search: bool) -> Option<Vec<(String, St
             let mut v = vec![("/ ".into(), bold(YELLOW)), (mode.into(), st(MAGENTA)), (s.q.clone(), st(FG)), ("█".into(), st(FG))];
             if s.mode == SearchMode::Text && !s.q.is_empty() {
                 // live: the list is already filtered while typing
-                let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
+                let n = app.match_count();
                 v.push((format!("  {n} result{}", if n == 1 { "" } else { "s" }), st(DIM)));
             }
             return Some(v);
         }
         if !s.q.is_empty() {
-            let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
+            let n = app.match_count();
             return Some(vec![(format!("/{}", s.q), st(YELLOW)), (format!(" {mode}"), st(MAGENTA)), (format!(" {n} result{}", if n == 1 { "" } else { "s" }), st(DIM))]);
         }
     }
