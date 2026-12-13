@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TLine, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
+use ratatui_image::protocol::{Protocol, iterm2::Iterm2};
 use ratatui_image::{Image, Resize};
 use unicode_width::UnicodeWidthStr;
 
@@ -513,7 +514,14 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         tx += w + 1;
     }
     let lim = right_x.saturating_sub(1);
-    let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(INK).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
+    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " ");
+    let mut x = put(
+        f,
+        r.x,
+        r.y,
+        lim,
+        &[(" vegit ", bold(INK).bg(BLUE)), (version, st(FAINT)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))],
+    );
     if let Some(b) = &app.data.head_branch {
         if let Some((a, be)) = app.data.ahead_behind(b) {
             let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
@@ -1027,16 +1035,26 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     if !app.text_graph && app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
         let fs = app.picker.font_size();
         let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied()).filter(|&i| i >= off && i < end).map(|i| i - off);
+        // 2× for the iTerm2 protocol (sharp on Retina), see termimg
+        let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
         let img = graph::render(
             &app.rows[off..end],
             gw,
-            &RenderOpts { cell_w: fs.width as f32, cell_h: fs.height as f32, selected: key.sel, selected_rgb: if focused { SEL } else { SEL_DIM }, head },
+            &RenderOpts {
+                cell_w: fs.width as f32 * scale,
+                cell_h: fs.height as f32 * scale,
+                selected: key.sel,
+                selected_rgb: if focused { SEL } else { SEL_DIM },
+                head,
+            },
         );
-        app.graph_cache = app
-            .picker
-            .new_protocol(DynamicImage::ImageRgba8(img), Size::new(gw, (end - off) as u16), Resize::Fit(None))
-            .ok()
-            .map(|p| (key, p));
+        let size = Size::new(gw, (end - off) as u16);
+        let proto = if scale > 1.0 {
+            crate::termimg::iterm2_in_cells(&DynamicImage::ImageRgba8(img), size).map(|data| Protocol::ITerm2(Iterm2 { data, size, is_tmux: false }))
+        } else {
+            app.picker.new_protocol(DynamicImage::ImageRgba8(img), size, Resize::Fit(None)).ok()
+        };
+        app.graph_cache = proto.map(|p| (key, p));
     }
     let r = Rect { x: inner.x, y: inner.y, width: gw, height: (end - off) as u16 };
     if app.text_graph {

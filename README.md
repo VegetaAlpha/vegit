@@ -49,6 +49,19 @@ winget install vegit
 Then run `vegit` inside any git repository (or `vegit path/to/repo`). Press `?` for the
 keys, `:` for the command bar.
 
+## Terminals
+
+vegit draws the commit graph as a picture where the terminal can show one, and with line
+characters (`│ ─ ╭ ╮ ● ○`) everywhere else — it always shows a graph.
+
+| Terminal | Commit graph |
+|---|---|
+| iTerm2, WezTerm | picture (sharp on Retina screens) |
+| kitty, Ghostty | picture |
+| Windows Terminal 1.22+ | picture (Sixel) |
+| VS Code | lines; a picture once `terminal.integrated.enableImages` is on in VS Code's settings |
+| macOS Terminal, older Windows consoles, most Linux terminals | lines |
+
 ## Build from source
 
 Needs [Rust](https://rustup.rs) (stable) and `git`.

@@ -2039,5 +2039,5 @@ pub fn help() -> Info {
         t("MOUSE"),
         vec![("  click = select · double-click = main action · right click = menu · wheel = scroll".into(), Tone::Dim)],
     ];
-    Info { title: "Keyboard shortcuts — vegit".into(), lines, off: 0, width: 118 }
+    Info { title: concat!("Keyboard shortcuts — vegit ", env!("CARGO_PKG_VERSION")).into(), lines, off: 0, width: 118 }
 }

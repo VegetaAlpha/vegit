@@ -20,6 +20,17 @@ fn read_list(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// True the first time `what` is asked for on this machine (one-time tips).
+pub fn first_time(what: &str) -> bool {
+    let mut seen = read_list("seen");
+    if seen.iter().any(|s| s == what) {
+        return false;
+    }
+    seen.push(what.to_string());
+    write_list("seen", &seen);
+    true
+}
+
 fn write_list(name: &str, items: &[String]) {
     if let Some(d) = config_dir() {
         let _ = std::fs::create_dir_all(&d);
@@ -61,7 +72,7 @@ pub fn copy(text: &str) -> bool {
     write!(out, "\x1b]52;c;{b64}\x07").is_ok() && out.flush().is_ok()
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for ch in data.chunks(3) {

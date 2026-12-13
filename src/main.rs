@@ -20,6 +20,7 @@ mod select;
 mod shot;
 mod status;
 mod sys;
+mod termimg;
 mod ui;
 mod ui2;
 
@@ -164,8 +165,19 @@ fn main() -> Result<()> {
     // the terminal's own cursor (shown only in the search field) blinks as a thin bar
     execute!(std::io::stdout(), EnableMouseCapture, SetCursorStyle::BlinkingBar)?;
     // Ask the terminal which image protocol it speaks (kitty / iTerm2 / Sixel); fall back to halfblocks.
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+    let (term_program, lc_terminal) = (std::env::var("TERM_PROGRAM").ok(), std::env::var("LC_TERMINAL").ok());
+    let detected = termimg::Detected {
+        protocol: picker.protocol_type(),
+        capabilities: picker.capabilities(),
+        tmux: picker.tmux_detected(),
+        term_program: term_program.as_deref(),
+        lc_terminal: lc_terminal.as_deref(),
+    };
+    let (protocol, vscode_without_images) = (termimg::choose(&detected), detected.vscode_without_images());
+    picker.set_protocol_type(protocol);
     let mut app = app::App::new(data, picker, Some(loader));
+    app.vscode_without_images = vscode_without_images;
     app.limit = args.limit;
     app.start_services();
     let result = app.run(&mut terminal);
