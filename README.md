@@ -24,6 +24,8 @@ macOS, Windows and Linux.
 - **Undo / redo** (`z` / `Z`) for commits, resets, rebases and more.
 - **Fetch / pull / push** in the background; asks for passwords and SSH passphrases
   only when git needs them.
+- **Remotes** — add, rename, change the URL of or remove a remote right in the sidebar;
+  view a remote, branch, tag or commit on GitHub / GitLab / Gitea / Bitbucket.
 - **Command bar** (`:`) — forgot a key? It lists what you can do with the selected item,
   then every command, with its key.
 

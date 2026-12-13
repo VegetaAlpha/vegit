@@ -25,6 +25,8 @@ use crate::ui2;
 
 // ---- palette (fixed, no settings — see CLAUDE.md) ----
 pub(crate) const BORDER: Color = Color::Rgb(0x5f, 0x66, 0x73);
+/// Tree guide lines in the sidebar (a remote / folder down to its last row): barely there.
+pub(crate) const GUIDE: Color = Color::Rgb(0x3e, 0x42, 0x4b);
 pub(crate) const FOCUS: Color = Color::Rgb(0x7e, 0xc6, 0x99);
 pub(crate) const TITLE: Color = Color::Rgb(0xae, 0xb3, 0xbd);
 pub(crate) const DIM: Color = Color::Rgb(0x8f, 0x95, 0xa1);
@@ -603,9 +605,10 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
     let mut v: Vec<(&'static str, String)> = match app.focus {
         Focus::Refs => match app.side.get(app.side_sel).cloned() {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
+            Some(SideItem::Header { key, .. }) if key == "sec:remotes" => h(&[("Enter", "open / close"), ("n", "add remote")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("-", "close group")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
@@ -817,6 +820,13 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let x0 = inner.x + 1;
     let indent = |depth: u16| x0 + depth * 2;
     let arrow = |closed: bool| if closed { "▸ " } else { "▾ " };
+    // a row at depth d hangs under the open remote / folders above it: a faint │ under each of
+    // their arrows (depth 1 = right under a section title: no line)
+    let guides = |f: &mut Frame, depth: u16, y: u16| {
+        for k in 1..depth {
+            put(f, indent(k), y, 1, &[("│", st(GUIDE))]);
+        }
+    };
     // calm by default: only the current branch and the screen being shown stand out (green);
     // section titles share one look, names are plain text, counts are faint
     for (row, i) in (app.side_off..app.side.len()).take(list_h).enumerate() {
@@ -853,12 +863,27 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             SideItem::Remote { name, count, closed, .. } => {
-                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&name, st(FG))]);
+                // room for "▸ name" before the right-hand text (the name is cut, never overdrawn)
+                let room = w.saturating_sub(indent(1) - inner.x + 2 + 1) as usize;
                 if count == 0 {
-                    right.push(("not fetched".into(), st(DIM)));
+                    // "not fetched" only when it fits next to the whole name
+                    if name.width() + 1 + "not fetched".len() <= room {
+                        right.push(("not fetched".into(), st(DIM)));
+                    }
                 } else if closed {
                     right.push((count.to_string(), st(DIM)));
                 }
+                let rw = right.iter().map(|(t, _)| t.width() + 1).sum::<usize>();
+                // ● = the remote P pushes to (only marked when there is a choice)
+                let def = app.remotes.len() > 1 && app.default_remote().as_deref() == Some(name.as_str());
+                let dot = if def { "● " } else { "" };
+                put(
+                    f,
+                    indent(1),
+                    y,
+                    w.saturating_sub(indent(1) - inner.x),
+                    &[(arrow(closed), st(FAINT)), (dot, st(GREEN)), (&fit(&name, room.saturating_sub(rw + dot.width())), bold(BRIGHT))],
+                );
             }
             SideItem::Folder { label, depth, closed, key } => {
                 // how many branches are inside (shown while it's closed)
@@ -869,6 +894,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     0
                 };
+                guides(f, depth, y);
                 put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(DIM)), (&label, st(TITLE))]);
                 if n > 0 {
                     right.push((n.to_string(), st(DIM)));
@@ -943,6 +969,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                     RefKind::Tag => ("  ", st(FG), st(TITLE)),
                 };
                 let x = indent(depth);
+                guides(f, depth, y);
                 let rw: u16 = right.iter().map(|(t, _)| t.width() as u16 + 1).sum();
                 let avail = w.saturating_sub(x - inner.x + 2 + rw + 1) as usize;
                 put(f, x, y, w.saturating_sub(x - inner.x), &[(icon, icon_style), (&fit(&label, avail), name_style)]);

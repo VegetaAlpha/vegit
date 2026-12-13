@@ -68,6 +68,8 @@ pub struct RepoData {
     pub unpushed: HashMap<String, usize>,
     /// Configured upstream per local branch (`branch.<b>.remote` / `.merge`).
     pub upstreams: HashMap<String, Upstream>,
+    /// `remote.pushDefault`: the remote `P` pushes to (see `App::default_remote`).
+    pub push_default: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +203,8 @@ pub fn open(path: &Path) -> Result<RepoData> {
     let head_id = repo.head_id().ok().map(|id| id.detach());
     let git_dir = std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
     let upstreams = upstreams_gix(&repo, &refs).unwrap_or_else(|| read_upstreams(&workdir));
-    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, loading: true, ..Default::default() })
+    let push_default = repo.config_snapshot().string("remote.pushDefault").map(|s| s.to_string()).filter(|s| !s.is_empty());
+    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, loading: true, ..Default::default() })
 }
 
 /// Upstream of each local branch from the config (`branch.<b>.remote` / `.merge` mapped through

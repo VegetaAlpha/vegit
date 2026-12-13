@@ -18,7 +18,8 @@ use crate::sys;
 pub enum After {
     Fetch,
     Pull { then_push: Option<(String, bool, bool)>, snap: Box<Snap> },
-    Push { branch: String, tags: bool, force: bool, open_pr: bool },
+    /// One push to `remote`; then the same branch goes on to the `rest` (pushing to several remotes).
+    Push { branch: String, remote: String, rest: Vec<String>, done: Vec<String>, tags: bool, force: bool, open_pr: bool },
     Simple { ok_msg: String },
     SubUpdate,
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
@@ -122,26 +123,49 @@ impl App {
                     self.toast(format!("Pull failed: {}", out.error_line()));
                 }
             }
-            After::Push { branch, tags, force, open_pr } => {
+            After::Push { branch, remote, rest, mut done, tags, force, open_pr } => {
                 let text = out.text();
+                let several = !rest.is_empty() || !done.is_empty();
+                // already there before? (said only for a single push)
+                let same = text.contains("Everything up-to-date");
                 if out.ok {
-                    self.toast(if text.contains("Everything up-to-date") { "Everything up-to-date".to_string() } else { format!("Pushed {branch}") });
+                    done.push(remote.clone());
+                    if !rest.is_empty() {
+                        return self.push_job(&branch, rest, done, force, tags, open_pr, false);
+                    }
+                    let tracked = self.data.upstreams.get(&branch).is_some_and(|u| u.remote == remote);
+                    self.toast(if several {
+                        format!("Pushed {branch} → {}", done.join(", "))
+                    } else if same {
+                        format!("Everything up-to-date{}", if tracked || self.remotes.len() < 2 { String::new() } else { format!(" on {remote}") })
+                    } else if tracked || self.remotes.len() < 2 {
+                        format!("Pushed {branch}")
+                    } else {
+                        format!("Pushed {branch} → {remote}")
+                    });
                     self.reload();
                     if open_pr {
                         self.open_pr(Some(branch));
                     }
-                } else if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
-                    let items = vec![
-                        item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }),
-                        item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }),
-                        danger("f", "Force with lease (overwrite origin — only after a rebase)", Act::Push { branch: Some(branch.clone()), force: true, tags }),
-                        SEP,
-                        item("Esc", "Cancel", Act::None),
-                    ];
-                    let _ = force;
-                    self.popups.push(Popup::Menu(Menu::new("Push rejected — origin has commits you don't have", items)));
+                    return;
+                }
+                let before = if done.is_empty() { String::new() } else { format!(" (pushed to {} already)", done.join(", ")) };
+                if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
+                    // pulling only makes sense from the remote the branch tracks
+                    let tracked = self.data.upstreams.get(&branch).is_none_or(|u| u.remote == remote);
+                    let mut items = Vec::new();
+                    if tracked {
+                        items.push(item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }));
+                        items.push(item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }));
+                    }
+                    items.push(danger("f", format!("Force with lease (overwrite {remote} — only after a rebase)"), Act::PushTo { branch: branch.clone(), remotes: vec![remote.clone()], force: true }));
+                    items.push(SEP);
+                    items.push(item("Esc", "Cancel", Act::None));
+                    self.reload();
+                    self.popups.push(Popup::Menu(Menu::new(format!("Push rejected — {remote} has commits you don't have{before}"), items)));
                 } else {
-                    self.toast(format!("Push failed: {}", out.error_line()));
+                    self.toast(format!("Push to {remote} failed: {}{before}", out.error_line()));
+                    self.reload();
                 }
             }
             After::Simple { ok_msg } => {
@@ -945,25 +969,117 @@ impl App {
         self.spawn_job(vec!["pull".into(), mode.into(), "--autostash".into()], "pulling…", After::Pull { then_push, snap: Box::new(snap) });
     }
 
+    /// `P`: the branch goes to the default remote (`default_remote`). Several remotes and no
+    /// way to tell which one: ask once and remember it (`remote.pushDefault`).
     pub fn push_branch(&mut self, branch: &str, force: bool, tags: bool, open_pr: bool) {
-        let remote = self.remote_for(branch);
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
+        }
+        let Some(remote) = self.default_remote() else {
+            let items = self.remotes.iter().take(9).enumerate().map(|(i, (n, u))| item(&(i + 1).to_string(), format!("{n}   {u}"), Act::SetPushDefault(n.clone(), Some(branch.to_string())))).collect();
+            return self.popups.push(Popup::Menu(Menu::new("Push to which remote by default?", items)));
+        };
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, vec![remote], vec![], force, tags, open_pr, first_push);
+    }
+
+    /// The remote `P` pushes to: `remote.pushDefault` (set from the sidebar), else the only
+    /// remote, else origin. None: several remotes and none of those.
+    pub fn default_remote(&self) -> Option<String> {
+        let has = |n: &str| self.remotes.iter().any(|(r, _)| r == n);
+        if let Some(d) = &self.data.push_default
+            && has(d)
+        {
+            return Some(d.clone());
+        }
+        if self.remotes.len() == 1 {
+            return self.remotes.first().map(|(n, _)| n.clone());
+        }
+        has("origin").then(|| "origin".to_string())
+    }
+
+    /// Make `remote` the one `P` pushes to (git's own `remote.pushDefault`, so a plain
+    /// `git push` agrees), then push `then_push` there.
+    pub fn set_push_default(&mut self, remote: &str, then_push: Option<String>) {
+        if self.git_logged(&["config", "remote.pushDefault", remote]).is_none() {
+            return;
+        }
+        self.data.push_default = Some(remote.to_string());
+        self.rebuild_side();
+        self.toast(format!("P now pushes to {remote}"));
+        if let Some(b) = then_push {
+            self.push_branch(&b, false, false, false);
+        }
+    }
+
+    /// Push `branch` to the first of `remotes`; the job goes on with the rest when it succeeds.
+    /// `set_up`: the first one becomes the branch's upstream (`-u`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_job(&mut self, branch: &str, mut remotes: Vec<String>, done: Vec<String>, force: bool, tags: bool, open_pr: bool, set_up: bool) {
+        if remotes.is_empty() {
+            return;
+        }
+        let remote = remotes.remove(0);
         let mut args: Vec<String> = vec!["push".into()];
         if force {
             args.push("--force-with-lease".into());
         }
-        if !self.has_upstream(branch) {
+        if set_up {
             args.push("-u".into());
         }
         if tags {
             args.push("--tags".into());
         }
-        args.push(remote);
-        // push to the configured upstream branch (it may have another name)
+        args.push(remote.clone());
+        // to the tracked remote: the configured upstream branch (it may have another name)
         match self.data.upstreams.get(branch) {
-            Some(u) if !u.merge.is_empty() => args.push(format!("refs/heads/{branch}:{}", u.merge)),
+            Some(u) if !u.merge.is_empty() && u.remote == remote && !set_up => args.push(format!("refs/heads/{branch}:{}", u.merge)),
             _ => args.push(branch.into()),
         }
-        self.spawn_job(args, &format!("pushing {branch}…"), After::Push { branch: branch.into(), tags, force, open_pr });
+        let several = !remotes.is_empty() || !done.is_empty() || self.remotes.len() > 1;
+        let busy = if several { format!("pushing {branch} → {remote}…") } else { format!("pushing {branch}…") };
+        self.spawn_job(args, &busy, After::Push { branch: branch.into(), remote, rest: remotes, done, tags, force, open_pr });
+    }
+
+    /// "Push to…": tick any of the remotes (the default one is ticked), push once. Doesn't
+    /// change the default.
+    pub fn push_to_form(&mut self, branch: Option<String>) {
+        const KEYS: [&str; 12] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"];
+        let Some(branch) = branch.or_else(|| self.data.head_branch.clone()) else { return self.toast("Detached HEAD — check out a branch first") };
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
+        }
+        let def = self.default_remote();
+        let remotes: Vec<(String, String)> = self.remotes.iter().take(KEYS.len()).cloned().collect();
+        let mut fields: Vec<Field> = remotes
+            .iter()
+            .zip(KEYS)
+            .map(|((n, u), k)| {
+                let is_def = def.as_deref() == Some(n.as_str());
+                check(k, n, is_def, &if is_def { format!("default · {u}") } else { u.clone() })
+            })
+            .collect();
+        fields.push(check("f", "Force with lease", false, "overwrite, only after rewriting pushed commits"));
+        let mut f = Form::new(format!("Push '{branch}' to"), fields, "Push", FormKind::PushTo { branch, remotes: remotes.into_iter().map(|(n, _)| n).collect() });
+        f.desc = vec!["Once — P keeps pushing to the default remote".into()];
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The remotes ticked in "Push to…" (the default one first: a first push tracks it).
+    pub fn push_to_submit(&mut self, branch: &str, picked: Vec<String>, force: bool) {
+        if picked.is_empty() {
+            return self.toast("Tick at least one remote");
+        }
+        let mut picked = picked;
+        if let Some(d) = self.default_remote()
+            && let Some(i) = picked.iter().position(|n| *n == d)
+        {
+            let n = picked.remove(i);
+            picked.insert(0, n);
+        }
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, picked, vec![], force, false, false, first_push);
     }
 
     pub fn open_pr(&mut self, branch: Option<String>) {
@@ -1001,6 +1117,178 @@ impl App {
             Ok(()) => self.toast(format!("Opened {}", url.trim_start_matches("https://"))),
             Err(e) => self.toast(format!("Couldn't open the browser: {e}")),
         }
+    }
+
+    // ---------------------------------------------------------------- remotes
+
+    /// Fetch URL of a configured remote.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        self.remotes.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone())
+    }
+
+    /// The web page for a remote / branch / tag, or why there is none.
+    pub fn web_url(&self, w: &Web) -> Result<(String, &'static str), String> {
+        let forge_of = |remote: &str| -> Result<forge::Forge, String> {
+            let url = self.remote_url(remote).ok_or_else(|| format!("No remote named '{remote}'"))?;
+            forge::detect(&url).ok_or_else(|| format!("'{remote}' is not on GitHub / GitLab / Gitea / Bitbucket"))
+        };
+        // `origin/feature/x` → ("origin", "feature/x"); the longest remote name wins
+        let split_remote = |n: &str| -> Option<(String, String)> {
+            self.remotes.iter().filter_map(|(r, _)| n.strip_prefix(&format!("{r}/")).map(|b| (r.clone(), b.to_string()))).min_by_key(|(_, b)| b.len())
+        };
+        let (f, url) = match w {
+            Web::Remote(r) => {
+                let f = forge_of(r)?;
+                let u = f.base.clone();
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Remote) => {
+                let (r, b) = split_remote(n).ok_or_else(|| format!("No remote for {n}"))?;
+                let f = forge_of(&r)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Local) => {
+                let up = self.data.upstreams.get(n).ok_or_else(|| format!("'{n}' isn't on a remote yet — push it first"))?;
+                let b = up.merge.strip_prefix("refs/heads/").unwrap_or(&up.merge).to_string();
+                let f = forge_of(&up.remote)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Tag) => {
+                let f = self.forge.clone().ok_or_else(|| "No GitHub / GitLab / Gitea / Bitbucket remote".to_string())?;
+                let u = f.tag_url(n);
+                (f, u)
+            }
+        };
+        Ok((url, f.name()))
+    }
+
+    pub fn open_web(&mut self, w: &Web) {
+        match self.web_url(w) {
+            Ok((url, _)) => self.open_url(&url),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Re-read refs + remotes after a remote changed, keep the cursor on `select` (a sidebar key).
+    fn remotes_changed(&mut self, select: Option<String>) {
+        self.reload();
+        self.forge = self.remotes.first().and_then(|(_, u)| forge::detect(u));
+        if let Some(k) = select
+            && let Some(i) = self.side.iter().position(|s| s.key() == k)
+        {
+            self.side_sel = i;
+        }
+    }
+
+    pub fn remote_form(&mut self, edit: Option<String>) {
+        let f = match edit {
+            None => {
+                let name = if self.remotes.iter().any(|(n, _)| n == "origin") { "upstream" } else { "origin" };
+                let mut f = Form::new(
+                    "Add remote",
+                    vec![text("n", "Name", name, "origin"), text("u", "URL", "", "git@github.com:owner/repo.git"), check("f", "Fetch it now", true, "git fetch")],
+                    "Add",
+                    FormKind::RemoteAdd,
+                );
+                f.desc = vec!["Another copy of the repo (GitHub, GitLab, a fork…) to fetch / push.".into()];
+                // the name is filled in: start in the URL field
+                f.fi = 1;
+                f
+            }
+            Some(n) => {
+                let url = self.remote_url(&n).unwrap_or_default();
+                Form::new(
+                    format!("Edit remote {n}"),
+                    vec![text("n", "Name", &n, ""), text("u", "URL", &url, ""), note("Local branches keep tracking it after a rename.")],
+                    "Save",
+                    FormKind::RemoteEdit { old: n },
+                )
+            }
+        };
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// Submit of the add / edit remote form. `Err` = show the form again with this message.
+    pub fn remote_submit(&mut self, kind: &FormKind, name: &str, url: &str, fetch: bool) -> Result<(), (String, Option<FormKind>)> {
+        let (n, u) = (name.trim(), url.trim());
+        if n.is_empty() {
+            return Err(("Enter a name".into(), None));
+        }
+        if u.is_empty() {
+            return Err(("Enter the URL".into(), None));
+        }
+        match kind {
+            FormKind::RemoteAdd => {
+                let out = self.git_out(&["remote", "add", n, u]);
+                if !out.ok {
+                    return Err((out.error_line(), None));
+                }
+                // folded like every remote at start (Fork); its branch count shows on the row
+                self.collapsed.insert(format!("remote:{n}"));
+                self.remotes_changed(Some(format!("remote:{n}")));
+                if fetch {
+                    self.spawn_job(vec!["fetch".into(), "--prune".into(), n.into()], &format!("fetching {n}…"), After::Fetch);
+                } else {
+                    self.toast(format!("Added remote {n}"));
+                }
+            }
+            FormKind::RemoteEdit { old } => {
+                let old_url = self.remote_url(old).unwrap_or_default();
+                if n == old && u == old_url {
+                    self.toast("Nothing changed");
+                    return Ok(());
+                }
+                if n != old {
+                    let out = self.git_out(&["remote", "rename", old, n]);
+                    if !out.ok {
+                        return Err((out.error_line(), None));
+                    }
+                    if self.collapsed.remove(&format!("remote:{old}")) {
+                        self.collapsed.insert(format!("remote:{n}"));
+                    }
+                }
+                if u != old_url {
+                    let out = self.git_out(&["remote", "set-url", n, u]);
+                    if !out.ok {
+                        // the rename went through: the form now edits the new name
+                        self.remotes_changed(Some(format!("remote:{n}")));
+                        return Err((out.error_line(), Some(FormKind::RemoteEdit { old: n.to_string() })));
+                    }
+                }
+                self.remotes_changed(Some(format!("remote:{n}")));
+                self.toast(format!("Saved remote {n}"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Ask before removing a remote: say what goes away (nothing on the server).
+    pub fn remote_remove_ask(&mut self, n: String) {
+        let tracking = self.data.upstreams.values().filter(|u| u.remote == n).count();
+        let mut lines = vec![
+            format!("git remote remove {n}"),
+            format!("Its branches ({n}/…) disappear from this computer. Nothing changes on the server."),
+        ];
+        if tracking > 0 {
+            lines.push(if tracking == 1 {
+                "1 local branch stops tracking it (its commits stay).".to_string()
+            } else {
+                format!("{tracking} local branches stop tracking it (their commits stay).")
+            });
+        }
+        lines.push("Add it again with the same URL + fetch to get its branches back.".into());
+        self.exec(confirm(format!("Remove remote {n}?"), lines, "Remove", true, Act::RemoteRemoveNow(n)));
+    }
+
+    pub fn remote_remove(&mut self, n: &str) {
+        if self.git_logged(&["remote", "remove", n]).is_some() {
+            self.collapsed.remove(&format!("remote:{n}"));
+            self.toast(format!("Removed remote {n}"));
+        }
+        self.remotes_changed(Some("sec:remotes".into()));
     }
 
     /// GitHub: open PRs per branch via the `gh` CLI, in the background.
