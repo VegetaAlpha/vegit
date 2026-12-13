@@ -257,8 +257,8 @@ pub struct App {
     pub graph_rect: Option<ratatui::layout::Rect>,
     /// No image protocol (Terminal.app, plain xterm…): draw the graph with characters.
     pub text_graph: bool,
-    /// VS Code's terminal with pictures off: tell once how to get the picture graph.
-    pub vscode_without_images: bool,
+    /// vegit just turned on VS Code's terminal.integrated.enableImages: say so.
+    pub vscode_images_turned_on: bool,
     pub hl: Highlighter,
 
     pub zoom: u8,
@@ -402,7 +402,7 @@ impl App {
             graph_cache: None,
             graph_rect: None,
             text_graph,
-            vscode_without_images: false,
+            vscode_images_turned_on: false,
             hl: Highlighter::default(),
             zoom: 0,
             rev_off: 0,
@@ -530,8 +530,8 @@ impl App {
         self.watch();
         self.load_prs();
         sys::remember_repo(&self.data.workdir);
-        if self.vscode_without_images && sys::first_time("tip-vscode-images") {
-            self.toast("Tip: turn on terminal.integrated.enableImages in VS Code settings for a smoother graph");
+        if self.vscode_images_turned_on {
+            self.toast("Turned on terminal.integrated.enableImages in VS Code — reopen the terminal for the picture graph");
         }
     }
 

@@ -59,7 +59,7 @@ characters (`│ ─ ╭ ╮ ● ○`) everywhere else — it always shows a gra
 | iTerm2, WezTerm | picture (sharp on Retina screens) |
 | kitty, Ghostty | picture |
 | Windows Terminal 1.22+ | picture (Sixel) |
-| VS Code | lines; a picture once `terminal.integrated.enableImages` is on in VS Code's settings |
+| VS Code (also Cursor, Windsurf, VSCodium) | picture — vegit turns on `terminal.integrated.enableImages` the first time (reopen the terminal once); lines if you set it to `false` |
 | macOS Terminal, older Windows consoles, most Linux terminals | lines |
 
 ## Build from source

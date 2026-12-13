@@ -167,17 +167,23 @@ fn main() -> Result<()> {
     // Ask the terminal which image protocol it speaks (kitty / iTerm2 / Sixel); fall back to halfblocks.
     let mut picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
     let (term_program, lc_terminal) = (std::env::var("TERM_PROGRAM").ok(), std::env::var("LC_TERMINAL").ok());
+    let vscode_settings = (term_program.as_deref() == Some("vscode")).then(termimg::vscode::settings_path).flatten();
+    let vscode_setting = vscode_settings.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| termimg::vscode::read(&t));
     let detected = termimg::Detected {
         protocol: picker.protocol_type(),
         capabilities: picker.capabilities(),
         tmux: picker.tmux_detected(),
         term_program: term_program.as_deref(),
         lc_terminal: lc_terminal.as_deref(),
+        vscode_setting,
+        windows: cfg!(windows),
     };
-    let (protocol, vscode_without_images) = (termimg::choose(&detected), detected.vscode_without_images());
-    picker.set_protocol_type(protocol);
+    picker.set_protocol_type(termimg::choose(&detected));
+    // VS Code shows pictures only with terminal.integrated.enableImages: turn it on when nobody
+    // set it (an explicit false stays). It counts from the next terminal VS Code opens.
+    let vscode_images_turned_on = vscode_setting.is_none() && vscode_settings.as_deref().is_some_and(termimg::vscode::turn_on);
     let mut app = app::App::new(data, picker, Some(loader));
-    app.vscode_without_images = vscode_without_images;
+    app.vscode_images_turned_on = vscode_images_turned_on;
     app.limit = args.limit;
     app.start_services();
     let result = app.run(&mut terminal);

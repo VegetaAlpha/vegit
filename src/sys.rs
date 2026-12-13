@@ -20,17 +20,6 @@ fn read_list(name: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// True the first time `what` is asked for on this machine (one-time tips).
-pub fn first_time(what: &str) -> bool {
-    let mut seen = read_list("seen");
-    if seen.iter().any(|s| s == what) {
-        return false;
-    }
-    seen.push(what.to_string());
-    write_list("seen", &seen);
-    true
-}
-
 fn write_list(name: &str, items: &[String]) {
     if let Some(d) = config_dir() {
         let _ = std::fs::create_dir_all(&d);
