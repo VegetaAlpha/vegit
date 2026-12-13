@@ -242,6 +242,11 @@ commit("Spell out high / low next to the arrow", who="jonas", hours=3)
 # remote
 subprocess.run(["git", "clone", "-q", "--bare", demo, bare], check=True)
 git("remote", "add", "origin", bare); git("fetch", "-q", "origin")
+# a second remote (the sidebar marks the one P pushes to)
+up = os.path.join(root, "tideline-upstream.git")
+shutil.rmtree(up, ignore_errors=True)
+subprocess.run(["git", "clone", "-q", "--bare", bare, up], check=True)
+git("remote", "add", "upstream", up); git("fetch", "-q", "upstream")
 for b in ("main", "develop"):
     git("branch", "-q", "--set-upstream-to", f"origin/{b}", b)
 git("checkout", "-q", "develop")
@@ -249,7 +254,9 @@ w("src/week.rs", "")
 os.remove(os.path.join(demo, "src/week.rs"))
 # local, unpushed work on develop
 w("src/format.rs", open(os.path.join(demo,"src/format.rs")).read().replace('format!("{arrow} {h:02}:{m:02}  {:.1} m", e.height)', 'format!("{arrow}  {h:02}:{m:02}  {:>4.1} m", e.height)'))
-commit("Align the height column", who="mira", hours=1)
+# two unrelated changes in one commit: the README shows it being split
+w("README.md", open(os.path.join(demo,"README.md")).read() + "\n```\n▲ high  05:12   5.1 m\n▼ low   11:24   1.3 m\n```\n")
+commit("Align the height column, show sample output", who="mira", hours=1)
 T[0] = now - 50*60
 w("src/cache.rs", open(os.path.join(demo,"src/cache.rs")).read() + "\npub fn clear() -> std::io::Result<()> {\n    std::fs::remove_dir_all(dir())\n}\n")
 git("stash", "push", "-q", "-m", "WIP: cache clear command")
