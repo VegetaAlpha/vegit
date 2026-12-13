@@ -175,6 +175,9 @@ pub struct Search {
     pub typing: bool,
     pub mode: SearchMode,
     pub content_hits: Option<HashSet<ObjectId>>,
+    /// Enter pressed at commit `.0`, the quick jump (titles only) went to `.1`: when git's
+    /// answer comes back and the user has not moved, jump again from `.0` with every match.
+    pub jumped: Option<(usize, usize)>,
 }
 
 /// File content at a revision: `Ok(None)` = binary.
@@ -498,30 +501,16 @@ impl App {
         if self.status.conflicts() > 0 {
             self.goto_conflicts();
         }
-        self.forge = gitcli::remote_url(&self.data.workdir, "origin")
-            .or_else(|| {
-                let r = git::ok(&self.data.workdir, &["remote"]).ok()?;
-                gitcli::remote_url(&self.data.workdir, r.lines().next()?)
-            })
-            .and_then(|u| forge::detect(&u));
+        // origin, else the first remote (load_extras sorted them)
+        self.forge = self.remotes.first().and_then(|(_, u)| forge::detect(u));
     }
 
     fn load_extras(&mut self) {
-        self.stashes = gitcli::stashes(&self.data.workdir);
-        self.worktrees = gitcli::worktrees(&self.data.workdir);
+        let x = gitcli::extras(&self.data.workdir);
+        self.stashes = x.stashes;
+        self.worktrees = x.worktrees;
+        self.remotes = x.remotes;
         self.submodules = gitcli::submodules(&self.data.workdir);
-        let mut remotes: Vec<(String, String)> = Vec::new();
-        for l in git::ok(&self.data.workdir, &["remote", "-v"]).unwrap_or_default().lines() {
-            let mut it = l.split_whitespace();
-            if let (Some(n), Some(u)) = (it.next(), it.next())
-                && !remotes.iter().any(|(x, _)| x == n)
-            {
-                remotes.push((n.to_string(), u.to_string()));
-            }
-        }
-        // origin first
-        remotes.sort_by_key(|(n, _)| (n != "origin", n.clone()));
-        self.remotes = remotes;
     }
 
     /// Start the interactive-only services: password prompts, file watching, PR badges.
@@ -870,6 +859,13 @@ impl App {
             }
             Err(e) => self.toast(format!("Reload failed: {e}")),
         }
+    }
+
+    /// The status is known to be current: the file watcher runs, no change waits to be picked
+    /// up, and it was read after the last quiet window (whose events are dropped). Then opening
+    /// Changes need not run `git status` again — on a big working tree that is most of a second.
+    pub fn status_fresh(&self) -> bool {
+        self.watcher.is_some() && self.fs_dirty.is_none() && self.last_status > self.quiet_until && self.status.error.is_none()
     }
 
     pub fn refresh_status(&mut self) {
@@ -1291,30 +1287,51 @@ impl App {
             self.search = None;
             return;
         }
-        if s.mode == SearchMode::Text {
-            let q = s.q.clone();
-            if let Ok(set) = gitcli::log_ids(&self.data.workdir, &["--all", "-i", "-F", &format!("--grep={q}")])
-                && let Some(s) = &mut self.search
-            {
-                s.content_hits = Some(set);
-            }
+        // message bodies (not kept in memory) and code changes are searched by git, in the
+        // background; a message search already matches titles / authors / SHAs meanwhile
+        let (q, mode) = (s.q.clone(), s.mode);
+        let filter = match mode {
+            SearchMode::Text => vec!["-i".to_string(), "-F".to_string(), format!("--grep={q}")],
+            SearchMode::Content => vec![format!("-S{q}")],
+        };
+        let mut args = vec!["log".to_string(), "--format=%H".to_string(), "--all".to_string()];
+        args.extend(filter);
+        self.spawn_job(args, "searching…", crate::ops::After::Search { q, mode });
+        let from = self.sel;
+        if mode == SearchMode::Text {
+            self.jump_match(1, true);
         }
-        if let Some(s) = &self.search
-            && s.mode == SearchMode::Content
+        let to = self.sel;
+        if let Some(s) = &mut self.search {
+            s.jumped = Some((from, to));
+        }
+    }
+
+    /// The background `git log` of [`finish_search`] is back. Ignored when the search changed
+    /// meanwhile.
+    pub fn search_hits(&mut self, q: &str, mode: SearchMode, out: &git::Out) {
+        let Some(s) = &mut self.search else { return };
+        if s.q != q || s.mode != mode {
+            return;
+        }
+        if !out.ok {
+            return self.toast(format!("search failed: {}", out.error_line()));
+        }
+        let set: HashSet<ObjectId> = out.stdout.lines().filter_map(|l| ObjectId::from_hex(l.trim().as_bytes()).ok()).collect();
+        let n = set.len();
+        s.content_hits = Some(set);
+        let jumped = s.jumped.take();
+        if mode == SearchMode::Content {
+            self.toast(format!("{n} commits added or removed \"{q}\""));
+        }
+        // same result as searching in one go: the first match from where Enter was pressed —
+        // unless the user moved on in the meantime
+        if let Some((from, to)) = jumped
+            && self.sel == to
         {
-            let q = s.q.clone();
-            match gitcli::log_ids(&self.data.workdir, &["--all", &format!("-S{q}")]) {
-                Ok(set) => {
-                    let n = set.len();
-                    if let Some(s) = &mut self.search {
-                        s.content_hits = Some(set);
-                    }
-                    self.toast(format!("{n} commits added or removed \"{q}\""));
-                }
-                Err(e) => self.toast(format!("search failed: {e}")),
-            }
+            self.sel = from;
+            self.jump_match(1, true);
         }
-        self.jump_match(1, true);
     }
 
     // ---------------------------------------------------------------- movement
@@ -2129,7 +2146,7 @@ impl App {
             self.set_zoom(0);
         }
         self.focus = Focus::Commits;
-        self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None });
+        self.search = Some(Search { q: String::new(), typing: true, mode: SearchMode::Text, content_hits: None, jumped: None });
     }
 
     fn key_commits(&mut self, k: &KeyEvent) -> bool {

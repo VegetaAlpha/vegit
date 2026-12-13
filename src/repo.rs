@@ -5,7 +5,7 @@
 //! every write operation goes through the `git` CLI (see `CLAUDE.md`).
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -222,6 +222,24 @@ fn read_upstreams(workdir: &Path) -> HashMap<String, Upstream> {
     m
 }
 
+/// `%(upstream:track,nobracket)`: "ahead 2, behind 1", "ahead 2", "behind 1", "" (even),
+/// "gone" (the upstream branch was deleted → no numbers, like `rev-list` failing before).
+fn parse_track(t: &str) -> Option<(usize, usize)> {
+    if t.trim() == "gone" {
+        return None;
+    }
+    let (mut a, mut b) = (0, 0);
+    for part in t.split(',') {
+        let mut it = part.split_whitespace();
+        match (it.next(), it.next().and_then(|n| n.parse::<usize>().ok())) {
+            (Some("ahead"), Some(n)) => a = n,
+            (Some("behind"), Some(n)) => b = n,
+            _ => {}
+        }
+    }
+    Some((a, b))
+}
+
 const BATCH: usize = 2000;
 
 /// Walk the history newest-first on a background thread, sending batches of commits.
@@ -230,12 +248,9 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
     let (tx, rx) = mpsc::channel();
     let workdir = data.workdir.clone();
     let tips = if all { data.tips() } else { data.head_id.into_iter().collect() };
-    let branches: Vec<(String, String)> = data
-        .refs
-        .iter()
-        .filter(|r| r.kind == RefKind::Local)
-        .filter_map(|r| data.upstreams.get(&r.name).map(|u| (r.name.clone(), u.short.clone())))
-        .collect();
+    // local branches that have an upstream: their ahead / behind is shown
+    let branches: HashSet<String> =
+        data.refs.iter().filter(|r| r.kind == RefKind::Local && data.upstreams.contains_key(&r.name)).map(|r| r.name.clone()).collect();
     // branches never pushed (no upstream) — only worth telling when there is a remote at all
     let has_remote = data.refs.iter().any(|r| r.kind == RefKind::Remote);
     let new_branches: Vec<String> = if has_remote {
@@ -248,18 +263,22 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
         let ab_dir = workdir.clone();
         // ahead/behind via git (uses commit-graph when present, independent of our limit)
         std::thread::spawn(move || {
+            // one git for every branch (was one `rev-list` per branch: slow where starting a
+            // process is slow, e.g. Windows with an antivirus)
             let mut m = HashMap::new();
-            for (b, up) in branches {
-                if let Ok(out) = Command::new("git")
+            if !branches.is_empty()
+                && let Ok(out) = Command::new("git")
                     .current_dir(&ab_dir)
-                    .args(["rev-list", "--left-right", "--count", &format!("refs/heads/{b}...{up}")])
+                    .args(["for-each-ref", "--format=%(refname:short)%1f%(upstream:track,nobracket)", "refs/heads"])
                     .stdin(std::process::Stdio::null())
                     .output()
-                {
-                    let s = String::from_utf8_lossy(&out.stdout);
-                    let mut it = s.split_whitespace().filter_map(|n| n.parse::<usize>().ok());
-                    if let (Some(a), Some(be)) = (it.next(), it.next()) {
-                        m.insert(b, (a, be));
+            {
+                for l in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some((b, track)) = l.split_once('\u{1f}')
+                        && branches.contains(b)
+                        && let Some(ab) = parse_track(track)
+                    {
+                        m.insert(b.to_string(), ab);
                     }
                 }
             }
@@ -421,6 +440,16 @@ pub fn load(path: &Path, limit: usize) -> Result<RepoData> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_upstream_track() {
+        use super::parse_track;
+        assert_eq!(parse_track("ahead 2, behind 1"), Some((2, 1)));
+        assert_eq!(parse_track("ahead 3"), Some((3, 0)));
+        assert_eq!(parse_track("behind 4"), Some((0, 4)));
+        assert_eq!(parse_track(""), Some((0, 0)));
+        assert_eq!(parse_track("gone"), None);
+    }
+
     use super::natural_cmp;
     use std::cmp::Ordering::*;
 

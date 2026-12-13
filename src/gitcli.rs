@@ -6,6 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{bail, Result};
+use gix::bstr::ByteSlice;
 use gix::ObjectId;
 
 pub fn git(workdir: &Path, args: &[&str]) -> Result<String> {
@@ -123,14 +124,96 @@ pub fn parse_stashes(s: &str) -> Vec<StashInfo> {
             let id = ObjectId::from_hex(f.next()?.trim().as_bytes()).ok()?;
             let gs = f.next().unwrap_or("");
             let time = f.next().and_then(|t| t.trim().parse().ok()).unwrap_or(0);
-            // "On main: msg" or "WIP on main: abc123 subject"
-            let (branch, msg) = match gs.split_once(": ") {
-                Some((head, rest)) => (head.trim_start_matches("WIP ").trim_start_matches("On ").trim_start_matches("on ").to_string(), rest.to_string()),
-                None => (String::new(), gs.to_string()),
-            };
-            Some(StashInfo { index, id, msg, branch, time })
+            Some(stash_info(index, id, gs, time))
         })
         .collect()
+}
+
+/// `gs` is the reflog subject: "On main: msg" or "WIP on main: abc123 subject".
+fn stash_info(index: usize, id: ObjectId, gs: &str, time: i64) -> StashInfo {
+    let (branch, msg) = match gs.split_once(": ") {
+        Some((head, rest)) => (head.trim_start_matches("WIP ").trim_start_matches("On ").trim_start_matches("on ").to_string(), rest.to_string()),
+        None => (String::new(), gs.to_string()),
+    };
+    StashInfo { index, id, msg, branch, time }
+}
+
+/// Stashes, worktrees and remotes for the sidebar.
+pub struct Extras {
+    pub stashes: Vec<StashInfo>,
+    pub worktrees: Vec<Worktree>,
+    /// `(name, fetch url)`, `origin` first.
+    pub remotes: Vec<(String, String)>,
+}
+
+/// Read [`Extras`] with gix: no git process (each one costs ~100 ms on a Windows machine with
+/// an antivirus). Falls back to the git commands when gix cannot open the repository.
+pub fn extras(workdir: &Path) -> Extras {
+    let mut x = match gix::open(workdir) {
+        Ok(repo) => Extras { stashes: stashes_gix(&repo), worktrees: worktrees_gix(&repo, workdir), remotes: remotes_gix(&repo) },
+        Err(_) => Extras { stashes: stashes(workdir), worktrees: worktrees(workdir), remotes: remotes(workdir) },
+    };
+    x.remotes.sort_by_key(|(n, _)| (n != "origin", n.clone()));
+    x
+}
+
+/// `git stash list` = the reflog of `refs/stash`, newest first (`stash@{0}`).
+fn stashes_gix(repo: &gix::Repository) -> Vec<StashInfo> {
+    let Ok(r) = repo.find_reference("refs/stash") else { return vec![] };
+    let mut platform = r.log_iter();
+    let Ok(Some(lines)) = platform.rev() else { return vec![] };
+    lines
+        .flatten()
+        .enumerate()
+        .map(|(i, l)| stash_info(i, l.new_oid, &l.message.to_string(), l.signature.time.seconds))
+        .collect()
+}
+
+fn worktrees_gix(repo: &gix::Repository, workdir: &Path) -> Vec<Worktree> {
+    let cur = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
+    let Ok(all) = repo.worktrees_including_main() else { return vec![] };
+    let mut out: Vec<Worktree> = Vec::new();
+    for r in all.flatten() {
+        let path = r.workdir().map(Path::to_path_buf).unwrap_or_else(|| r.git_dir().to_path_buf());
+        let p = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        out.push(Worktree {
+            branch: r.head_name().ok().flatten().map(|n| n.shorten().to_string()),
+            head: r.head_id().ok().map(|id| id.detach()),
+            main: out.is_empty(),
+            current: p == cur,
+            path,
+        });
+    }
+    // like `git worktree list`: the main one first, then the linked ones by path
+    if out.len() > 2 {
+        out[1..].sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    out
+}
+
+fn remotes_gix(repo: &gix::Repository) -> Vec<(String, String)> {
+    repo.remote_names()
+        .iter()
+        .filter_map(|n| {
+            let r = repo.find_remote(n.as_bstr()).ok()?;
+            let url = r.url(gix::remote::Direction::Fetch)?.to_bstring().to_string();
+            Some((n.to_string(), url))
+        })
+        .collect()
+}
+
+/// `(name, fetch url)` from `git remote -v`.
+fn remotes(workdir: &Path) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in git(workdir, &["remote", "-v"]).unwrap_or_default().lines() {
+        let mut it = l.split_whitespace();
+        if let (Some(n), Some(u)) = (it.next(), it.next())
+            && !out.iter().any(|(x, _)| x == n)
+        {
+            out.push((n.to_string(), u.to_string()));
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -182,8 +265,48 @@ pub fn submodules(workdir: &Path) -> Vec<Submodule> {
     if !workdir.join(".gitmodules").exists() {
         return vec![];
     }
+    if let Some(v) = submodules_gix(workdir) {
+        return v;
+    }
     let Ok(s) = git(workdir, &["submodule", "status"]) else { return vec![] };
     parse_submodules(&s)
+}
+
+/// What `git submodule status` prints, read with gix. On Windows that command is a shell script
+/// that starts ~10 processes (2.7 s on a machine with an antivirus); this starts none.
+/// The index records the commit each submodule should be at (a "gitlink" entry); the
+/// submodule's own HEAD is what is checked out.
+fn submodules_gix(workdir: &Path) -> Option<Vec<Submodule>> {
+    use gix::index::entry::{Mode, Stage};
+    let repo = gix::open(workdir).ok()?;
+    let index = repo.index_or_empty().ok()?;
+    // path → (recorded commit, conflicted)
+    let mut links: Vec<(String, ObjectId, bool)> = Vec::new();
+    for e in index.entries().iter().filter(|e| e.mode == Mode::COMMIT) {
+        let path = e.path(&index).to_string();
+        let conflict = e.stage() != Stage::Unconflicted;
+        match links.last_mut() {
+            // a conflict has several stages of the same path, one after another
+            Some(last) if last.0 == path => last.2 |= conflict,
+            _ => links.push((path, e.id, conflict)),
+        }
+    }
+    Some(
+        links
+            .into_iter()
+            .map(|(path, recorded, conflict)| {
+                let checked_out = gix::open(workdir.join(&path)).ok().and_then(|r| r.head_id().ok().map(|id| id.detach()));
+                let state = match checked_out {
+                    _ if conflict => 'U',
+                    None => '-',
+                    Some(id) if id != recorded => '+',
+                    Some(_) => ' ',
+                };
+                let sha = checked_out.unwrap_or(recorded).to_hex_with_len(7).to_string();
+                Submodule { path, sha, state }
+            })
+            .collect(),
+    )
 }
 
 pub fn parse_submodules(s: &str) -> Vec<Submodule> {
@@ -201,9 +324,6 @@ pub fn parse_submodules(s: &str) -> Vec<Submodule> {
 }
 
 /// URL of a remote (`origin` by default).
-pub fn remote_url(workdir: &Path, remote: &str) -> Option<String> {
-    git(workdir, &["remote", "get-url", remote]).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-}
 
 #[cfg(test)]
 mod tests {

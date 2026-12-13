@@ -21,6 +21,9 @@ pub enum After {
     Push { branch: String, tags: bool, force: bool, open_pr: bool },
     Simple { ok_msg: String },
     SubUpdate,
+    /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
+    /// big repo `-S` takes many seconds and used to freeze the screen).
+    Search { q: String, mode: crate::app::SearchMode },
 }
 
 /// Branch positions, for undo / redo.
@@ -153,6 +156,7 @@ impl App {
                 self.toast(if out.ok { "Submodules updated".to_string() } else { out.error_line() });
                 self.reload();
             }
+            After::Search { q, mode } => self.search_hits(&q, mode, &out),
         }
     }
 
