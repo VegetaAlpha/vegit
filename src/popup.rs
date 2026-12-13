@@ -83,6 +83,8 @@ pub enum Act {
     Drop(ObjectId),
     MoveCommit(ObjectId, isize),
     AmendInto(ObjectId),
+    /// Staged changes into the commits that wrote those lines.
+    Absorb,
     CherryPick(Vec<ObjectId>),
     Revert(Vec<ObjectId>),
     ResetForm(ObjectId),

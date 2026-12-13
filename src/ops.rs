@@ -264,12 +264,14 @@ impl App {
                 _ => {}
             }
         }
-        // 4. staged changes that went into a rewritten commit
+        // 4. staged changes that went into a rewritten commit (`--mixed` left the files as they
+        // are, so only the index gets them back)
         if let Some(p) = &target.restage {
-            let mut c = git::command(&self.data.workdir, &["apply", "--index", "--binary", "--whitespace=nowarn", "-"]);
+            let to = if mode == "--mixed" { "--cached" } else { "--index" };
+            let mut c = git::command(&self.data.workdir, &["apply", to, "--binary", "--whitespace=nowarn", "-"]);
             c.env("GIT_OPTIONAL_LOCKS", "0");
             let out = git::run_with(c, Some(p));
-            self.log_cmd("git apply --index (restore staged changes)", &out);
+            self.log_cmd(&format!("git apply {to} (restore staged changes)"), &out);
         }
         // 5. branches created since
         for b in cur.branches.keys() {
@@ -621,6 +623,191 @@ impl App {
         }
     }
 
+    /// Absorb: each staged change goes into the commit of this branch that wrote the lines it
+    /// touches (blame), as fixup commits replayed right after their targets. Changes that don't
+    /// clearly belong to one commit stay staged. One undo step puts everything back.
+    pub fn do_absorb(&mut self) {
+        use crate::absorb;
+        if self.status.staged().next().is_none() {
+            return self.toast("Stage the fixes first — absorb moves staged changes into the commits that wrote those lines");
+        }
+        if self.status.op.is_some() {
+            return self.toast("A merge / rebase is in progress — finish or abort it first");
+        }
+        let (Some(branch), Some(head0)) = (self.data.head_branch.clone(), self.data.head_id) else {
+            return self.toast("Check out a branch first (HEAD is detached)");
+        };
+        let w = self.data.workdir.clone();
+        // the branch's own commits, newest first: not on another local branch, a tag or a remote
+        // (its own upstream excepted: those can be pushed again with force-with-lease); stop at a merge
+        let excl_cur = format!("--exclude={branch}");
+        let excl_up = self.data.upstreams.get(&branch).map(|u| format!("--exclude={}", u.short));
+        let mut args = vec!["rev-list", "--parents", "--max-count=50", "HEAD", "--not", &excl_cur, "--branches"];
+        if let Some(e) = &excl_up {
+            args.push(e);
+        }
+        args.extend(["--remotes", "--tags"]);
+        let mut own: Vec<ObjectId> = Vec::new();
+        let mut oldest_parent: Option<String> = None;
+        for l in git::ok(&w, &args).unwrap_or_default().lines() {
+            let ids: Vec<&str> = l.split_whitespace().collect();
+            if ids.len() > 2 {
+                break;
+            }
+            let Some(id) = ids.first().and_then(|s| ObjectId::from_hex(s.as_bytes()).ok()) else { break };
+            own.push(id);
+            oldest_parent = ids.get(1).map(|s| s.to_string());
+        }
+        if own.is_empty() {
+            return self.toast("No commits of this branch to absorb into (its commits are all on another branch or a remote)");
+        }
+        let rank: HashMap<String, usize> = own.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
+
+        let diff = git::ok(&w, &["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap_or_default();
+        let (files, mut left) = absorb::parse_diff(&diff);
+        // blame every file at once (one git process each, in parallel), only back to the branch's start
+        let range = match &oldest_parent {
+            Some(p) => format!("{p}..HEAD"),
+            None => "HEAD".into(),
+        };
+        let blames: Vec<Vec<String>> = std::thread::scope(|s| {
+            let hs: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let (w, range, path) = (&w, &range, &f.path);
+                    s.spawn(move || git::ok(w, &["blame", "--porcelain", range, "--", path]).map(|o| absorb::parse_blame(&o)).unwrap_or_default())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        // target rank → (file, hunk) pairs
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+        for (fi, f) in files.iter().enumerate() {
+            for (hi, h) in f.hunks.iter().enumerate() {
+                match absorb::owner(h, &blames[fi], &rank) {
+                    Some(r) => groups.entry(r).or_default().push((fi, hi)),
+                    None => left += 1,
+                }
+            }
+        }
+        if groups.is_empty() {
+            return self.toast("Nothing absorbed: no staged change clearly belongs to one commit of this branch (new lines, or lines from several commits)");
+        }
+
+        // build one fixup commit per target on top of HEAD, in a temporary index: nothing in the
+        // repo changes if a step fails
+        let tmp_index = self.data.git_dir.join("vegit-absorb-index");
+        let tmp = |args: &[&str], input: Option<&str>| {
+            let mut c = git::command(&w, args);
+            c.env("GIT_INDEX_FILE", &tmp_index);
+            git::run_with(c, input)
+        };
+        let mut cur = head0;
+        let mut applied: HashMap<usize, Vec<(usize, isize)>> = HashMap::new();
+        let mut fixups: Vec<(ObjectId, ObjectId)> = Vec::new(); // (fixup, target)
+        let mut failed: Option<String> = None;
+        for (&r, hunks) in groups.iter().rev() {
+            let target = own[r];
+            let mut patch = String::new();
+            let mut by_file: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+            for &(fi, hi) in hunks {
+                by_file.entry(fi).or_default().push(hi);
+            }
+            for (fi, his) in &by_file {
+                patch.push_str(&absorb::file_patch(&files[*fi], his, applied.get(fi).map(Vec::as_slice).unwrap_or(&[])));
+            }
+            let cs = cur.to_string();
+            let out = tmp(&["read-tree", &cs], None);
+            let out = if out.ok { tmp(&["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"], Some(&patch)) } else { out };
+            let tree = if out.ok { tmp(&["write-tree"], None) } else { out };
+            if !tree.ok {
+                failed = Some(tree.error_line());
+                break;
+            }
+            let subject = self.commit_of(&target).map(|c| c.summary).or_else(|| git::ok(&w, &["log", "-1", "--format=%s", &target.to_string()]).ok().map(|s| s.trim().to_string())).unwrap_or_default();
+            let msg = format!("fixup! {subject}");
+            let made = git::ok(&w, &["commit-tree", tree.stdout.trim(), "-p", &cs, "-m", &msg]);
+            let Some(id) = made.ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok()) else {
+                failed = Some("couldn't create the fixup commit".into());
+                break;
+            };
+            fixups.push((id, target));
+            cur = id;
+            for (fi, his) in by_file {
+                let a = applied.entry(fi).or_default();
+                a.extend(his.iter().map(|&hi| (hi, files[fi].hunks[hi].new_len as isize - files[fi].hunks[hi].old_len as isize)));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_index);
+        if let Some(e) = failed {
+            return self.toast(format!("Absorb failed, nothing changed: {e}"));
+        }
+        let oldest_target = own[*groups.keys().next_back().unwrap_or(&0)];
+        let base = self.parent_of(&oldest_target);
+        let pushed = self.data.upstreams.get(&branch).is_some_and(|u| git::run(&w, &["merge-base", "--is-ancestor", &oldest_target.to_string(), &u.short]).ok);
+        if let Some(why) = self.rewrite_blocker(base, None) {
+            return self.toast(why);
+        }
+        // what stays staged afterwards (HEAD with the fixups → the index as it is now)
+        let cs = cur.to_string();
+        let index_tree = git::ok(&w, &["write-tree"]).unwrap_or_default();
+        let rest = git::run(&w, &["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", &cs, index_tree.trim()]).stdout;
+        let mut before = self.snap("absorb");
+        // undo: HEAD back with --mixed (files untouched), then the staged changes on the index again
+        before.restage = Some(git::run(&w, &["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv"]).stdout);
+        before.mode = "--mixed";
+        let h0 = head0.to_string();
+        if self.git_logged(&["update-ref", "-m", "vegit: absorb", "HEAD", &cs, &h0]).is_none() {
+            return;
+        }
+        // replay: each fixup right after the commit it fixes
+        let mut plan: Vec<(RAction, ObjectId)> = Vec::new();
+        for c in self.chain(base) {
+            if fixups.iter().any(|(f, _)| *f == c) {
+                continue;
+            }
+            plan.push((RAction::Pick, c));
+            plan.extend(fixups.iter().filter(|(_, t)| *t == c).map(|(f, _)| (RAction::Fixup, *f)));
+        }
+        let n = self.undo.len();
+        self.rewrite("Absorbed", base, plan, vec![], false);
+        self.undo.truncate(n);
+        self.undo.push(before);
+        self.redo.clear();
+        if self.status.op.is_some() {
+            return self.toast("Stopped on a conflict — resolve and continue, or abort to put everything back");
+        }
+        if git::ok(&w, &["rev-parse", "HEAD"]).is_ok_and(|s| s.trim() == cs) {
+            // the rebase didn't run: take the fixup commits away again
+            self.do_undo();
+            return;
+        }
+        // the rebase's autostash gave the staged changes back unstaged: stage the rest again
+        let same = git::ok(&w, &["rev-parse", "HEAD^{tree}", &format!("{cs}^{{tree}}")]).is_ok_and(|s| {
+            let v: Vec<&str> = s.lines().collect();
+            v.len() == 2 && v[0] == v[1]
+        });
+        if !rest.trim().is_empty() && same {
+            self.git_logged(&["reset", "-q"]);
+            let mut c = git::command(&w, &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            let out = git::run_with(c, Some(&rest));
+            self.log_cmd("git apply --cached (stage the changes absorb left)", &out);
+        }
+        self.reload();
+        let moved = groups.values().map(Vec::len).sum::<usize>();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut msg = format!("Absorbed {moved} change{} into {} commit{}", s(moved), groups.len(), s(groups.len()));
+        if left > 0 {
+            msg.push_str(&format!(" · {left} left staged (no single commit owns those lines)"));
+        }
+        if pushed {
+            msg.push_str(" · rewrote pushed commits: push with force-with-lease");
+        }
+        self.toast(msg);
+        self.select_head();
+    }
+
     /// Why history from `base` to HEAD can't be rewritten (or None).
     fn rewrite_blocker(&self, base: Option<ObjectId>, target: Option<ObjectId>) -> Option<String> {
         if self.status.op.is_some() {
@@ -959,7 +1146,7 @@ impl App {
         // aborting the rebase of "amend into commit": also drop the fixup commit it made
         if what == "--abort"
             && out.ok
-            && self.undo.last().is_some_and(|u| u.label == "amend into commit")
+            && self.undo.last().is_some_and(|u| u.label == "amend into commit" || u.label == "absorb")
             && git::ok(&self.data.workdir, &["log", "-1", "--format=%s"]).is_ok_and(|s| s.starts_with("fixup! "))
         {
             self.reload();

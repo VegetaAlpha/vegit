@@ -1,5 +1,6 @@
 //! vegit — a fast git TUI (lazygit speed, Fork clarity). macOS & Windows.
 
+mod absorb;
 mod app;
 mod askpass;
 mod changes;
