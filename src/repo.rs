@@ -63,6 +63,9 @@ pub struct RepoData {
     pub loading: bool,
     /// `(ahead, behind)` per local branch vs `origin/<branch>` (from `git rev-list`).
     pub ahead_behind: HashMap<String, (usize, usize)>,
+    /// Local branches with no upstream (never pushed): how many of their commits are on no
+    /// remote at all. Only filled when the repo has a remote.
+    pub unpushed: HashMap<String, usize>,
     /// Configured upstream per local branch (`branch.<b>.remote` / `.merge`).
     pub upstreams: HashMap<String, Upstream>,
 }
@@ -79,7 +82,7 @@ pub struct Upstream {
 pub enum LoadMsg {
     Batch(Vec<CommitInfo>),
     Done { truncated: bool },
-    AheadBehind(HashMap<String, (usize, usize)>),
+    AheadBehind(HashMap<String, (usize, usize)>, HashMap<String, usize>),
     Failed(String),
 }
 
@@ -120,7 +123,10 @@ impl RepoData {
                 self.truncated = truncated;
                 self.loading = false;
             }
-            LoadMsg::AheadBehind(m) => self.ahead_behind = m,
+            LoadMsg::AheadBehind(m, u) => {
+                self.ahead_behind = m;
+                self.unpushed = u;
+            }
             LoadMsg::Failed(_) => self.loading = false,
         }
         None
@@ -230,6 +236,13 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
         .filter(|r| r.kind == RefKind::Local)
         .filter_map(|r| data.upstreams.get(&r.name).map(|u| (r.name.clone(), u.short.clone())))
         .collect();
+    // branches never pushed (no upstream) — only worth telling when there is a remote at all
+    let has_remote = data.refs.iter().any(|r| r.kind == RefKind::Remote);
+    let new_branches: Vec<String> = if has_remote {
+        data.refs.iter().filter(|r| r.kind == RefKind::Local && !data.upstreams.contains_key(&r.name)).map(|r| r.name.clone()).collect()
+    } else {
+        vec![]
+    };
     std::thread::spawn(move || {
         let ab_tx = tx.clone();
         let ab_dir = workdir.clone();
@@ -250,7 +263,20 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
                     }
                 }
             }
-            let _ = ab_tx.send(LoadMsg::AheadBehind(m));
+            // commits of a never-pushed branch that no remote has yet
+            let mut u = HashMap::new();
+            for b in new_branches {
+                if let Ok(out) = Command::new("git")
+                    .current_dir(&ab_dir)
+                    .args(["rev-list", "--count", &format!("refs/heads/{b}"), "--not", "--remotes"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    && let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<usize>()
+                {
+                    u.insert(b, n);
+                }
+            }
+            let _ = ab_tx.send(LoadMsg::AheadBehind(m, u));
         });
         if let Err(e) = walk(&workdir, tips, 0, limit, &tx) {
             let _ = tx.send(LoadMsg::Failed(e.to_string()));
@@ -383,7 +409,7 @@ pub fn load(path: &Path, limit: usize) -> Result<RepoData> {
         let Ok(msg) = rx.recv() else { break };
         match msg {
             LoadMsg::Done { .. } | LoadMsg::Failed(_) => done = true,
-            LoadMsg::AheadBehind(_) => got_ab = true,
+            LoadMsg::AheadBehind(..) => got_ab = true,
             _ => {}
         }
         if let Some(b) = data.apply(msg) {

@@ -190,7 +190,22 @@ impl App {
                 if self.data.head_branch.as_deref() == Some(n.as_str()) {
                     return self.toast("Can't delete the checked-out branch");
                 }
-                self.delete_branch(&n, false)
+                // always ask first (one question, even for an unmerged branch): say whether its
+                // commits live on elsewhere and whether the remote still has a copy
+                let wd = self.data.workdir.clone();
+                let in_head = crate::git::ok(&wd, &["merge-base", "--is-ancestor", &n, "HEAD"]).is_ok();
+                let up = self.data.upstreams.get(&n).map(|u| u.short.clone());
+                let in_up = up.as_ref().is_some_and(|u| crate::git::ok(&wd, &["merge-base", "--is-ancestor", &n, u]).is_ok());
+                let mut lines = vec![if in_head || in_up {
+                    "Its commits are already merged — nothing is lost.".to_string()
+                } else {
+                    "Not merged: its commits aren't in your current branch.".to_string()
+                }];
+                if let Some(u) = &up {
+                    lines.push(format!("The remote copy {u} stays (only this computer's branch goes)."));
+                }
+                lines.push("z brings it back while vegit is open.".into());
+                self.exec(confirm(format!("Delete branch {n}?"), lines, "Delete", true, Act::ForceDeleteBranch(n)))
             }
             Act::ForceDeleteBranch(n) => self.delete_branch(&n, true),
             Act::DeleteRemoteBranch(n) => {
@@ -801,7 +816,7 @@ impl App {
                     m.step(-1);
                     self.popups.push(Popup::Menu(m));
                 }
-                KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') => {}
                 KeyCode::Enter => {
                     if let Some(Some(it)) = m.items.get(m.sel) {
                         if let Some(d) = &it.dis {
@@ -831,14 +846,14 @@ impl App {
             },
             Popup::Confirm(c) => match k.code {
                 KeyCode::Char('y') | KeyCode::Enter => self.exec(c.act),
-                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {}
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q' | 'Q') => {}
                 _ => self.popups.push(Popup::Confirm(c)),
             },
             Popup::Info(mut i) => {
                 let max = i.lines.len().saturating_sub(self.info_vis.max(1));
                 i.off = i.off.min(max);
                 match k.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('?') => {}
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q' | 'Q') | KeyCode::Char('?') => {}
                 KeyCode::Down => {
                     i.off += 1;
                     self.popups.push(Popup::Info(i));
@@ -2013,6 +2028,7 @@ pub fn help() -> Info {
         sy("●", Tone::Good, "current branch"),
         sy("↑2", Tone::Good, "2 commits to push"),
         sy("↓1", Tone::Warn, "1 commit to pull"),
+        sy("new", Tone::Normal, "branch never pushed — not on the remote yet (↑ = its commits no remote has)"),
         sy("#12✓", Tone::Good, "open Pull Request #12 (GitLab: Merge Request !12) — ✓ CI passed · ✗ failed · … running"),
         sy("⌂", Tone::Key, "branch is open in another worktree"),
         sy("☁", Tone::Dim, "(graph) on the server too: local branch = remote, nothing to push or pull"),
