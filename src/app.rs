@@ -772,7 +772,7 @@ impl App {
                     self.load_done = true;
                 }
                 LoadMsg::Done { .. } => self.load_done = true,
-                LoadMsg::AheadBehind(_) => self.ab_done = true,
+                LoadMsg::AheadBehind(..) => self.ab_done = true,
                 LoadMsg::Batch(_) => {}
             }
             if let Some(batch) = self.data.apply(m) {
@@ -831,6 +831,7 @@ impl App {
         match repo::open(&self.data.workdir) {
             Ok(mut d) => {
                 d.ahead_behind = std::mem::take(&mut self.data.ahead_behind);
+                d.unpushed = std::mem::take(&mut self.data.unpushed);
                 // load at least as much as was there, so the selection is still in it
                 let count = self.limit.max(self.data.commits.len());
                 self.loader = Some(repo::spawn_history(&d, count, self.scope_all));
@@ -1772,7 +1773,7 @@ impl App {
         if let Some(b) = &mut self.blame {
             let n = b.lines.len();
             match k.code {
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('B') | KeyCode::Enter => self.blame = None,
+                KeyCode::Esc | KeyCode::Char('q' | 'Q') | KeyCode::Char('B') | KeyCode::Enter => self.blame = None,
                 KeyCode::Down => b.off = (b.off + 1).min(n.saturating_sub(1)),
                 KeyCode::Up => b.off = b.off.saturating_sub(1),
                 KeyCode::PageDown | KeyCode::Char(' ') => b.off = (b.off + 20).min(n.saturating_sub(1)),
@@ -1839,7 +1840,7 @@ impl App {
     fn key_global(&mut self, k: &KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let act = match k.code {
-            KeyCode::Char('q') => Act::Quit,
+            KeyCode::Char('q' | 'Q') => Act::Quit, // Q too: Caps Lock on
             // `/` searches commits from any panel that doesn't use it itself
             KeyCode::Char('/') if !ctrl => return self.start_search(),
             KeyCode::Char('?') => Act::Help,
