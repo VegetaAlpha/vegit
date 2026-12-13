@@ -627,6 +627,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
             Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
+            Some(SideItem::Parent) => h(&[("Enter", "back to the parent repo")]),
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
             Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("d", "drop"), ("R", "rename")]),
@@ -850,6 +851,12 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
         let y = inner.y + row as u16;
         let mut right: Vec<(String, Style)> = Vec::new();
         match app.side[i].clone() {
+            SideItem::Parent => {
+                let p = app.data.superproject.clone().unwrap_or_default();
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                put(f, x0, y, w - 1, &[("‹ ", st(DIM)), (&fit(&name, w.saturating_sub(12) as usize), st(DIM))]);
+                right.push(("parent repo".into(), st(FAINT)));
+            }
             SideItem::Repo => {
                 let name = app.data.workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 put(f, x0, y, w - 1, &[(&fit(&name, w.saturating_sub(2) as usize), bold(BRIGHT))]);

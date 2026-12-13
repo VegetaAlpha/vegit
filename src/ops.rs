@@ -1977,6 +1977,20 @@ let before_head = before.head_id;
 
     // ---------------------------------------------------------------- worktrees / submodules / repos
 
+    /// From a submodule back to the repo it belongs to, with the submodule selected there.
+    pub fn open_parent(&mut self) {
+        let Some(parent) = self.data.superproject.clone() else { return self.toast("This repo isn't a submodule") };
+        let child = self.data.workdir.clone();
+        self.switch_repo(parent);
+        let rel = child.strip_prefix(&self.data.workdir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        if let Some(i) = self.submodules.iter().position(|s| s.path == rel)
+            && let Some(row) = self.side.iter().position(|it| matches!(it, crate::app::SideItem::Submodule(j) if *j == i))
+        {
+            self.focus = Focus::Refs;
+            self.side_sel = row;
+        }
+    }
+
     pub fn switch_repo(&mut self, path: PathBuf) {
         match crate::repo::open(&path) {
             Ok(data) => {

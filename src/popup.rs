@@ -151,6 +151,8 @@ pub enum Act {
     /// Full details and message of a commit
     CommitInfo(ObjectId),
     RecentRepos,
+    /// This repo is a submodule: open the repo it belongs to.
+    OpenParent,
     /// The clone form (URL prefilled).
     CloneForm(String),
     OpenRepo(std::path::PathBuf),
