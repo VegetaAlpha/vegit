@@ -1,11 +1,10 @@
 #!/bin/bash
-# Publish a built release: scripts/publish.sh v0.1.0 [--winget]
+# After the Release workflow has published a tag (it builds every platform and creates the
+# release in VegetaAlpha/vegit): scripts/publish.sh v0.1.0 [--winget]
 #
-#  1. downloads the archives the Release workflow attached to the (private) VegetaAlpha/vegit-src
-#     release of that tag,
-#  2. creates the same release in the public VegetaAlpha/vegit (binaries + README),
-#  3. updates Formula/vegit.rb in VegetaAlpha/homebrew-tap,
-#  4. writes the winget manifests; with --winget also opens the pull request to
+#  1. downloads that release's archives (only to compute their checksums),
+#  2. updates Formula/vegit.rb in VegetaAlpha/homebrew-tap,
+#  3. writes the winget manifests; with --winget also opens the pull request to
 #     microsoft/winget-pkgs (from your fork).
 #
 # Runs with your own `gh` login — no token is stored in GitHub.
@@ -14,7 +13,6 @@ set -euo pipefail
 TAG=${1:?usage: scripts/publish.sh vX.Y.Z [--winget]}
 WINGET=${2:-}
 VER=${TAG#v}
-SRC=VegetaAlpha/vegit-src
 PUB=VegetaAlpha/vegit
 TAP=VegetaAlpha/homebrew-tap
 ID=VegetaAlpha.vegit
@@ -23,36 +21,13 @@ trap 'rm -rf "$W"' EXIT
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 url() { echo "https://github.com/$PUB/releases/download/$TAG/vegit-$TAG-$1"; }
 
-echo "==> downloading $TAG from $SRC"
-gh release download "$TAG" -R "$SRC" -D "$W/dist"
+echo "==> downloading $TAG from $PUB"
+gh release download "$TAG" -R "$PUB" -D "$W/dist" -p 'vegit-*'
 MAC_ARM="$W/dist/vegit-$TAG-aarch64-apple-darwin.tar.gz"
 MAC_X86="$W/dist/vegit-$TAG-x86_64-apple-darwin.tar.gz"
 LINUX="$W/dist/vegit-$TAG-x86_64-unknown-linux-gnu.tar.gz"
 WIN="$W/dist/vegit-$TAG-x86_64-pc-windows-msvc.zip"
 for f in "$MAC_ARM" "$MAC_X86" "$LINUX" "$WIN"; do [ -f "$f" ] || { echo "missing $f"; exit 1; }; done
-
-echo "==> public release in $PUB"
-cat > "$W/notes.md" <<EOF
-## Install
-
-**macOS / Linux (Homebrew)**
-
-    brew install VegetaAlpha/tap/vegit
-
-**Windows (winget)**
-
-    winget install vegit
-
-**Manual:** download the archive for your system below, unpack it and put \`vegit\` (\`vegit.exe\`)
-in a folder on your PATH. Needs \`git\` installed.
-
-SHA-256 checksums are in \`SHA256SUMS.txt\`.
-EOF
-if gh release view "$TAG" -R "$PUB" >/dev/null 2>&1; then
-  gh release upload "$TAG" -R "$PUB" --clobber "$W"/dist/*
-else
-  gh release create "$TAG" -R "$PUB" --title "vegit $TAG" --notes-file "$W/notes.md" "$W"/dist/*
-fi
 
 echo "==> Homebrew formula in $TAP"
 gh repo clone "$TAP" "$W/tap" -- -q
@@ -63,7 +38,7 @@ class Vegit < Formula
   desc "Fast git client in the terminal: commit graph, staging, history editing"
   homepage "https://github.com/$PUB"
   version "$VER"
-  license :cannot_represent
+  license "MIT"
 
   on_macos do
     on_arm do
@@ -144,7 +119,7 @@ Publisher: VegetaAlpha
 PublisherUrl: https://github.com/VegetaAlpha
 PackageName: vegit
 PackageUrl: https://github.com/$PUB
-License: Proprietary
+License: MIT
 LicenseUrl: https://github.com/$PUB/blob/main/LICENSE
 ShortDescription: Fast git client in the terminal - commit graph, staging, history editing.
 Moniker: vegit

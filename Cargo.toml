@@ -2,6 +2,10 @@
 name = "vegit"
 version = "0.1.7"
 edition = "2024"
+description = "A fast git client in the terminal: commit graph, staging, history editing"
+license = "MIT"
+repository = "https://github.com/VegetaAlpha/vegit"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
