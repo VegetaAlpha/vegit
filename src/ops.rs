@@ -22,6 +22,8 @@ pub enum After {
     Push { branch: String, remote: String, rest: Vec<String>, done: Vec<String>, tags: bool, force: bool, open_pr: bool },
     Simple { ok_msg: String },
     SubUpdate,
+    /// `git clone` into `dest`: open it when done.
+    Clone { dest: PathBuf },
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
     /// big repo `-S` takes many seconds and used to freeze the screen).
     Search { q: String, mode: crate::app::SearchMode },
@@ -106,9 +108,16 @@ impl App {
         // the remote was just switched to SSH to sign in: run the command again
         if !out.ok
             && self.auth_retry
-            && let Some(a) = args
+            && let Some(mut a) = args
         {
             self.auth_retry = false;
+            // a clone switched to its SSH address: the URL argument changes
+            if let (After::Clone { .. }, Some(u)) = (&after, self.clone_url_swap.take())
+                && let Some(i) = a.iter().position(|x| Some(x) == self.cloning.as_ref())
+            {
+                a[i] = u.clone();
+                self.cloning = Some(u);
+            }
             return self.spawn_job(a, "trying again over SSH…", after);
         }
         match after {
@@ -189,6 +198,15 @@ impl App {
                     self.toast(crate::auth::explain(&out.text()).unwrap_or_else(|| out.error_line()));
                 }
                 self.reload();
+            }
+            After::Clone { dest } => {
+                self.cloning = None;
+                if out.ok {
+                    self.switch_repo(dest.clone());
+                    self.toast(format!("Cloned into {}", crate::ui::home_path(&dest)));
+                } else {
+                    self.toast(fail("Clone failed", &out));
+                }
             }
             After::SubUpdate => {
                 self.toast(if out.ok { "Submodules updated".to_string() } else { out.error_line() });
@@ -1133,6 +1151,93 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------- clone / start screen
+
+    /// Rows of the start screen: "Clone a repository…", then the recent repos.
+    pub fn start_items(&self) -> Vec<Option<PathBuf>> {
+        let mut v = vec![None];
+        v.extend(sys::recent_repos().into_iter().take(15).map(Some));
+        v
+    }
+
+    pub fn key_start(&mut self, k: ratatui::crossterm::event::KeyEvent) {
+        use ratatui::crossterm::event::KeyCode;
+        let n = self.start_items().len();
+        match k.code {
+            KeyCode::Up => self.start_sel = self.start_sel.saturating_sub(1),
+            KeyCode::Down => self.start_sel = (self.start_sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => self.start_sel = 0,
+            KeyCode::End => self.start_sel = n.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.start_open(),
+            KeyCode::Char('c' | 'n') => self.clone_form(""),
+            KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('?') => self.exec(Act::Help),
+            _ => {}
+        }
+    }
+
+    /// Enter on a start-screen row: clone, or open that repo.
+    pub fn start_open(&mut self) {
+        match self.start_items().get(self.start_sel).cloned() {
+            Some(None) => self.clone_form(""),
+            Some(Some(p)) => self.switch_repo(p),
+            None => {}
+        }
+    }
+
+    /// Where a clone goes by default: next to the open repo, or into the folder vegit started in.
+    fn clone_parent(&self) -> PathBuf {
+        let w = &self.data.workdir;
+        if self.start { w.clone() } else { w.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| w.clone()) }
+    }
+
+    pub fn clone_form(&mut self, url: &str) {
+        let parent = crate::ui::home_path(&self.clone_parent());
+        let mut f = Form::new(
+            "Clone a repository",
+            vec![
+                text("u", "URL", url, "https://github.com/owner/repo.git  ·  git@github.com:owner/repo.git"),
+                text("p", "Into folder", &parent, ""),
+                text("n", "Folder name (optional)", "", "taken from the URL"),
+            ],
+            "Clone",
+            FormKind::Clone,
+        );
+        f.desc = vec!["The repo goes into <folder>/<name>, then vegit opens it".into()];
+        f.width = 80;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The clone form was sent: check it, then clone (Err: the message, the form stays).
+    pub fn clone_submit(&mut self, url: &str, parent: &str, name: &str) -> Result<(), String> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("Paste the repository URL".into());
+        }
+        let name = match name.trim() {
+            "" => crate::clone::repo_name(url).ok_or("Can't tell a folder name from this URL — type one")?,
+            n => n.to_string(),
+        };
+        let parent = crate::clone::expand_home(if parent.trim().is_empty() { "." } else { parent });
+        if !parent.is_dir() {
+            return Err(format!("No such folder: {}", parent.display()));
+        }
+        let dest = parent.join(&name);
+        if !crate::clone::free(&dest) {
+            return Err(format!("'{name}' already exists in that folder — type another folder name"));
+        }
+        self.start_clone(url, dest);
+        Ok(())
+    }
+
+    /// `git clone` in the background; the repo opens when it is done.
+    pub fn start_clone(&mut self, url: &str, dest: PathBuf) {
+        let name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        self.cloning = Some(url.to_string());
+        self.clone_url_swap = None;
+        self.spawn_job(vec!["clone".into(), url.into(), dest.display().to_string()], &format!("cloning {name}…"), After::Clone { dest });
+    }
+
     // ---------------------------------------------------------------- signing in (HTTPS)
 
     /// git (or ssh) asks something through askpass. A "Username for 'https://host'" prompt first
@@ -1175,15 +1280,19 @@ impl App {
         }
         for (n, u) in mine.iter().take(3) {
             if let Some(url) = auth::ssh_url(u) {
-                v.push(SignIn::Ssh { remote: n.clone(), url });
+                v.push(SignIn::Ssh { remote: Some(n.clone()), url });
             }
+        }
+        let cloning = self.cloning.clone().filter(|u| auth::https_host(u).as_deref() == Some(p.host.as_str()));
+        if let Some(url) = cloning.as_deref().and_then(auth::ssh_url) {
+            v.push(SignIn::Ssh { remote: None, url });
         }
         let kind = mine.first().and_then(|(_, u)| forge::detect(u)).map(|f| f.kind);
         let page = auth::token_page(&p.host, &p.base, kind);
         if page.is_none() && v.is_empty() {
             return v; // nothing to offer: just the user name box
         }
-        let user = gh.map(|(l, _)| l).or_else(|| mine.first().and_then(|(_, u)| auth::owner(u))).unwrap_or_default();
+        let user = gh.map(|(l, _)| l).or_else(|| mine.first().map(|(_, u)| u.clone()).or(cloning).and_then(|u| auth::owner(&u))).unwrap_or_default();
         // the big hosts only take tokens; a self-hosted server may take the account password
         let what = if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") { "token" } else { "token or password" };
         v.push(SignIn::Token { page: None, user: user.clone(), what });
@@ -1202,7 +1311,14 @@ impl App {
                 self.gh_secret = Some((host, token));
                 let _ = a.reply.send(Some(login));
             }
-            SignIn::Ssh { remote, url } => {
+            SignIn::Ssh { remote: None, url } => {
+                // the clone stops (no user name) and runs again with the SSH address
+                let _ = a.reply.send(None);
+                self.auth_retry = true;
+                self.clone_url_swap = Some(url.clone());
+                self.toast(format!("Cloning with {url} instead"));
+            }
+            SignIn::Ssh { remote: Some(remote), url } => {
                 // git stops (no user name); the command runs again with the SSH address
                 let _ = a.reply.send(None);
                 if self.git_logged(&["remote", "set-url", &remote, &url]).is_some() {

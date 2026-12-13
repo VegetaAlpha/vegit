@@ -179,6 +179,7 @@ impl App {
             Act::PushToForm(b) => self.push_to_form(b),
             Act::PushTo { branch, remotes, force } => self.push_job(&branch, remotes, vec![], force, false, false, false),
             Act::SignOut(url) => self.sign_out(&url),
+            Act::CloneForm(u) => self.clone_form(&u),
             Act::SetPushDefault(r, then) => self.set_push_default(&r, then),
             Act::PushAllBranches(r) => self.spawn_job(vec!["push".into(), r.clone(), "--all".into()], &format!("pushing every branch → {r}…"), crate::ops::After::Simple { ok_msg: format!("Pushed every local branch to {r}") }),
             Act::OpenPr(b) => self.open_pr(b),
@@ -799,6 +800,11 @@ impl App {
                     if let Some(k) = kind {
                         f.kind = k;
                     }
+                    reopen(self, f, &msg);
+                }
+            }
+            FormKind::Clone => {
+                if let Err(msg) = self.clone_submit(&f.get("u"), &f.get("p"), &f.get("n")) {
                     reopen(self, f, &msg);
                 }
             }
@@ -1516,6 +1522,7 @@ impl App {
             ),
             Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),
             Cmd::act("repo", "^R", "Switch to a recent repo", Act::RecentRepos),
+            Cmd::new("clone", "^R n", "Clone a repository into a folder, then open it", |_, t| Act::CloneForm(t.to_string())).text(true, "<url>  (optional — the form opens)"),
             Cmd::act("sidebar", "\\", "Show / hide the sidebar", Act::ToggleSidebar),
             Cmd::act("fold", "", "Fold / unfold [3] Commits (Log) or [2] Staged (Changes) to its title row", Act::Fold),
             Cmd::act("layout", "^l", "Reset the layout: show every panel, leave zoom, default folding", Act::ResetLayout),
@@ -1986,19 +1993,16 @@ impl App {
     fn recent_menu(&mut self) {
         let cur = self.data.workdir.clone();
         let repos: Vec<_> = sys::recent_repos().into_iter().filter(|p| *p != cur).take(12).collect();
-        if repos.is_empty() {
-            return self.toast("No other recent repos yet — open one with: vegit <path>");
-        }
         let keys = "123456789abc";
         // name first: long paths would hide it
-        let items = repos
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                item(&keys[i..i + 1], format!("{name:<20}  {}", crate::ui::home_path(p)), Act::OpenRepo(p.clone()))
-            })
-            .collect();
+        let mut items = vec![item("n", "Clone a repository…", Act::CloneForm(String::new())), SEP];
+        items.extend(repos.iter().enumerate().map(|(i, p)| {
+            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            item(&keys[i..i + 1], format!("{name:<20}  {}", crate::ui::home_path(p)), Act::OpenRepo(p.clone()))
+        }));
+        if repos.is_empty() {
+            items.push(disabled("", "No other recent repos yet", "open one with: vegit <path>"));
+        }
         self.popups.push(Popup::Menu(Menu::new("Recent repos", items)));
     }
 
