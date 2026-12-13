@@ -1,7 +1,7 @@
 name: Release
 # Push a tag like v0.1.0 → build vegit for every platform and attach the archives to a
 # (private) release of this repo. `scripts/publish.sh v0.1.0` then copies them to the public
-# VegetaAlpha/vegit-releases repo, the Homebrew tap and winget.
+# public VegetaAlpha/vegit repo, the Homebrew tap and winget.
 on:
   push:
     tags: ["v*"]

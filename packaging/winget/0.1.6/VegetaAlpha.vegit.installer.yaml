@@ -14,7 +14,7 @@ Dependencies:
 ReleaseDate: 2026-12-13
 Installers:
 - Architecture: x64
-  InstallerUrl: https://github.com/VegetaAlpha/vegit-releases/releases/download/v0.1.6/vegit-v0.1.6-x86_64-pc-windows-msvc.zip
+  InstallerUrl: https://github.com/VegetaAlpha/vegit/releases/download/v0.1.6/vegit-v0.1.6-x86_64-pc-windows-msvc.zip
   InstallerSha256: E3E25FCE4197C75DFA17039FD8A971DB4686DE719C782E5B9E98DBE7DD6F16B0
 ManifestType: installer
 ManifestVersion: 1.6.0

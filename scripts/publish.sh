@@ -1,9 +1,9 @@
 #!/bin/bash
 # Publish a built release: scripts/publish.sh v0.1.0 [--winget]
 #
-#  1. downloads the archives the Release workflow attached to the (private) VegetaAlpha/vegit
+#  1. downloads the archives the Release workflow attached to the (private) VegetaAlpha/vegit-src
 #     release of that tag,
-#  2. creates the same release in the public VegetaAlpha/vegit-releases (binaries only),
+#  2. creates the same release in the public VegetaAlpha/vegit (binaries + README),
 #  3. updates Formula/vegit.rb in VegetaAlpha/homebrew-tap,
 #  4. writes the winget manifests; with --winget also opens the pull request to
 #     microsoft/winget-pkgs (from your fork).
@@ -14,8 +14,8 @@ set -euo pipefail
 TAG=${1:?usage: scripts/publish.sh vX.Y.Z [--winget]}
 WINGET=${2:-}
 VER=${TAG#v}
-SRC=VegetaAlpha/vegit
-PUB=VegetaAlpha/vegit-releases
+SRC=VegetaAlpha/vegit-src
+PUB=VegetaAlpha/vegit
 TAP=VegetaAlpha/homebrew-tap
 ID=VegetaAlpha.vegit
 W=$(mktemp -d)
