@@ -3,6 +3,7 @@
 mod absorb;
 mod app;
 mod askpass;
+mod auth;
 mod changes;
 mod diff;
 mod filetree;
@@ -115,9 +116,15 @@ fn main() -> Result<()> {
     }
 
     if let Some((w, h)) = args.snapshot {
-        git::init_env(None);
+        // VEGIT_SNAPSHOT_ASKPASS=1: git's prompts come up as popups (test the sign-in screens);
+        // a <Wait> stops at one, the next keys answer it
+        let asks = std::env::var_os("VEGIT_SNAPSHOT_ASKPASS").and_then(|_| askpass::serve());
+        git::init_env(asks.as_ref().map(|(a, _)| a.clone()));
         let data = repo::load(&args.path, args.limit)?;
         let mut app = app::App::new(data, Picker::halfblocks(), None);
+        if let Some((_, rx)) = asks {
+            app.ask_rx = Some(rx);
+        }
         app.limit = args.limit;
         // --html screenshots show the graph image, like iTerm2 / kitty
         app.text_graph = args.html.is_none();

@@ -86,6 +86,10 @@ impl App {
         self.job_seq += 1;
         let id = self.job_seq;
         self.job_after.insert(id, after);
+        self.job_args.insert(id, args.clone());
+        if self.busy.is_empty() {
+            self.busy_since = Some(std::time::Instant::now());
+        }
         self.busy.push(busy.to_string());
         git::spawn(&self.data.workdir, args, id, self.job_tx.clone());
     }
@@ -95,15 +99,25 @@ impl App {
         if !self.busy.is_empty() {
             self.busy.remove(0);
         }
+        self.busy_since = (!self.busy.is_empty()).then(std::time::Instant::now);
+        let args = self.job_args.remove(&done.id);
         let Some(after) = self.job_after.remove(&done.id) else { return };
         let out = done.out;
+        // the remote was just switched to SSH to sign in: run the command again
+        if !out.ok
+            && self.auth_retry
+            && let Some(a) = args
+        {
+            self.auth_retry = false;
+            return self.spawn_job(a, "trying again over SSH…", after);
+        }
         match after {
             After::Fetch => {
                 if out.ok {
                     let news = out.stderr.lines().filter(|l| l.contains("->")).count();
                     self.toast(if news == 0 { "Fetched — nothing new".to_string() } else { format!("Fetched — {news} ref(s) updated") });
                 } else {
-                    self.toast(format!("Fetch failed: {}", out.error_line()));
+                    self.toast(fail("Fetch failed", &out));
                 }
                 self.reload();
             }
@@ -120,7 +134,7 @@ impl App {
                     self.toast("Pull stopped on conflicts — resolve them, then continue");
                     self.goto_conflicts();
                 } else {
-                    self.toast(format!("Pull failed: {}", out.error_line()));
+                    self.toast(fail("Pull failed", &out));
                 }
             }
             After::Push { branch, remote, rest, mut done, tags, force, open_pr } => {
@@ -164,7 +178,7 @@ impl App {
                     self.reload();
                     self.popups.push(Popup::Menu(Menu::new(format!("Push rejected — {remote} has commits you don't have{before}"), items)));
                 } else {
-                    self.toast(format!("Push to {remote} failed: {}{before}", out.error_line()));
+                    self.toast(format!("{}{before}", fail(&format!("Push to {remote} failed"), &out)));
                     self.reload();
                 }
             }
@@ -172,7 +186,7 @@ impl App {
                 if out.ok {
                     self.toast(ok_msg);
                 } else {
-                    self.toast(out.error_line());
+                    self.toast(crate::auth::explain(&out.text()).unwrap_or_else(|| out.error_line()));
                 }
                 self.reload();
             }
@@ -1119,6 +1133,112 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------- signing in (HTTPS)
+
+    /// git (or ssh) asks something through askpass. A "Username for 'https://host'" prompt first
+    /// offers ways to sign in; the password prompt after "use your gh sign-in" is answered here.
+    pub fn on_ask(&mut self, a: crate::askpass::Ask) {
+        use crate::auth;
+        let p = auth::parse_prompt(&a.prompt);
+        if let Some(p) = &p
+            && p.password
+            && let Some((host, token)) = self.gh_secret.take()
+            && host == p.host
+        {
+            let _ = a.reply.send(Some(token));
+            return;
+        }
+        let lower = a.prompt.to_lowercase();
+        let mut input = TextInput::new("");
+        input.masked = lower.contains("pass") || lower.contains("token") || lower.contains("pin");
+        let mut note = String::new();
+        let mut choices = Vec::new();
+        if let Some(p) = &p {
+            if p.password {
+                if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+                    note = format!("Paste a token here — {} doesn't take your account password", p.host);
+                }
+            } else {
+                choices = self.sign_in_choices(p);
+            }
+        }
+        self.popups.push(Popup::Ask(AskPass { prompt: a.prompt, input, reply: a.reply, choices, sel: 0, note }));
+    }
+
+    fn sign_in_choices(&self, p: &crate::auth::Prompt) -> Vec<SignIn> {
+        use crate::auth;
+        let mine: Vec<(String, String)> = self.remotes.iter().filter(|(_, u)| auth::https_host(u).as_deref() == Some(p.host.as_str())).cloned().collect();
+        let mut v = Vec::new();
+        let gh = if p.host == "github.com" { gh_login() } else { None };
+        if let Some((login, token)) = &gh {
+            v.push(SignIn::Gh { login: login.clone(), token: token.clone() });
+        }
+        for (n, u) in mine.iter().take(3) {
+            if let Some(url) = auth::ssh_url(u) {
+                v.push(SignIn::Ssh { remote: n.clone(), url });
+            }
+        }
+        let kind = mine.first().and_then(|(_, u)| forge::detect(u)).map(|f| f.kind);
+        if let Some(page) = auth::token_page(&p.host, &p.base, kind) {
+            let user = gh.map(|(l, _)| l).or_else(|| mine.first().and_then(|(_, u)| auth::owner(u))).unwrap_or_default();
+            v.push(SignIn::Token { page, user });
+        }
+        if !v.is_empty() {
+            v.push(SignIn::Type);
+        }
+        v
+    }
+
+    /// One of the ways to sign in was picked in the askpass popup.
+    pub fn sign_in(&mut self, mut a: AskPass, i: usize) {
+        let Some(c) = a.choices.get(i).cloned() else { return };
+        let host = crate::auth::parse_prompt(&a.prompt).map(|p| p.host).unwrap_or_default();
+        match c {
+            SignIn::Gh { login, token } => {
+                self.gh_secret = Some((host, token));
+                let _ = a.reply.send(Some(login));
+            }
+            SignIn::Ssh { remote, url } => {
+                // git stops (no user name); the command runs again with the SSH address
+                let _ = a.reply.send(None);
+                if self.git_logged(&["remote", "set-url", &remote, &url]).is_some() {
+                    self.auth_retry = true;
+                    self.remotes_changed(None);
+                    self.toast(format!("'{remote}' now uses SSH ({url}) — trying again"));
+                }
+            }
+            SignIn::Token { page, user } => {
+                self.open_url(&page);
+                a.choices.clear();
+                a.input = TextInput::new(&user);
+                a.note = "Make the token in the browser, Send your user name here, then paste the token as the password".into();
+                self.popups.push(Popup::Ask(a));
+            }
+            SignIn::Type => {
+                a.choices.clear();
+                self.popups.push(Popup::Ask(a));
+            }
+        }
+    }
+
+    /// Forget the user name / password / token git's credential helper keeps for a remote's
+    /// host (Keychain, Git Credential Manager…): git asks again next time.
+    pub fn sign_out(&mut self, remote: &str) {
+        let url = self.remote_url(remote).unwrap_or_default();
+        if crate::auth::https_host(&url).is_none() {
+            return self.toast(format!("'{remote}' doesn't use https:// — nothing saved to forget (SSH signs in with your key)"));
+        }
+        let Some(after) = url.split_once("://") else { return };
+        let hostport = after.1.split('/').next().unwrap_or("");
+        let hostport = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
+        let input = format!("protocol={}\nhost={hostport}\n\n", after.0);
+        let mut c = git::command(&self.data.workdir, &["credential", "reject"]);
+        c.env("GIT_TERMINAL_PROMPT", "0");
+        let out = git::run_with(c, Some(&input));
+        self.log_cmd(&format!("git credential reject (host={hostport})"), &out);
+        self.toast(if out.ok { format!("Signed out of {hostport} — git asks how to sign in next time") } else { out.error_line() });
+    }
+
     // ---------------------------------------------------------------- remotes
 
     /// Fetch URL of a configured remote.
@@ -1855,6 +1975,33 @@ let before_head = before.head_id;
             self.reload();
         }
     }
+}
+
+/// A failed network command for a toast: sign-in problems in plain words.
+fn fail(what: &str, out: &Out) -> String {
+    crate::auth::explain(&out.text()).unwrap_or_else(|| format!("{what}: {}", out.error_line()))
+}
+
+/// The GitHub CLI's account and token for github.com, when it is signed in (two quick local
+/// calls, run side by side; no network).
+fn gh_login() -> Option<(String, String)> {
+    let run = |args: &'static [&'static str]| {
+        std::thread::spawn(move || {
+            std::process::Command::new("gh")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    };
+    let (t, l) = (run(&["auth", "token", "-h", "github.com"]), run(&["config", "get", "user", "-h", "github.com"]));
+    let token = t.join().ok().flatten()?;
+    let login = l.join().ok().flatten()?;
+    Some((login, token))
 }
 
 /// How undo moves HEAD back for an action (see `Snap::mode`).

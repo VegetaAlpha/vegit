@@ -60,6 +60,8 @@ pub enum Act {
     PushTo { branch: String, remotes: Vec<String>, force: bool },
     /// Make a remote the one `P` pushes to (then push this branch there).
     SetPushDefault(String, Option<String>),
+    /// Forget the saved sign-in for this remote's host (`git credential reject`).
+    SignOut(String),
     /// Push every local branch to a remote (a new, empty repo).
     PushAllBranches(String),
     OpenPr(Option<String>),
@@ -545,6 +547,35 @@ pub struct AskPass {
     pub prompt: String,
     pub input: TextInput,
     pub reply: Sender<Option<String>>,
+    /// A "Username for 'https://…'" prompt first offers ways to sign in (empty: just the box).
+    pub choices: Vec<SignIn>,
+    pub sel: usize,
+    /// A line under the box (what to type there).
+    pub note: String,
+}
+
+/// Ways to answer git's "Username for 'https://host'" prompt.
+#[derive(Clone, Debug)]
+pub enum SignIn {
+    /// The GitHub CLI is signed in: answer with its account and token.
+    Gh { login: String, token: String },
+    /// Point the remote at its SSH address (the SSH key signs in), then run the command again.
+    Ssh { remote: String, url: String },
+    /// Open the page that makes a token, then type the user name and paste the token.
+    Token { page: String, user: String },
+    /// Just type user name and password / token.
+    Type,
+}
+
+impl SignIn {
+    pub fn label(&self) -> String {
+        match self {
+            SignIn::Gh { login, .. } => format!("Use your GitHub CLI sign-in ({login}) — nothing to type"),
+            SignIn::Ssh { remote, .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
+            SignIn::Token { .. } => "Create a token — opens the page, then paste it here".into(),
+            SignIn::Type => "Type user name and password / token".into(),
+        }
+    }
 }
 
 pub enum Popup {

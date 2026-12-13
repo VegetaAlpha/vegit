@@ -566,7 +566,10 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     if let Some(b) = app.busy.first() {
         const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let s = format!("  {} {b}", SPIN[app.spin % 10]);
-        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
+        // Git Credential Manager signs in in a browser window, and git just waits meanwhile
+        let slow = app.busy_since.is_some_and(|t| t.elapsed().as_secs() >= 5);
+        let hint = if slow && app.data.cred_manager && app.remotes.iter().any(|(_, u)| crate::auth::https_host(u).is_some()) { "  · sign-in waiting in your browser?" } else { "" };
+        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN)), (hint, st(YELLOW))]);
     } else if app.data.loading {
         let s = format!("  ⟳ loading history… {}", app.data.commits.len());
         put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
@@ -592,6 +595,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             },
             Popup::Confirm(_) => h(&[("y", "confirm"), ("n", "cancel")]),
             Popup::Info(_) => h(&[("↑↓", "scroll"), ("Esc", "close")]),
+            Popup::Ask(a) if !a.choices.is_empty() => h(&[("↑↓", "select"), ("Enter", "choose"), ("1-9", "shortcut"), ("Esc", "cancel")]),
             Popup::Ask(_) => h(&[("Enter", "send"), ("Esc", "cancel")]),
             Popup::IRebase(_) => h(&[("↑↓", "select"), ("p", "pick"), ("r", "reword"), ("s", "squash"), ("f", "fixup"), ("d", "drop"), ("J/K", "reorder"), ("Enter", "start"), ("Esc", "cancel")]),
         };

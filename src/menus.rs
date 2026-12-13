@@ -178,6 +178,7 @@ impl App {
             Act::PushForm(b) => self.push_form(b),
             Act::PushToForm(b) => self.push_to_form(b),
             Act::PushTo { branch, remotes, force } => self.push_job(&branch, remotes, vec![], force, false, false, false),
+            Act::SignOut(url) => self.sign_out(&url),
             Act::SetPushDefault(r, then) => self.set_push_default(&r, then),
             Act::PushAllBranches(r) => self.spawn_job(vec!["push".into(), r.clone(), "--all".into()], &format!("pushing every branch → {r}…"), crate::ops::After::Simple { ok_msg: format!("Pushed every local branch to {r}") }),
             Act::OpenPr(b) => self.open_pr(b),
@@ -921,6 +922,26 @@ impl App {
                     x.off = x.off.min(max);
                 }
             }
+            // ways to sign in (HTTPS): pick one
+            Popup::Ask(mut a) if !a.choices.is_empty() => match k.code {
+                KeyCode::Esc => {
+                    let _ = a.reply.send(None);
+                }
+                KeyCode::Enter => {
+                    let i = a.sel;
+                    self.sign_in(a, i);
+                }
+                KeyCode::Char(c @ '1'..='9') if (c as usize - '1' as usize) < a.choices.len() => self.sign_in(a, c as usize - '1' as usize),
+                KeyCode::Up => {
+                    a.sel = a.sel.saturating_sub(1);
+                    self.popups.push(Popup::Ask(a));
+                }
+                KeyCode::Down => {
+                    a.sel = (a.sel + 1).min(a.choices.len() - 1);
+                    self.popups.push(Popup::Ask(a));
+                }
+                _ => self.popups.push(Popup::Ask(a)),
+            },
             Popup::Ask(mut a) => match k.code {
                 KeyCode::Esc => {
                     let _ = a.reply.send(None);
@@ -1460,6 +1481,7 @@ impl App {
                     Cmd::new("fetch", "f", "Fetch one remote", |a, _| Act::RemoteFetch(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("push", "P", "Push every local branch to a remote (e.g. a new, empty repo)", |a, _| Act::PushAllBranches(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("default", "D", "Make a remote the one P pushes to", |a, _| Act::SetPushDefault(a[0].clone(), None)).choice(false, rems.clone()),
+                    Cmd::new("signout", "S", "Forget the saved password / token of an https:// remote's host", |a, _| Act::SignOut(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("browse", "o", "Open a remote's page in the browser", |a, _| Act::OpenWeb(Web::Remote(a[0].clone()))).choice(false, rems),
                 ],
             ),
@@ -1662,6 +1684,10 @@ impl App {
                         },
                         SEP,
                         item("R", "Edit name / URL…", Act::RemoteEditForm(name.clone())),
+                        match self.remote_url(&name).filter(|u| crate::auth::https_host(u).is_some()) {
+                            Some(u) => item("S", format!("Sign out of {} (forget the saved password / token)", crate::auth::https_host(&u).unwrap_or_default()), Act::SignOut(name.clone())),
+                            None => disabled("S", "Sign out (forget the saved password / token)", "Only for https:// remotes"),
+                        },
                         item("n", "Add remote…", Act::RemoteAddForm),
                         danger("d", "Remove remote…", Act::RemoteRemove(name.clone())),
                     ],
@@ -2093,6 +2119,7 @@ pub fn help() -> Info {
         k("f / p / P", "fetch / pull / push — instant (options: x on a branch, or :push / :pull)"),
         k("x → t", "on a branch: push to one or more remotes, once (P pushes to the default remote)"),
         k("x → D", "on a remote: make it the default for push (P)"),
+        k("x → S", "on an https:// remote: sign out (git asks how to sign in next time)"),
         k("o", "create / open a Pull Request (GitHub · Gitea · Bitbucket) or Merge Request (GitLab)"),
         k("x w", "view a branch / tag / commit on GitHub · GitLab · Gitea · Bitbucket (:browse)"),
         k("b", "new branch"),
