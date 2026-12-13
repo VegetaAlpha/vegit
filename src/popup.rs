@@ -54,6 +54,12 @@ pub enum Act {
     PullForm,
     Push { branch: Option<String>, force: bool, tags: bool },
     PushForm(Option<String>),
+    /// Pick the remote(s) a branch goes to, and maybe make it the default for `P`.
+    PushToForm(Option<String>),
+    /// Push a branch to these remotes once (force: with lease).
+    PushTo { branch: String, remotes: Vec<String>, force: bool },
+    /// Push every local branch to a remote (a new, empty repo).
+    PushAllBranches(String),
     OpenPr(Option<String>),
     OpenCommitWeb(ObjectId),
     /// Open a remote / branch / tag page in the browser ("View on GitHub").
@@ -445,6 +451,7 @@ pub enum FormKind {
     StashRename { index: usize },
     Pull,
     Push,
+    PushTo { branch: String },
     WorktreeNew,
     SubmoduleAdd,
     RemoteAdd,

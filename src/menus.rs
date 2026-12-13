@@ -176,6 +176,9 @@ impl App {
                 None => self.toast("Detached HEAD — check out a branch first"),
             },
             Act::PushForm(b) => self.push_form(b),
+            Act::PushToForm(b) => self.push_to_form(b),
+            Act::PushTo { branch, remotes, force } => self.push_job(&branch, remotes, vec![], force, false, false, false),
+            Act::PushAllBranches(r) => self.spawn_job(vec!["push".into(), r.clone(), "--all".into()], &format!("pushing every branch → {r}…"), crate::ops::After::Simple { ok_msg: format!("Pushed every local branch to {r}") }),
             Act::OpenPr(b) => self.open_pr(b),
             Act::OpenWeb(w) => self.open_web(&w),
             Act::RemoteAddForm => self.remote_form(None),
@@ -749,6 +752,7 @@ impl App {
             FormKind::StashRename { index } => self.stash_rename(index, &f.get("m")),
             FormKind::Pull => self.pull(f.flag("rb"), None),
             FormKind::Push => self.push_branch(&f.get("b"), f.flag("f"), f.flag("t"), false),
+            FormKind::PushTo { branch } => self.push_to_submit(&branch, &f.get("r"), f.flag("d")),
             FormKind::WorktreeNew => {
                 let b = f.get("b").trim().to_string();
                 if b.is_empty() {
@@ -1257,6 +1261,7 @@ impl App {
         {
             out.push(Row::Header(format!("For the selected remote  {name}  {}", self.remote_url(&name).unwrap_or_default())));
             add(&mut out, &format!("remote fetch {name}"), "f", "Download its new commits");
+            add(&mut out, &format!("remote push {name}"), "P", "Push every local branch to it");
             if let Ok((_, host)) = self.web_url(&Web::Remote(name.clone())) {
                 add(&mut out, &format!("remote browse {name}"), "o", &format!("Open it on {host}"));
             }
@@ -1335,9 +1340,18 @@ impl App {
                 Some("--force-with-lease") => Act::Push { branch: None, force: true, tags: false },
                 Some("--tags") => Act::Push { branch: None, force: false, tags: true },
                 Some("options") => Act::PushForm(None),
+                Some("to") => Act::PushToForm(None),
                 _ => Act::Push { branch: None, force: false, tags: false },
             })
-            .choice(true, vec![("--force-with-lease".into(), "overwrite the remote, only after a rebase".into()), ("--tags".into(), "also push tags".into()), ("options".into(), "pick branch & options in a dialog".into())]),
+            .choice(
+                true,
+                vec![
+                    ("--force-with-lease".into(), "overwrite the remote, only after a rebase".into()),
+                    ("--tags".into(), "also push tags".into()),
+                    ("options".into(), "pick branch & options in a dialog".into()),
+                    ("to".into(), "pick the remote(s) — once, or as the default for P".into()),
+                ],
+            ),
             Cmd::new("commit", "c", "Commit staged changes — type a message, or Enter for the commit dialog", |_, t| if t.is_empty() { Act::CommitForm(false) } else { Act::QuickCommit(t.into()) })
                 .text(true, "<message>  (optional — empty opens the commit dialog)"),
             Cmd::act("amend", "A", "Amend the last commit", Act::CommitForm(true)),
@@ -1437,6 +1451,7 @@ impl App {
                     Cmd::new("edit", "R", "Change a remote's name / URL", |a, _| Act::RemoteEditForm(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("remove", "d", "Remove a remote from this repo", |a, _| Act::RemoteRemove(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("fetch", "f", "Fetch one remote", |a, _| Act::RemoteFetch(a[0].clone())).choice(false, rems.clone()),
+                    Cmd::new("push", "P", "Push every local branch to a remote (e.g. a new, empty repo)", |a, _| Act::PushAllBranches(a[0].clone())).choice(false, rems.clone()),
                     Cmd::new("browse", "o", "Open a remote's page in the browser", |a, _| Act::OpenWeb(Web::Remote(a[0].clone()))).choice(false, rems),
                 ],
             ),
@@ -1536,6 +1551,7 @@ impl App {
                                 SEP,
                                 item("P", "Push", Act::Push { branch: Some(n.clone()), force: false, tags: false }),
                                 if is_cur { item("p", "Pull", Act::Pull { rebase: false }) } else { disabled("p", "Pull", "Check the branch out to pull into it") },
+                                item("t", "Push to… (another remote, all remotes, the default for P)", Act::PushToForm(Some(n.clone()))),
                                 item("O", "Push with options… (force, tags)", Act::PushForm(Some(n.clone()))),
                                 if is_cur { item("L", "Pull with options… (rebase)", Act::PullForm) } else { disabled("L", "Pull with options…", "Check the branch out first") },
                                 item("o", pr_label, Act::OpenPr(Some(n.clone()))),
@@ -1625,6 +1641,7 @@ impl App {
                     format!("Remote {name}"),
                     vec![
                         item("f", format!("Fetch {name}"), Act::RemoteFetch(name.clone())),
+                        item("P", "Push every local branch here (e.g. a new, empty repo)", Act::PushAllBranches(name.clone())),
                         self.web_item("o", Web::Remote(name.clone())),
                         match url {
                             Some(u) => item("y", "Copy URL", Act::Copy(u)),
@@ -2061,6 +2078,7 @@ pub fn help() -> Info {
         vec![],
         t("REMOTE & BRANCHES"),
         k("f / p / P", "fetch / pull / push — instant (options: x on a branch, or :push / :pull)"),
+        k("x → t", "on a branch: push to another remote / all remotes, or change where P pushes it"),
         k("o", "create / open a Pull Request (GitHub · Gitea · Bitbucket) or Merge Request (GitLab)"),
         k("x w", "view a branch / tag / commit on GitHub · GitLab · Gitea · Bitbucket (:browse)"),
         k("b", "new branch"),

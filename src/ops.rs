@@ -18,7 +18,8 @@ use crate::sys;
 pub enum After {
     Fetch,
     Pull { then_push: Option<(String, bool, bool)>, snap: Box<Snap> },
-    Push { branch: String, tags: bool, force: bool, open_pr: bool },
+    /// One push to `remote`; then the same branch goes on to the `rest` (pushing to several remotes).
+    Push { branch: String, remote: String, rest: Vec<String>, done: Vec<String>, tags: bool, force: bool, open_pr: bool },
     Simple { ok_msg: String },
     SubUpdate,
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
@@ -122,26 +123,49 @@ impl App {
                     self.toast(format!("Pull failed: {}", out.error_line()));
                 }
             }
-            After::Push { branch, tags, force, open_pr } => {
+            After::Push { branch, remote, rest, mut done, tags, force, open_pr } => {
                 let text = out.text();
+                let several = !rest.is_empty() || !done.is_empty();
+                // already there before? (said only for a single push)
+                let same = text.contains("Everything up-to-date");
                 if out.ok {
-                    self.toast(if text.contains("Everything up-to-date") { "Everything up-to-date".to_string() } else { format!("Pushed {branch}") });
+                    done.push(remote.clone());
+                    if !rest.is_empty() {
+                        return self.push_job(&branch, rest, done, force, tags, open_pr, false);
+                    }
+                    let tracked = self.data.upstreams.get(&branch).is_some_and(|u| u.remote == remote);
+                    self.toast(if several {
+                        format!("Pushed {branch} → {}", done.join(", "))
+                    } else if same {
+                        format!("Everything up-to-date{}", if tracked || self.remotes.len() < 2 { String::new() } else { format!(" on {remote}") })
+                    } else if tracked || self.remotes.len() < 2 {
+                        format!("Pushed {branch}")
+                    } else {
+                        format!("Pushed {branch} → {remote}")
+                    });
                     self.reload();
                     if open_pr {
                         self.open_pr(Some(branch));
                     }
-                } else if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
-                    let items = vec![
-                        item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }),
-                        item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }),
-                        danger("f", "Force with lease (overwrite origin — only after a rebase)", Act::Push { branch: Some(branch.clone()), force: true, tags }),
-                        SEP,
-                        item("Esc", "Cancel", Act::None),
-                    ];
-                    let _ = force;
-                    self.popups.push(Popup::Menu(Menu::new("Push rejected — origin has commits you don't have", items)));
+                    return;
+                }
+                let before = if done.is_empty() { String::new() } else { format!(" (pushed to {} already)", done.join(", ")) };
+                if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
+                    // pulling only makes sense from the remote the branch tracks
+                    let tracked = self.data.upstreams.get(&branch).is_none_or(|u| u.remote == remote);
+                    let mut items = Vec::new();
+                    if tracked {
+                        items.push(item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }));
+                        items.push(item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }));
+                    }
+                    items.push(danger("f", format!("Force with lease (overwrite {remote} — only after a rebase)"), Act::PushTo { branch: branch.clone(), remotes: vec![remote.clone()], force: true }));
+                    items.push(SEP);
+                    items.push(item("Esc", "Cancel", Act::None));
+                    self.reload();
+                    self.popups.push(Popup::Menu(Menu::new(format!("Push rejected — {remote} has commits you don't have{before}"), items)));
                 } else {
-                    self.toast(format!("Push failed: {}", out.error_line()));
+                    self.toast(format!("Push to {remote} failed: {}{before}", out.error_line()));
+                    self.reload();
                 }
             }
             After::Simple { ok_msg } => {
@@ -945,25 +969,125 @@ impl App {
         self.spawn_job(vec!["pull".into(), mode.into(), "--autostash".into()], "pulling…", After::Pull { then_push, snap: Box::new(snap) });
     }
 
+    /// `P`: where the branch goes by default. One remote: there. Several: the one the branch
+    /// tracks, or every remote when "All remotes" is its default; a branch that tracks none
+    /// asks once ("Push to…").
     pub fn push_branch(&mut self, branch: &str, force: bool, tags: bool, open_pr: bool) {
+        let names = self.remote_names();
+        if names.len() > 1 {
+            if self.data.push_all.contains(branch) {
+                let first_push = !self.has_upstream(branch);
+                return self.push_job(branch, self.tracked_first(branch, names), vec![], force, tags, open_pr, first_push);
+            }
+            if !self.has_upstream(branch) {
+                return self.push_to_form(Some(branch.to_string()));
+            }
+        }
         let remote = self.remote_for(branch);
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, vec![remote], vec![], force, tags, open_pr, first_push);
+    }
+
+    /// The configured remotes (origin first).
+    fn remote_names(&self) -> Vec<String> {
+        self.remotes.iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// Remotes with the branch's own (else origin) first: `-u` goes to that one.
+    fn tracked_first(&self, branch: &str, mut names: Vec<String>) -> Vec<String> {
+        let first = self.data.upstreams.get(branch).map(|u| u.remote.clone()).unwrap_or_else(|| "origin".into());
+        if let Some(i) = names.iter().position(|n| *n == first) {
+            let n = names.remove(i);
+            names.insert(0, n);
+        }
+        names
+    }
+
+    /// Push `branch` to the first of `remotes`; the job goes on with the rest when it succeeds.
+    /// `set_up`: the first one becomes the branch's upstream (`-u`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_job(&mut self, branch: &str, mut remotes: Vec<String>, done: Vec<String>, force: bool, tags: bool, open_pr: bool, set_up: bool) {
+        if remotes.is_empty() {
+            return;
+        }
+        let remote = remotes.remove(0);
         let mut args: Vec<String> = vec!["push".into()];
         if force {
             args.push("--force-with-lease".into());
         }
-        if !self.has_upstream(branch) {
+        if set_up {
             args.push("-u".into());
         }
         if tags {
             args.push("--tags".into());
         }
-        args.push(remote);
-        // push to the configured upstream branch (it may have another name)
+        args.push(remote.clone());
+        // to the tracked remote: the configured upstream branch (it may have another name)
         match self.data.upstreams.get(branch) {
-            Some(u) if !u.merge.is_empty() => args.push(format!("refs/heads/{branch}:{}", u.merge)),
+            Some(u) if !u.merge.is_empty() && u.remote == remote && !set_up => args.push(format!("refs/heads/{branch}:{}", u.merge)),
             _ => args.push(branch.into()),
         }
-        self.spawn_job(args, &format!("pushing {branch}…"), After::Push { branch: branch.into(), tags, force, open_pr });
+        let several = !remotes.is_empty() || !done.is_empty() || self.remotes.len() > 1;
+        let busy = if several { format!("pushing {branch} → {remote}…") } else { format!("pushing {branch}…") };
+        self.spawn_job(args, &busy, After::Push { branch: branch.into(), remote, rest: remotes, done, tags, force, open_pr });
+    }
+
+    /// "Push to…": one remote or all of them, once or as the default for `P`.
+    pub fn push_to_form(&mut self, branch: Option<String>) {
+        let Some(branch) = branch.or_else(|| self.data.head_branch.clone()) else { return self.toast("Detached HEAD — check out a branch first") };
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
+        }
+        let up = self.data.upstreams.get(&branch).map(|u| u.remote.clone());
+        let all = self.data.push_all.contains(&branch) && self.remotes.len() > 1;
+        let mut opts: Vec<(String, String, String)> = self
+            .remotes
+            .iter()
+            .map(|(n, u)| {
+                let def = !all && up.as_deref() == Some(n.as_str());
+                (n.clone(), n.clone(), if def { format!("default · {u}") } else { u.clone() })
+            })
+            .collect();
+        if self.remotes.len() > 1 {
+            let names = self.remote_names().join(" + ");
+            opts.push(("*".into(), "All remotes".into(), if all { format!("default · {names}") } else { names }));
+        }
+        let sel = if all {
+            opts.len() - 1
+        } else {
+            up.as_ref().or(Some(&"origin".to_string())).and_then(|r| opts.iter().position(|o| o.0 == *r)).unwrap_or(0)
+        };
+        let first = up.is_none();
+        let mut f = Form::new(
+            format!("Push '{branch}' to"),
+            vec![radio("r", "Remote", opts, sel), check("d", "Make it the default for P", first, "P pushes here from now on")],
+            "Push",
+            FormKind::PushTo { branch: branch.clone() },
+        );
+        f.desc = vec![if first { format!("'{branch}' isn't on any remote yet — pick where it goes") } else { "Once, or tick the box to change where P pushes it".to_string() }];
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    pub fn push_to_submit(&mut self, branch: &str, pick: &str, make_default: bool) {
+        let key = format!("branch.{branch}.vegitPushAll");
+        let tracked = self.has_upstream(branch);
+        if pick == "*" {
+            if make_default && !self.data.push_all.contains(branch) {
+                self.git_logged(&["config", "--bool", &key, "true"]);
+                self.data.push_all.insert(branch.to_string());
+            }
+            let names = self.tracked_first(branch, self.remote_names());
+            return self.push_job(branch, names, vec![], false, false, false, make_default && !tracked);
+        }
+        let mut set_up = false;
+        if make_default {
+            if self.data.push_all.remove(branch) {
+                self.git_out(&["config", "--unset", &key]);
+            }
+            set_up = self.data.upstreams.get(branch).is_none_or(|u| u.remote != pick);
+        }
+        self.push_job(branch, vec![pick.to_string()], vec![], false, false, false, set_up);
     }
 
     pub fn open_pr(&mut self, branch: Option<String>) {
