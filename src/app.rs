@@ -304,6 +304,14 @@ pub struct App {
     /// The commit being split: its rebase is stopped on it and its changes are back in Changes
     /// (also in `.git/vegit-split`, so a restarted vegit knows).
     pub splitting: Option<ObjectId>,
+    /// GitHub CLI token to answer the password prompt that follows "use your gh sign-in" (host, token).
+    pub gh_secret: Option<(String, String)>,
+    /// A remote was switched to SSH to sign in: the job that failed meanwhile runs again.
+    pub auth_retry: bool,
+    /// Arguments of each running background job (to run it again).
+    pub job_args: HashMap<u64, Vec<String>>,
+    /// When the current busy job started (a long wait may be a browser sign-in).
+    pub busy_since: Option<Instant>,
 
     // ---- repo extras
     pub stashes: Vec<StashInfo>,
@@ -328,7 +336,7 @@ pub struct App {
     job_rx: Receiver<git::JobDone>,
     pub job_seq: u64,
     pub job_after: HashMap<u64, After>,
-    ask_rx: Option<Receiver<Ask>>,
+    pub ask_rx: Option<Receiver<Ask>>,
     pub undo: Vec<Snap>,
     pub redo: Vec<Snap>,
     watcher: Option<notify::RecommendedWatcher>,
@@ -441,6 +449,10 @@ impl App {
             draft_msg: (String::new(), String::new()),
             rebase_msgs: None,
             splitting: None,
+            gh_secret: None,
+            auth_retry: false,
+            job_args: HashMap::new(),
+            busy_since: None,
             stashes: Vec::new(),
             worktrees: Vec::new(),
             submodules: Vec::new(),
@@ -685,10 +697,7 @@ impl App {
         if let Some(rx) = &self.ask_rx {
             let asks: Vec<Ask> = rx.try_iter().collect();
             for a in asks {
-                let mut input = TextInput::new("");
-                let p = a.prompt.to_lowercase();
-                input.masked = p.contains("pass") || p.contains("token") || p.contains("pin");
-                self.popups.push(Popup::Ask(AskPass { prompt: a.prompt, input, reply: a.reply }));
+                self.on_ask(a);
             }
         }
         if let Ok(m) = self.pr_rx.try_recv() {
@@ -2539,6 +2548,9 @@ impl App {
                             if let Some(Popup::Menu(mm)) = self.popups.last_mut() {
                                 mm.sel = i;
                             }
+                            if let Some(Popup::Ask(a)) = self.popups.last_mut() {
+                                a.sel = i;
+                            }
                             self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                         Some(Hit::Popup) => {}
@@ -2706,6 +2718,10 @@ impl App {
         while !self.job_after.is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
             self.drain_background();
+            // git asks something: the next keys answer it
+            if matches!(self.popups.last(), Some(Popup::Ask(_))) {
+                break;
+            }
         }
         self.drain_loader();
     }

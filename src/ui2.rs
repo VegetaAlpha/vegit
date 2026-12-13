@@ -643,18 +643,43 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 put(f, inner.right().saturating_sub(pct.width() as u16 + 1), inner.bottom().saturating_sub(1), pct.width() as u16, &[(&pct, st(FAINT))]);
             }
         }
+        Popup::Ask(a) if !a.choices.is_empty() => {
+            let choices = a.choices.clone();
+            let sel = a.sel;
+            let host = crate::auth::parse_prompt(&a.prompt).map(|p| p.host).unwrap_or_default();
+            let inner = frame(f, app, area, 76, choices.len() as u16 + 7, &format!("Sign in to {host}"), false);
+            put(f, inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), &[("This remote uses HTTPS — pick how to sign in:", st(FG))]);
+            for (i, c) in choices.iter().enumerate() {
+                let y = inner.y + 3 + i as u16;
+                let row = Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 };
+                put(f, row.x, y, row.width, &[(&format!(" {:<4}", i + 1), bold(BLUE)), (&c.label(), st(FG))]);
+                if i == sel {
+                    f.buffer_mut().set_style(row, Style::default().bg(rgb(SEL)));
+                }
+                if top {
+                    app.hits.push((row, Hit::MenuItem(i)));
+                }
+            }
+            let y = inner.y + 4 + choices.len() as u16;
+            put(f, inner.x + 2, y, inner.width.saturating_sub(4), &[("vegit keeps no passwords — git's credential helper does", st(FAINT))]);
+        }
         Popup::Ask(a) => {
             let prompt = a.prompt.clone();
             let input = a.input.clone();
+            let plain = a.note.is_empty();
+            let note = if plain { "Asked by git / ssh — vegit doesn't store it".to_string() } else { a.note.clone() };
             let lines = wrap(&prompt, 64);
-            let inner = frame(f, app, area, 72, lines.len() as u16 + 8, if input.masked { "Password / passphrase" } else { "git asks" }, false);
+            let notes = wrap(&note, 64);
+            let inner = frame(f, app, area, 72, lines.len() as u16 + notes.len() as u16 + 7, if input.masked { "Password / passphrase" } else { "git asks" }, false);
             for (i, l) in lines.iter().enumerate() {
                 put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
             }
             let y = inner.y + 2 + lines.len() as u16;
             draw_input(f, inner.x + 2, y, inner.width.saturating_sub(4), &input, true);
-            put(f, inner.x + 2, y + 2, inner.width.saturating_sub(4), &[("Asked by git / ssh — vegit doesn't store it", st(FAINT))]);
-            buttons(f, app, inner.x + 2, y + 4, "Send");
+            for (i, l) in notes.iter().enumerate() {
+                put(f, inner.x + 2, y + 2 + i as u16, inner.width.saturating_sub(4), &[(l, st(if plain { FAINT } else { YELLOW }))]);
+            }
+            buttons(f, app, inner.x + 2, y + 3 + notes.len() as u16, "Send");
         }
         Popup::IRebase(ir) => {
             let ir = ir.clone();

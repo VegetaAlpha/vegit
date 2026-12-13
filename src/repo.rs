@@ -70,6 +70,9 @@ pub struct RepoData {
     pub upstreams: HashMap<String, Upstream>,
     /// `remote.pushDefault`: the remote `P` pushes to (see `App::default_remote`).
     pub push_default: Option<String>,
+    /// Git Credential Manager signs in over HTTPS (it opens a browser window by itself):
+    /// `credential.helper` says "manager" — and on Windows, where Git for Windows sets it up.
+    pub cred_manager: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,8 +206,10 @@ pub fn open(path: &Path) -> Result<RepoData> {
     let head_id = repo.head_id().ok().map(|id| id.detach());
     let git_dir = std::fs::canonicalize(repo.git_dir()).unwrap_or_else(|_| repo.git_dir().to_path_buf());
     let upstreams = upstreams_gix(&repo, &refs).unwrap_or_else(|| read_upstreams(&workdir));
-    let push_default = repo.config_snapshot().string("remote.pushDefault").map(|s| s.to_string()).filter(|s| !s.is_empty());
-    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, loading: true, ..Default::default() })
+    let cfg = repo.config_snapshot();
+    let push_default = cfg.string("remote.pushDefault").map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let cred_manager = cfg!(windows) || cfg.string("credential.helper").is_some_and(|h| h.to_string().contains("manager"));
+    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, cred_manager, loading: true, ..Default::default() })
 }
 
 /// Upstream of each local branch from the config (`branch.<b>.remote` / `.merge` mapped through
