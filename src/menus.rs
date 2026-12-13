@@ -2177,7 +2177,7 @@ pub fn help() -> Info {
         sy(" ", Tone::Normal, "(blank) folder still exists, only files inside changed"),
         vec![],
         t("SIDEBAR SYMBOLS"),
-        sy("●", Tone::Good, "current branch"),
+        sy("●", Tone::Good, "current branch · on a remote: the one P pushes to (x → D changes it)"),
         sy("↑2", Tone::Good, "2 commits to push"),
         sy("↓1", Tone::Warn, "1 commit to pull"),
         sy("new", Tone::Normal, "branch never pushed — not on the remote yet (↑ = its commits no remote has)"),
