@@ -6,8 +6,8 @@
 //! | terminal                                        | ratatui-image | vegit uses                  |
 //! |-------------------------------------------------|---------------|-----------------------------|
 //! | iTerm2 (it also answers as kitty / Sixel)        | Kitty / Sixel | iTerm2 protocol, 2× picture |
-//! | VS Code, images on (answers kitty / Sixel)       | Kitty / Sixel | iTerm2 protocol, 2× picture |
-//! | VS Code, images off (default): guessed from name | iTerm2        | characters                  |
+//! | VS Code, images on (answers kitty)               | Kitty         | iTerm2 protocol, 2× picture |
+//! | VS Code, images off (default; Windows: Sixel*)   | iTerm2/Sixel  | characters                  |
 //! | anything else                                   | its choice    | its choice                  |
 //!
 //! Why: terminals report the cell size in points, so on a Retina screen a picture drawn at that
@@ -16,7 +16,8 @@
 //! VS Code shows pictures only with `terminal.integrated.enableImages`; when it did not confirm an
 //! image protocol, pictures would vanish (an empty graph column), so characters are drawn. With
 //! pictures on it answers kitty, but not kitty's Unicode placeholders (they showed as boxes); its
-//! xterm.js speaks the iTerm2 protocol, so that one is used.
+//! xterm.js speaks the iTerm2 protocol, so that one is used. (*) On Windows, ConPTY answers the
+//! Sixel question for VS Code, so only VS Code's own kitty answer tells pictures are on.
 
 use image::DynamicImage;
 use ratatui::layout::Size;
@@ -40,21 +41,24 @@ impl Detected<'_> {
         self.term_program == Some("vscode")
     }
 
-    /// It confirmed Sixel or kitty (not only guessed from its name).
-    fn images_confirmed(&self) -> bool {
-        self.capabilities.iter().any(|c| matches!(c, Capability::Sixel | Capability::Kitty))
+    /// VS Code with pictures on. Only its kitty answer counts: on Windows, ConPTY (between VS Code
+    /// and vegit) answers the Sixel question itself — "yes" on recent Windows — even with VS
+    /// Code's pictures off (the graph column stayed empty). Only VS Code answers kitty, and only
+    /// with pictures on.
+    fn vscode_images_on(&self) -> bool {
+        self.vscode() && self.capabilities.contains(&Capability::Kitty)
     }
 
-    /// VS Code's terminal with pictures off: it did not confirm Sixel or kitty.
+    /// VS Code's terminal with pictures off.
     pub fn vscode_without_images(&self) -> bool {
-        self.vscode() && !self.images_confirmed()
+        self.vscode() && !self.vscode_images_on()
     }
 }
 
 /// The protocol vegit draws the graph with (`Halfblocks` = characters, see `App::text_graph`).
 pub fn choose(d: &Detected) -> ProtocolType {
     // inside tmux pictures need ratatui-image's passthrough wrapping: keep its choice
-    let speaks_iterm2 = d.iterm() || (d.vscode() && d.images_confirmed());
+    let speaks_iterm2 = d.iterm() || d.vscode_images_on();
     if speaks_iterm2 && !d.tmux && matches!(d.protocol, ProtocolType::Kitty | ProtocolType::Sixel) {
         return ProtocolType::Iterm2;
     }
@@ -113,9 +117,10 @@ mod tests {
     #[test]
     fn vscode_draws_characters_unless_images_are_on() {
         assert_eq!(pick(Iterm2, &[], false, Some("vscode"), None), Halfblocks);
-        // images on: it answers kitty (placeholders would show as boxes) or Sixel → iTerm2 protocol
-        assert_eq!(pick(Kitty, &[Capability::Kitty], false, Some("vscode"), None), Iterm2);
-        assert_eq!(pick(Sixel, &[Capability::Sixel], false, Some("vscode"), None), Iterm2);
+        // images on: it answers kitty (placeholders would show as boxes) → iTerm2 protocol
+        assert_eq!(pick(Kitty, &[Capability::Kitty, Capability::Sixel], false, Some("vscode"), None), Iterm2);
+        // Windows, images off: ConPTY says "Sixel" on VS Code's behalf → still characters
+        assert_eq!(pick(Sixel, &[Capability::Sixel], false, Some("vscode"), None), Halfblocks);
     }
 
     #[test]
