@@ -256,6 +256,7 @@ impl App {
             Act::Drop(id) => self.do_drop(id),
             Act::MoveCommit(id, d) => self.do_move(id, d),
             Act::AmendInto(id) => self.do_amend_into(id),
+            Act::Split(id) => self.do_split(id),
             Act::Absorb => self.do_absorb(),
             Act::CherryPick(ids) => self.cherry_pick(ids),
             Act::Revert(ids) => self.revert(ids),
@@ -1202,6 +1203,7 @@ impl App {
             add(&mut out, "squash", "s", "Squash into the commit below");
             add(&mut out, "fixup", "F", "Squash, drop its message");
             add(&mut out, "drop", "d", "Remove it from the branch");
+            add(&mut out, "split", "E", "Split it into several commits");
             add(&mut out, "cherry-pick", "C", &format!("Copy it onto {head}"));
             add(&mut out, "revert", "R", "Create an undo commit");
             add(&mut out, "reset ", "g", &format!("Move {head} here (soft / mixed / hard)"));
@@ -1325,6 +1327,7 @@ impl App {
             need(Cmd::act("reword", "r", "Edit the selected commit message", Act::Reword(hid))),
             need(Cmd::act("squash", "s", "Squash the selected commit into the one below", Act::Squash(hid, false))),
             need(Cmd::act("fixup", "F", "Like squash, but drop its message", Act::Squash(hid, true))),
+            need(Cmd::act("split", "E", "Split the selected commit into several commits", Act::Split(hid))),
             need(Cmd::act("drop", "d", "Remove the selected commit from the branch", confirm("Drop commit?", vec![format!("{} will be removed from the branch (undo brings it back).", hid.to_hex_with_len(7))], "Drop", true, Act::Drop(hid)))),
             need(Cmd::act("cherry-pick", "C", format!("Copy the selected commit onto {head}"), Act::CherryPick(vec![hid])).alias(&["cp", "pick"])),
             need(Cmd::act("revert", "R", "Create a commit that undoes the selected commit", Act::Revert(vec![hid]))),
@@ -1621,6 +1624,7 @@ impl App {
                 rw("J", "Move commit down", Act::MoveCommit(h, 1)),
                 rw("K", "Move commit up", Act::MoveCommit(h, -1)),
                 rw("A", "Amend staged changes into this commit", Act::AmendInto(h)),
+                rw("E", "Split commit into several…", Act::Split(h)),
                 if why.is_some() { rw("d", "Drop commit…", Act::None) } else { danger("d", "Drop commit…", confirm("Drop commit?", vec![format!("{short} {} will be removed from the branch (undo brings it back).", c.summary)], "Drop", true, Act::Drop(h))) },
                 SEP,
                 hs("m", &format!("Merge into '{head}'…"), Act::MergeForm(self.ctx_ref())),
@@ -1797,6 +1801,22 @@ impl App {
         use crate::status::OpKind;
         let unres = self.status.conflicts() > 0;
         let cont = |l: &str| if unres { disabled("c", l, "Resolve the conflicted files first") } else { item("c", l, Act::OpContinue) };
+        if let Some(s) = self.splitting
+            && op.kind == OpKind::Rebase
+        {
+            let short = s.to_hex_with_len(7).to_string();
+            let left = self.status.entries.iter().filter(|e| !e.untracked).count();
+            let fin = if left > 0 { format!("Finish: commit what is left ({left} file(s)) with the original message, then continue") } else { "Finish: replay the newer commits on top".to_string() };
+            let m = Menu::new(
+                format!("Splitting {short}"),
+                vec![
+                    cont(&fin),
+                    SEP,
+                    danger("a", "Abort — the commit goes back as it was", confirm("Abort split?", vec![format!("{short} and everything after it go back to how they were.")], "Abort", true, Act::OpAbort)),
+                ],
+            );
+            return self.popups.push(Popup::Menu(m));
+        }
         let m = match op.kind {
             OpKind::Rebase => Menu::new(
                 "Rebase in progress",
@@ -1983,6 +2003,7 @@ pub fn help() -> Info {
         k("s / F", "squash / fixup into the commit below"),
         k("J / K", "move commit down / up"),
         k("A", "amend staged changes into this commit"),
+        k("E", "split the commit: its changes come back in Changes, commit them in parts, then M → finish"),
         k("d", "drop commit"),
         k("v", "multi-select commits → C cherry-pick · R revert"),
         k("=", "compare: pick A, then go to B"),

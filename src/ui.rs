@@ -672,6 +672,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
                         }
                         x
                     }
+                    _ if app.splitting.is_some() => h(&[("Space", if un { "stage" } else { "unstage" }), ("c", "commit part"), ("Enter", "open diff"), ("M", "finish / abort split")]),
                     _ => {
                         let mut x = h(&[("Space", if un { "stage" } else { "unstage" }), ("c", "commit"), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff")]);
                         if un {

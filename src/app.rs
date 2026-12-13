@@ -301,6 +301,9 @@ pub struct App {
     pub draft_msg: (String, String),
     /// Reword messages of a rebase that stopped on a conflict (VEGIT_MSGS for continue).
     pub rebase_msgs: Option<std::path::PathBuf>,
+    /// The commit being split: its rebase is stopped on it and its changes are back in Changes
+    /// (also in `.git/vegit-split`, so a restarted vegit knows).
+    pub splitting: Option<ObjectId>,
 
     // ---- repo extras
     pub stashes: Vec<StashInfo>,
@@ -437,6 +440,7 @@ impl App {
             conflict: None,
             draft_msg: (String::new(), String::new()),
             rebase_msgs: None,
+            splitting: None,
             stashes: Vec::new(),
             worktrees: Vec::new(),
             submodules: Vec::new(),
@@ -871,6 +875,15 @@ impl App {
     pub fn refresh_status(&mut self) {
         self.status = status::load(&self.data.workdir, &self.data.git_dir);
         self.status_gen += 1;
+        // a split lasts as long as its rebase
+        let sf = self.data.git_dir.join("vegit-split");
+        if self.status.op.as_ref().is_some_and(|o| o.kind == status::OpKind::Rebase) {
+            if self.splitting.is_none() {
+                self.splitting = std::fs::read_to_string(&sf).ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok());
+            }
+        } else if self.splitting.take().is_some() || sf.exists() {
+            let _ = std::fs::remove_file(&sf);
+        }
         self.work_diffs.clear();
         self.last_status = Instant::now();
         if let Some(c) = &self.conflict
@@ -2220,6 +2233,7 @@ impl App {
             KeyCode::Char('J') => self.if_pushed(h, "Move", Act::MoveCommit(h, 1)),
             KeyCode::Char('K') => self.if_pushed(h, "Move", Act::MoveCommit(h, -1)),
             KeyCode::Char('A') => Act::AmendInto(h),
+            KeyCode::Char('E') => self.if_pushed(h, "Split", Act::Split(h)),
             KeyCode::Char('B') => Act::BisectStart(h),
             KeyCode::Char('g') if Some(h) == self.data.head_id => {
                 self.toast("This is already HEAD");
