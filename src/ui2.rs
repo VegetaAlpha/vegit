@@ -930,7 +930,7 @@ pub fn draw_start(f: &mut Frame, app: &mut App, body: Rect) {
     let items = app.start_items();
     let w = body.width.saturating_sub(4).min(84);
     let rows = items.len() as u16 + if items.len() > 1 { 3 } else { 4 };
-    let h = (rows + 4).min(body.height);
+    let h = (rows + 3).min(body.height);
     let area = Rect { x: body.x + (body.width - w) / 2, y: body.y + body.height.saturating_sub(h) / 3, width: w, height: h };
     let inner = panel_box(f, area, "Open a repository");
     let mut y = inner.y + 1;

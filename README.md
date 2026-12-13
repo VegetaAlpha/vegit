@@ -1,38 +1,86 @@
 # vegit
 
-A fast git client that runs in the terminal — commit graph, staging (files, folders,
-lines), history editing, branches, stash, conflicts, push / pull — with mouse support.
-macOS, Windows and Linux.
+A fast git client that runs in the terminal — as easy to read as Fork or SourceTree,
+as quick as lazygit. Commit graph, staging down to single lines, history editing,
+branches and remotes, with the mouse. macOS, Windows and Linux.
 
 ![vegit: commit graph, commit details and diff](images/log.png)
 
 ## What it does
 
-- **History** — a seamless graph of every branch (drawn as an image in iTerm2, kitty,
-  WezTerm and Windows Terminal; with line characters in other terminals such as macOS
-  Terminal), unified / split diffs with changed-word highlight and syntax colours,
-  search by message or content, compare, blame, file history.
-- **Changes** — staged and unstaged files as folder trees; stage a file, a folder, a
-  hunk or single lines; commit, amend, discard; **absorb** (`F`) moves each staged fix
-  into the commit of the branch that wrote those lines.
+### History
 
-  ![Changes: stage single lines](images/changes.png)
+- A **seamless graph of every branch** — drawn as a picture where the terminal can
+  show one (iTerm2, kitty, WezTerm, Windows Terminal), with line characters elsewhere.
+- Unified or side-by-side **diffs** with changed-word highlight and syntax colours;
+  `+` zooms into a big review view, full screen, every file of the commit on one page.
+- **Search** by message, author or SHA (`/`), or by code content (`git log -S`);
+  **compare** two commits or branches (`=`); **blame** (`B`); **file history** (`H`);
+  the **file tree** at any commit (`t`).
 
-- **Branches and history editing** — checkout, merge, rebase, cherry-pick, revert,
-  reset; reword / squash / fixup / drop / reorder / split commits right on the graph; stash,
-  tags, worktrees, submodules, bisect, conflict resolver, pull requests.
-- **Undo / redo** (`z` / `Z`) for commits, resets, rebases and more.
-- **Fetch / pull / push** in the background; asks for passwords and SSH passphrases
-  only when git needs them. Signing in over HTTPS offers your GitHub CLI login, the
-  SSH address or a token.
-- **Clone** — `vegit clone URL`, or start vegit outside a repository: a start screen
-  to clone one or open a recent one.
-- **Remotes** — add, rename, change the URL of or remove a remote right in the sidebar;
-  view a remote, branch, tag or commit on GitHub / GitLab / Gitea / Bitbucket.
-- **Command bar** (`:`) — forgot a key? It lists what you can do with the selected item,
-  then every command, with its key.
+### Changes
 
-  ![Command bar](images/commands.png)
+- Staged and unstaged files as **folder trees**; stage a file, a folder, a hunk or
+  **single lines**; discard; add to `.gitignore`; commit and amend.
+- **Absorb** (`F`): each staged fix goes into the commit of the branch that wrote those
+  lines — no need to find it yourself.
+
+![Changes: stage single lines](images/changes.png)
+
+### Edit history right on the graph
+
+- Reword (`r`), squash / fixup (`s` / `F`), drop (`d`), move up / down (`K` / `J`),
+  amend staged changes into an older commit (`A`), interactive rebase (`i`).
+- **Split a commit** (`E`): its changes come back in Changes — commit them in parts,
+  and what is left keeps the original message, author and date.
+- **Undo / redo** (`z` / `Z`) for commits, rebases, resets and more.
+
+![Splitting a commit: one part staged, the rest still to commit](images/split.png)
+
+### Branches and remotes
+
+- Checkout, merge, rebase, cherry-pick, revert, reset; stash (also single files);
+  tags, worktrees, submodules (`‹ parent` takes you back from one), bisect, a conflict
+  resolver, pull / merge requests (`o`).
+- **Remotes** in the sidebar: add, rename, change the URL, remove. `P` pushes to the
+  default remote (marked `●`); *Push to…* sends a branch to any remotes at once.
+- View a branch, tag or commit on GitHub, GitLab, Gitea or Bitbucket.
+
+### Fetch, pull, push — and signing in
+
+- Fetch / pull / push run in the background; vegit only asks when git needs something
+  (an SSH passphrase, a password).
+- Over **HTTPS** it offers how to sign in: your GitHub CLI login, the repo's SSH
+  address, or a token (the user name is filled in). vegit never stores a password —
+  git's own credential helper does.
+
+### Clone
+
+- `vegit clone URL [FOLDER]`, or start vegit outside a repository: a start screen to
+  clone one or open a recent one. The new repo opens when the clone is done.
+
+![Start screen: clone a repository or open a recent one](images/start.png)
+
+### Command bar
+
+Forgot a key? `:` lists what you can do with the selected item, then every command,
+with its key.
+
+![Command bar](images/commands.png)
+
+## Keys
+
+| Key | |
+|---|---|
+| `?` | every key |
+| `:` | command bar |
+| `x` or right click | menu for the selected item |
+| `1`–`5` | jump to a panel: refs · changes · commits · files · diff |
+| `c` / `A` | commit / amend |
+| `f` / `p` / `P` | fetch / pull / push |
+| `/` | search commits |
+| `z` / `Z` | undo / redo |
+| `q` | quit |
 
 ## Install
 
@@ -52,8 +100,7 @@ winget install vegit
 [Releases](https://github.com/VegetaAlpha/vegit/releases), unpack it and put
 `vegit` (`vegit.exe` on Windows) in a folder on your `PATH`. `git` must be installed.
 
-Then run `vegit` inside any git repository (or `vegit path/to/repo`). Press `?` for the
-keys, `:` for the command bar.
+Then run `vegit` inside any git repository (or `vegit path/to/repo`, or `vegit clone URL`).
 
 ## Terminals
 
