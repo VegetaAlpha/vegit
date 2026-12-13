@@ -125,6 +125,8 @@ NestedInstallerFiles:
 Dependencies:
   PackageDependencies:
   - PackageIdentifier: Git.Git
+  # vegit.exe (MSVC) needs VCRUNTIME140.dll: winget installs it only when missing
+  - PackageIdentifier: Microsoft.VCRedist.2015+.x64
 ReleaseDate: $(date +%Y-%m-%d)
 Installers:
 - Architecture: x64

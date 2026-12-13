@@ -297,6 +297,7 @@ pub(crate) fn panel(f: &mut Frame, app: &mut App, area: Rect, focus: Focus, titl
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     app.hits.clear();
+    app.graph_rect = None;
     crate::select::clear_rows();
     let area = f.area();
     if area.height < 8 || area.width < 40 {
@@ -1023,7 +1024,7 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
 
     // ---- graph (image) ----
     let key = GraphKey { off, rows: end - off, sel: (app.sel >= off && app.sel < end).then(|| app.sel - off), cells_w: gw, focused, loaded: end };
-    if app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
+    if !app.text_graph && app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
         let fs = app.picker.font_size();
         let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied()).filter(|&i| i >= off && i < end).map(|i| i - off);
         let img = graph::render(
@@ -1037,10 +1038,26 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             .ok()
             .map(|p| (key, p));
     }
-    if !overlay_open(app)
+    let r = Rect { x: inner.x, y: inner.y, width: gw, height: (end - off) as u16 };
+    if app.text_graph {
+        let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied());
+        let buf = f.buffer_mut();
+        for (i, row) in app.rows.iter().enumerate().take(end).skip(off) {
+            let y = inner.y + (i - off) as u16;
+            for (k, cell) in graph::text_row(row, gw, head == Some(i)).into_iter().enumerate() {
+                if let Some(c) = cell {
+                    buf[(inner.x + k as u16, y)].set_char(c.ch).set_fg(Color::Rgb(c.rgb.0, c.rgb.1, c.rgb.2));
+                }
+            }
+        }
+    } else {
+        app.graph_rect = Some(r);
+    }
+    if !app.text_graph
+        && !overlay_open(app)
         && let Some((_, p)) = &app.graph_cache
     {
-        f.render_widget(Image::new(p), Rect { x: inner.x, y: inner.y, width: gw, height: (end - off) as u16 });
+        f.render_widget(Image::new(p), r);
     }
 
     // ---- text ----
@@ -1057,10 +1074,12 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         let tx = inner.x + gw + 1;
         let avail = inner.width.saturating_sub(gw + 1 + right_w);
         let in_range = app.range_log.is_some_and(|a| (a.min(app.sel)..=a.max(app.sel)).contains(&i));
+        // the image paints the selection in its own column; text cells need it here
+        let hx = if app.text_graph { 0 } else { gw };
         if i == app.sel {
-            f.buffer_mut().set_style(Rect { x: inner.x + gw, y, width: inner.width - gw, height: 1 }, sel_bg(focused));
+            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(focused));
         } else if in_range {
-            f.buffer_mut().set_style(Rect { x: inner.x + gw, y, width: inner.width - gw, height: 1 }, sel_bg(false));
+            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(false));
         }
         let mut segs: Vec<(String, Style)> = Vec::new();
         if app.compare_a == Some(i) {
