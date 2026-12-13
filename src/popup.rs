@@ -28,6 +28,10 @@ pub enum Act {
     ToggleWs,
     ToggleWrap,
     ToggleSidebar,
+    /// Back to the default layout (sidebar shown, no zoom, git log closed, default folding).
+    ResetLayout,
+    /// Fold / unfold the main panel ([3] Commits in Log, [2] Staged in Changes).
+    Fold,
     ToggleCmdLog,
     ToggleScope,
     ToggleChangesTree,

@@ -70,7 +70,7 @@ impl App {
             Act::Key(code) => self.on_key(KeyEvent::new(code, KeyModifiers::NONE)),
             Act::ViewLog => {
                 self.view = View::Log;
-                self.focus = Focus::Commits;
+                self.focus = if self.commits_folded { Focus::Files } else { Focus::Commits };
             }
             Act::ViewChanges => {
                 self.view = View::Changes;
@@ -97,6 +97,17 @@ impl App {
                 }
             }
             Act::ToggleCmdLog => self.show_cmd_log = !self.show_cmd_log,
+            Act::Fold => self.toggle_fold(),
+            Act::ResetLayout => {
+                self.sidebar_visible = true;
+                self.show_cmd_log = false;
+                self.commits_folded = false;
+                self.staged_fold = None;
+                self.set_zoom(0);
+                self.collapsed = self.default_collapsed();
+                self.rebuild_side();
+                self.toast("Layout reset");
+            }
             Act::ToggleScope => {
                 self.scope_all = !self.scope_all;
                 self.toast(if self.scope_all { "Showing all branches" } else { "Current branch only" });
@@ -742,7 +753,7 @@ impl App {
                     self.git_logged(&["worktree", "add", "-b", &b, &p])
                 };
                 if ok.is_some() {
-                    self.toast(format!("Created worktree {p} — open it from WORKTREES in the sidebar"));
+                    self.toast(format!("Created worktree {p} — open it from Worktrees in the sidebar"));
                 }
                 self.reload();
             }
@@ -1388,6 +1399,8 @@ impl App {
             Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),
             Cmd::act("repo", "^R", "Switch to a recent repo", Act::RecentRepos),
             Cmd::act("sidebar", "\\", "Show / hide the sidebar", Act::ToggleSidebar),
+            Cmd::act("fold", "", "Fold / unfold [3] Commits (Log) or [2] Staged (Changes) to its title row", Act::Fold),
+            Cmd::act("layout", "^l", "Reset the layout: show every panel, leave zoom, default folding", Act::ResetLayout),
             Cmd::act("gitlog", "@", "Show / hide the git command log", Act::ToggleCmdLog),
             Cmd::act("help", "?", "All keyboard shortcuts", Act::Help),
             Cmd::act("quit", "q", "Quit vegit", Act::Quit),
@@ -1911,6 +1924,7 @@ pub fn help() -> Info {
         k("Ctrl+R", "recent repos"),
         k("@", "show / hide the git command log"),
         k("\\", "show / hide the sidebar"),
+        k("^l", "reset the layout (bring hidden panels back)"),
         k("| / w", "diff unified-split / ignore whitespace"),
         k("q", "quit"),
         vec![],
@@ -1996,7 +2010,7 @@ pub fn help() -> Info {
         sy(" ", Tone::Normal, "(blank) folder still exists, only files inside changed"),
         vec![],
         t("SIDEBAR SYMBOLS"),
-        sy("✓", Tone::Good, "current branch"),
+        sy("●", Tone::Good, "current branch"),
         sy("↑2", Tone::Good, "2 commits to push"),
         sy("↓1", Tone::Warn, "1 commit to pull"),
         sy("#12✓", Tone::Good, "open Pull Request #12 (GitLab: Merge Request !12) — ✓ CI passed · ✗ failed · … running"),

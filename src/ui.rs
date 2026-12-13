@@ -1,4 +1,4 @@
-//! Drawing. Layout, colours and keys follow `docs/tui-mockup.html`.
+//! Drawing. The look follows Fork (see "Fork-style look" in CLAUDE.md).
 
 use image::DynamicImage;
 use ratatui::layout::{Rect, Size};
@@ -24,25 +24,32 @@ use crate::ui2;
 
 // ---- palette (fixed, no settings — see CLAUDE.md) ----
 pub(crate) const BORDER: Color = Color::Rgb(0x5f, 0x66, 0x73);
-pub(crate) const FOCUS: Color = Color::Rgb(0x98, 0xc3, 0x79);
+pub(crate) const FOCUS: Color = Color::Rgb(0x7e, 0xc6, 0x99);
 pub(crate) const TITLE: Color = Color::Rgb(0xae, 0xb3, 0xbd);
 pub(crate) const DIM: Color = Color::Rgb(0x8f, 0x95, 0xa1);
 pub(crate) const FAINT: Color = Color::Rgb(0x6e, 0x74, 0x80);
 pub(crate) const FG: Color = Color::Rgb(0xd4, 0xd7, 0xdd);
+pub(crate) const BRIGHT: Color = Color::Rgb(0xf2, 0xf4, 0xf8);
+/// Ref labels on the graph (Fork's colours): branches, remote-only branches, tags.
+pub(crate) const BRANCH: Color = Color::Rgb(0xf0, 0xa4, 0x5d);
+pub(crate) const BRANCH_DIM: Color = Color::Rgb(0xa8, 0x7d, 0x55);
+pub(crate) const TAG: Color = Color::Rgb(0xb4, 0xa7, 0xf5);
 pub(crate) const BLUE: Color = Color::Rgb(0x61, 0xaf, 0xef);
 pub(crate) const CYAN: Color = Color::Rgb(0x56, 0xb6, 0xc2);
-pub(crate) const GREEN: Color = Color::Rgb(0x98, 0xc3, 0x79);
+pub(crate) const GREEN: Color = Color::Rgb(0x7e, 0xc6, 0x99); // jade: stays apart from the yellow / orange
 pub(crate) const YELLOW: Color = Color::Rgb(0xe5, 0xc0, 0x7b);
 pub(crate) const RED: Color = Color::Rgb(0xe0, 0x6c, 0x75);
 pub(crate) const MAGENTA: Color = Color::Rgb(0xc6, 0x78, 0xdd);
 pub(crate) const BAR_BG: Color = Color::Rgb(0x22, 0x24, 0x2a);
 pub(crate) const POP_BG: Color = Color::Rgb(0x20, 0x22, 0x27);
 pub(crate) const INPUT_BG: Color = Color::Rgb(0x2a, 0x2d, 0x34);
-pub(crate) const ADD_BG: Color = Color::Rgb(0x1e, 0x33, 0x22);
+/// Additions are blue, not green (like Claude Code's dark-daltonized theme: blue / red stay
+/// apart even when green / red don't).
+pub(crate) const ADD_FG: Color = Color::Rgb(0x56, 0xb4, 0xdb);
+pub(crate) const ADD_BG: Color = Color::Rgb(0x03, 0x26, 0x33);
 pub(crate) const DEL_BG: Color = Color::Rgb(0x3b, 0x20, 0x23);
-pub(crate) const ADD_STRONG: Color = Color::Rgb(0x2f, 0x5d, 0x36);
+pub(crate) const ADD_STRONG: Color = Color::Rgb(0x0b, 0x47, 0x5e);
 pub(crate) const DEL_STRONG: Color = Color::Rgb(0x6b, 0x2b, 0x31);
-pub(crate) const TAG_BG: Color = Color::Rgb(0x45, 0x3a, 0x1c);
 pub(crate) const VOID: Color = Color::Rgb(0x14, 0x15, 0x18);
 pub(crate) const SEL: (u8, u8, u8) = (0x2f, 0x41, 0x70);
 pub(crate) const SEL_DIM: (u8, u8, u8) = (0x2a, 0x2e, 0x37);
@@ -126,6 +133,19 @@ pub(crate) fn fit_path(dir: &str, name: &str, w: usize) -> (String, String) {
     (String::new(), s)
 }
 
+/// `c` blended over the dark panel background (`a` = 0..1 of `c`).
+pub(crate) fn tint((r, g, b): (u8, u8, u8), a: f32) -> Color {
+    let base = (0x1b_u8, 0x1d_u8, 0x22_u8);
+    let m = |c: u8, k: u8| (c as f32 * a + k as f32 * (1.0 - a)).round() as u8;
+    Color::Rgb(m(r, base.0), m(g, base.1), m(b, base.2))
+}
+
+/// A stable colour per author (like Fork's avatars).
+pub(crate) fn author_rgb(name: &str) -> (u8, u8, u8) {
+    let h = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    graph::LANE_COLORS[h as usize % graph::LANE_COLORS.len()]
+}
+
 pub(crate) fn rel_time(t: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,6 +176,31 @@ fn civil(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
+/// The machine's UTC offset in seconds (read once).
+fn local_offset() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| gix::date::Time::now_local_or_utc().offset as i64)
+}
+
+/// Fork-style date in local time: `Today at 06:59`, `Yesterday at 22:30`,
+/// `12 Dec at 18:40` (this year), `12 Dec 2025` (older).
+pub(crate) fn when(t: i64) -> String {
+    const MON: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let off = local_offset();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(t) + off;
+    let local = t + off;
+    let (day, today) = (local.div_euclid(86400), now.div_euclid(86400));
+    let secs = local.rem_euclid(86400);
+    let hm = format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60);
+    let (y, m, d) = civil(day);
+    match today - day {
+        0 => format!("Today at {hm}"),
+        1 => format!("Yesterday at {hm}"),
+        _ if y == civil(today).0 => format!("{d} {} at {hm}", MON[m as usize - 1]),
+        _ => format!("{d} {} {y}", MON[m as usize - 1]),
+    }
+}
+
 pub(crate) fn full_date(t: i64, tz: i32) -> String {
     let local = t + tz as i64;
     let (y, m, d) = civil(local.div_euclid(86400));
@@ -175,16 +220,75 @@ pub(crate) fn panel(f: &mut Frame, app: &mut App, area: Rect, focus: Focus, titl
     let focused = app.focus == focus;
     let bs = if focused { bold(FOCUS) } else { st(BORDER) };
     let ts = if focused { bold(FOCUS) } else { st(TITLE) };
-    let mut b = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(bs)
-        .title(TLine::from(Span::styled(format!(" [{}] {title} ", focus.number()), ts)));
+    // a small arrow before the title of the panel in the top-left corner shows / hides the
+    // sidebar: ‹ (fold it away to the left) on the sidebar itself, › (bring it back) on
+    // whichever panel is there while it is hidden. Faint; brighter on the focused panel.
+    let sidebar_fits = f.area().width >= 96;
+    let toggle = if focus == Focus::Refs {
+        Some("‹")
+    } else if !app.sidebar_visible && sidebar_fits && area.x == 0 && area.y == 1 {
+        Some("›")
+    } else {
+        None
+    };
+    let mut spans = vec![];
+    if let Some(t) = toggle {
+        spans.push(Span::styled(format!(" {t}"), bold(if focused { FOCUS } else { DIM })));
+    }
+    // the main panel of each screen doubles as the screen tabs, Changes always first:
+    //   Log:     2 Changes (8) ─ [3] Commits · All branches
+    //   Changes: [2] Staged (0 files) ─ 3 Commits
+    // the open screen's title is bright, the other tab faint; both are clickable
+    let tabs_here = app.zoom == 0 && matches!((app.view, focus), (View::Log, Focus::Commits) | (View::Changes, Focus::Staged));
+    let title_st = if tabs_here && !focused { bold(FG) } else { ts };
+    // ▾ / ▸ right after: fold the main panel down to its title row / open it again
+    let folded = match app.view {
+        View::Log => app.commits_folded,
+        View::Changes => app.staged_folded(),
+    };
+    let fold = tabs_here.then_some(if folded { "▸" } else { "▾" });
+    if let Some(a) = fold {
+        spans.push(Span::styled(format!(" {a}"), bold(if focused { FOCUS } else { DIM })));
+    }
+    let fold_x = area.x + 1 + toggle.map_or(0, |_| 2);
+    let head = format!(" [{}] {title} ", focus.number());
+    let mut x = fold_x + fold.map_or(0, |_| 2);
+    let mut tab_hits = vec![];
+    let mut tab = |spans: &mut Vec<Span<'static>>, x: &mut u16, t: String, v: View| {
+        let w = t.width() as u16;
+        tab_hits.push((Rect { x: *x, y: area.y, width: w, height: 1 }, Hit::Tab(v)));
+        spans.push(Span::styled(t, st(DIM)));
+        spans.push(Span::styled("─", bs));
+        *x += w + 1;
+    };
+    if tabs_here && app.view == View::Log {
+        let n = app.status.change_count();
+        tab(&mut spans, &mut x, if n > 0 { format!(" 2 Changes ({n}) ") } else { " 2 Changes ".into() }, View::Changes);
+    }
+    x += head.width() as u16;
+    spans.push(Span::styled(head, title_st));
+    if tabs_here && app.view == View::Changes {
+        spans.push(Span::styled("─", bs));
+        x += 1;
+        tab(&mut spans, &mut x, " 3 Commits ".into(), View::Log);
+        spans.pop(); // no line after the last tab
+    }
+    let _ = x;
+    let mut b = Block::bordered().border_type(BorderType::Rounded).border_style(bs).title(TLine::from(spans));
     if !footer.is_empty() {
         b = b.title_bottom(TLine::from(Span::styled(format!(" {footer} "), st(if focused { DIM } else { FAINT }))).right_aligned());
     }
     let inner = b.inner(area);
     f.render_widget(b, area);
     app.hits.push((area, Hit::Panel(focus)));
+    if toggle.is_some() {
+        app.hits.push((Rect { x: area.x + 1, y: area.y, width: 2, height: 1 }, Hit::ToggleSidebar));
+    }
+    let right = area.right().saturating_sub(1);
+    app.hits.extend(tab_hits.into_iter().filter(|(r, _)| r.right() <= right));
+    if fold.is_some() {
+        app.hits.push((Rect { x: fold_x, y: area.y, width: 2, height: 1 }, Hit::Fold));
+    }
     inner
 }
 
@@ -244,8 +348,16 @@ fn draw_log_view(f: &mut Frame, app: &mut App, body: Rect) {
         }
         _ => {
             let main = draw_sidebar(f, app, body);
-            let log_h = ((main.height as f32 * 0.56).round() as u16).max(6).min(main.height.saturating_sub(4));
-            draw_commits(f, app, Rect { height: log_h, ..main });
+            let log_h = if app.commits_folded {
+                // folded: only the frame with its title (and the tabs) stays
+                let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
+                panel(f, app, Rect { height: 2, ..main }, Focus::Commits, title, "");
+                2
+            } else {
+                let h = ((main.height as f32 * 0.56).round() as u16).max(6).min(main.height.saturating_sub(4));
+                draw_commits(f, app, Rect { height: h, ..main });
+                h
+            };
             let bottom = Rect { y: main.y + log_h, height: main.height - log_h, ..main };
             let files_w = ((bottom.width as f32 * 0.34).round() as u16).clamp(26, 60).min(bottom.width.saturating_sub(20));
             draw_files(f, app, Rect { width: files_w, ..bottom });
@@ -266,6 +378,59 @@ pub(crate) fn draw_sidebar(f: &mut Frame, app: &mut App, body: Rect) -> Rect {
     Rect { x: body.x + sb_w, width: body.width - sb_w, ..body }
 }
 
+/// Width of the search field in the top bar (0 = too narrow, the Commits panel shows it).
+pub(crate) fn header_search_w(total: u16) -> u16 {
+    if total < 100 { 0 } else { (total / 4).clamp(24, 44) }
+}
+
+/// The commit search box. Empty: `/ Search commits` on a faint field. Typing: the same field a
+/// shade lighter, the terminal's own (blinking) cursor, a faint hint while nothing is typed
+/// yet and the number of results on the right. Done: the query in yellow + the count.
+fn draw_search_field(f: &mut Frame, app: &mut App, r: Rect) {
+    let (q, typing, code) = match &app.search {
+        Some(s) => (s.q.clone(), s.typing, s.mode == SearchMode::Content),
+        None => (String::new(), false, false),
+    };
+    let bg = if typing { Color::Rgb(0x33, 0x37, 0x40) } else { INPUT_BG };
+    f.buffer_mut().set_style(r, Style::default().bg(bg));
+    let on = |s: Style| s.bg(bg);
+    let icon = if code { " -S " } else { " / " };
+    let icon_st = on(bold(BLUE));
+    let count = if !q.is_empty() && (!typing || !code) {
+        let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
+        format!("{n} found ")
+    } else {
+        String::new()
+    };
+    let cw = count.width() as u16;
+    let avail = r.width.saturating_sub(icon.width() as u16 + cw + 2) as usize;
+    let text_x = r.x + icon.width() as u16;
+    if q.is_empty() {
+        let hint = match (typing, code) {
+            (false, _) => "Search commits",
+            (true, false) => "message, author or SHA",
+            (true, true) => "code added or removed",
+        };
+        // while typing the hint starts one cell later: the cursor sits in front of it
+        let pad = if typing { " " } else { "" };
+        put(f, r.x, r.y, r.width, &[(icon, icon_st), (pad, on(st(FG))), (&fit(hint, avail), on(st(if typing { FAINT } else { DIM })))]);
+        if typing {
+            f.set_cursor_position((text_x, r.y));
+        }
+    } else {
+        // the end of a long query stays visible while typing
+        let qs: String = if q.width() + 1 > avail { format!("…{}", q.chars().rev().take(avail.saturating_sub(2)).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { q.clone() };
+        let end = put(f, r.x, r.y, r.width, &[(icon, icon_st), (&qs, on(if typing { st(BRIGHT) } else { bold(YELLOW) }))]);
+        if typing {
+            f.set_cursor_position((end.min(r.right().saturating_sub(cw + 1)), r.y));
+        }
+    }
+    if cw > 0 {
+        put(f, r.right() - cw, r.y, cw, &[(&count, on(st(DIM)))]);
+    }
+    app.hits.push((r, Hit::SearchBox));
+}
+
 pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     f.buffer_mut().set_style(r, Style::default().bg(BAR_BG));
     // long paths are shortened from the left so the branch and badges stay visible
@@ -284,12 +449,58 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         _ => "(no commits)".into(),
     };
     let detached = app.data.head_branch.is_none() && app.data.head_id.is_some();
-    // tabs on the right: they also tell how many local changes there are
     let n = app.status.change_count();
-    let tabs = [(View::Changes, if n > 0 { format!(" 2 Changes ({n}) ") } else { " 2 Changes ".to_string() }), (View::Log, " 3 Log ".to_string())];
+    // the tabs live next to the main panel's title; only while zoomed (that panel may be
+    // hidden) they come back up here
+    let tabs: Vec<(View, String)> = if app.zoom > 0 {
+        vec![(View::Changes, if n > 0 { format!(" 2 Changes ({n}) ") } else { " 2 Changes ".to_string() }), (View::Log, " 3 Commits ".to_string())]
+    } else {
+        vec![]
+    };
     let tabs_w: u16 = tabs.iter().map(|(_, t)| t.width() as u16 + 1).sum();
-    let right_x = r.right().saturating_sub(tabs_w + 1);
-    let mut tx = right_x;
+    let mut right_x = r.right().saturating_sub(tabs_w + 1);
+    // what the left side needs (path → branch ↑↓ + state badges): the reset button and the
+    // search field only take what is left, so a badge like REVIEW is never cut
+    let badges = [
+        app.status.op.as_ref().map_or(0, |_| 18),
+        if app.status.bisecting { 13 } else { 0 },
+        match app.zoom {
+            1 => 10,
+            2 => 24,
+            _ => 0,
+        },
+        if app.compare_a.is_some() && app.view == View::Log { 11 } else { 0 },
+        app.history.as_ref().map_or(0, |(p, _)| p.width() + 12),
+        if app.scope_all { 0 } else { 23 },
+    ];
+    let left_need = (7 + path.width() + 2 + head.width() + 9 + badges.iter().sum::<usize>()) as u16;
+    let avail = r.width.saturating_sub(tabs_w + 1 + left_need);
+    let mut sw = header_search_w(r.width);
+    let full_label = " ↺ Reset layout ";
+    let label = if r.width >= 130 && avail > sw + 2 + full_label.width() as u16 { full_label } else { " ↺ " };
+    let lw = label.width() as u16;
+    if sw > 0 && avail < sw + 2 + lw + 1 {
+        // shrink the field; too small to be useful → it moves down into the Commits panel
+        sw = avail.saturating_sub(2 + lw + 1);
+        if sw < 18 {
+            sw = 0;
+        }
+    }
+    app.search_in_header = sw > 0;
+    // the commit search field sits at the right end, like a toolbar search box
+    if sw > 0 {
+        right_x = right_x.saturating_sub(sw + 2);
+        draw_search_field(f, app, Rect { x: right_x + 1, y: r.y, width: sw, height: 1 });
+    }
+    // "↺ Reset layout" left of the search field: faint normally, yellow once something is
+    // hidden / zoomed / folded differently, so a lost panel is one click away
+    if avail > (if sw > 0 { sw + 2 } else { 0 }) + lw {
+        right_x -= lw + 1;
+        let changed = app.layout_changed();
+        put(f, right_x + 1, r.y, lw, &[(label, if changed { bold(YELLOW) } else { st(FAINT) })]);
+        app.hits.push((Rect { x: right_x + 1, y: r.y, width: lw, height: 1 }, Hit::ResetLayout));
+    }
+    let mut tx = r.right().saturating_sub(tabs_w + 1);
     for (v, t) in &tabs {
         let on = app.view == *v;
         let w = t.width() as u16;
@@ -379,7 +590,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("\\", "hide sidebar"), ("^r", "recent repos")]),
             Some(SideItem::Remote { .. }) => h(&[("↑↓", "select"), ("Enter", "open / close"), ("f", "fetch"), ("x", "menu")]),
-            Some(SideItem::Spacer(_)) => vec![],
+            Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
             Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("R", "rename"), ("d", "drop")]),
@@ -406,15 +617,15 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         Focus::Commits if app.status.bisecting => h(&[("G", "good (works)"), ("B", "bad (broken)"), ("x", "menu / exit bisect"), ("↑↓", "select")]),
         Focus::Commits if app.filtering() => h(&[("n/N", "next/prev match"), ("Enter", "files"), ("Esc", "clear filter"), ("/", "new search")]),
         Focus::Commits if app.compare_a.is_some() => h(&[("↑↓", "choose B"), ("4", "files"), ("5", "diff"), ("=", "stop comparing")]),
-        Focus::Commits => h(&[
-            ("↑↓", "select"),
-            ("Enter", "files"),
-            ("r", "reword"),
-            ("/", "search"),
-            ("f", "fetch"),
-            ("p", "pull"),
-            ("P", "push"),
-        ]),
+        Focus::Commits => {
+            // the selected commit: Space checks it out (not when it already is HEAD), b branches from it
+            let at_head = app.data.commits.get(app.sel).is_some_and(|c| Some(c.id) == app.data.head_id);
+            let mut v = h(&[("↑↓", "select"), ("Enter", "files"), ("Space", "checkout"), ("b", "new branch"), ("r", "reword"), ("/", "search"), ("f", "fetch"), ("p", "pull"), ("P", "push")]);
+            if at_head {
+                v.retain(|(k, _)| *k != "Space");
+            }
+            v
+        }
         Focus::Files if app.tree.is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("t", "back to changed files"), ("B", "blame"), ("H", "file history")]),
         Focus::Files if app.file_on_dir().is_some() => h(&[("↑↓", "select"), ("Enter", "open / close folder"), ("`", "tree / flat"), ("+", "full screen")]),
         Focus::Files => h(&[("Enter", "diff"), ("I", "commit info"), ("+", "full screen"), ("B", "blame")]),
@@ -479,6 +690,13 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             }
         },
     };
+    // search works from the sidebar too
+    if app.focus == Focus::Refs {
+        v.insert(0, ("/", "search".into()));
+    }
+    if app.layout_changed() {
+        v.insert(0, ("^l", "reset layout".into()));
+    }
     v.extend(h(&[(":", "commands"), ("x", "menu"), ("z", "undo"), ("?", "help")]));
     v
 }
@@ -513,6 +731,7 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
             shown_all = false;
             break;
         }
+        key_hit(app, k, Rect { x, y: r.y, width: w, height: 1 });
         x = put(f, x, r.y, w, &[(k, bold(BLUE)), (" ", st(DIM)), (d, st(DIM))]) + 2;
     }
     let _ = shown_all;
@@ -521,41 +740,39 @@ pub(crate) fn draw_keybar(f: &mut Frame, app: &mut App, r: Rect) {
         if x + w > end {
             break;
         }
+        key_hit(app, k, Rect { x, y: r.y, width: w, height: 1 });
         x = put(f, x, r.y, w, &[(k, bold(BLUE)), (" ", st(DIM)), (d, st(DIM))]) + 2;
+    }
+}
+
+/// Make a key of the bottom bar clickable (keys that name one real key press only).
+fn key_hit(app: &mut App, k: &str, area: Rect) {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let none = KeyModifiers::NONE;
+    let key = match k {
+        "Enter" => Some((KeyCode::Enter, none)),
+        "Esc" => Some((KeyCode::Esc, none)),
+        "Tab" => Some((KeyCode::Tab, none)),
+        "Space" => Some((KeyCode::Char(' '), none)),
+        _ => {
+            let mut cs = k.chars();
+            match (cs.next(), cs.next(), cs.next()) {
+                (Some(c), None, _) => Some((KeyCode::Char(c), none)),
+                (Some('^'), Some(c), None) => Some((KeyCode::Char(c), KeyModifiers::CONTROL)),
+                _ => None,
+            }
+        }
+    };
+    if let Some((code, mods)) = key {
+        app.hits.push((area, Hit::Key(code, mods)));
     }
 }
 
 // ------------------------------------------------------------------ Refs
 
-/// Short web-ish form of a remote URL: `github.com/owner/repo`.
-pub(crate) fn short_url(u: &str) -> String {
-    let u = u.trim().trim_end_matches('/').trim_end_matches(".git");
-    let u = u.split_once("://").map(|(_, r)| r).unwrap_or(u);
-    let u = u.split_once('@').map(|(_, r)| r).unwrap_or(u);
-    // scp-like host:path
-    match u.split_once(':') {
-        Some((h, p)) if !h.contains('/') && !p.starts_with('/') && !p.chars().next().is_some_and(|c| c.is_ascii_digit()) => format!("{h}/{p}"),
-        _ => u.to_string(),
-    }
-}
-
-/// Section header style: icon + colour per section.
-fn section_style(key: &str) -> (&'static str, Color) {
-    match key {
-        "sec:branches" => ("⎇", GREEN),
-        "sec:remotes" => ("☁", CYAN),
-        "sec:tags" => ("◆", YELLOW),
-        "sec:stashes" => ("≡", MAGENTA),
-        "sec:worktrees" => ("⌂", CYAN),
-        _ => ("◫", BLUE),
-    }
-}
-
 pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let inner = panel(f, app, area, Focus::Refs, "Refs", "");
-    let explain = if app.focus == Focus::Refs { ref_explain(app) } else { String::new() };
-    let ex_lines = wrap(&explain, inner.width.saturating_sub(2) as usize);
-    let list_h = inner.height.saturating_sub(if ex_lines.is_empty() { 0 } else { ex_lines.len() as u16 + 1 }) as usize;
+    let list_h = inner.height as usize;
     if app.focus == Focus::Refs {
         app.page = list_h;
         if app.side_sel < app.side_off {
@@ -578,11 +795,17 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
         let y = inner.y + row as u16;
         let mut right: Vec<(String, Style)> = Vec::new();
         match app.side[i].clone() {
-            SideItem::Spacer(_) => continue,
+            SideItem::Repo => {
+                let name = app.data.workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                put(f, x0, y, w - 1, &[(&fit(&name, w.saturating_sub(2) as usize), bold(BRIGHT))]);
+            }
+            SideItem::Rule => {
+                put(f, inner.x, y, w, &[(&"─".repeat(w as usize), st(BORDER))]);
+            }
             SideItem::Changes => {
                 let n = app.status.change_count();
                 let on = app.view == View::Changes;
-                put(f, x0, y, w - 1, &[("● ", st(if n > 0 { YELLOW } else { FAINT })), ("Local Changes", if on { bold(GREEN) } else { st(FG) })]);
+                put(f, indent(1), y, w - 3, &[("± ", st(if n > 0 { YELLOW } else { DIM })), ("Local Changes", if on { bold(GREEN) } else { st(FG) })]);
                 if n > 0 {
                     right.push((n.to_string(), st(YELLOW)));
                 }
@@ -590,16 +813,24 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
             SideItem::AllCommits => {
                 let on = app.view == View::Log;
                 let label = if app.scope_all { "All Commits" } else { "Current Branch" };
-                put(f, x0, y, w - 1, &[("≡ ", st(FAINT)), (label, if on { bold(GREEN) } else { st(FG) })]);
+                put(f, indent(1), y, w - 3, &[("≡ ", st(FAINT)), (label, if on { bold(GREEN) } else { st(FG) })]);
             }
-            SideItem::Header { key, title, count, closed } => {
-                let (icon, _) = section_style(&key);
-                put(f, x0, y, w - 1, &[(arrow(closed), st(FAINT)), (icon, st(DIM)), (" ", Style::default()), (title, bold(TITLE))]);
-                right.push((count.to_string(), st(FAINT)));
+            SideItem::Header { title, count, closed, .. } => {
+                // Fork style: no icon, Title Case; the count only while closed (or "empty")
+                put(f, x0, y, w - 1, &[(arrow(closed), st(FAINT)), (title, bold(BRIGHT))]);
+                if count == 0 {
+                    right.push(("empty".into(), st(FAINT)));
+                } else if closed {
+                    right.push((count.to_string(), st(DIM)));
+                }
             }
             SideItem::Remote { name, count, closed, .. } => {
                 put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&name, st(FG))]);
-                right.push((if count == 0 { "not fetched".into() } else { count.to_string() }, st(FAINT)));
+                if count == 0 {
+                    right.push(("not fetched".into(), st(DIM)));
+                } else if closed {
+                    right.push((count.to_string(), st(DIM)));
+                }
             }
             SideItem::Folder { label, depth, closed, key } => {
                 // how many branches are inside (shown while it's closed)
@@ -610,24 +841,26 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     0
                 };
-                put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(FAINT)), (&label, st(DIM))]);
+                put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(DIM)), (&label, st(TITLE))]);
                 if n > 0 {
-                    right.push((n.to_string(), st(FAINT)));
+                    right.push((n.to_string(), st(DIM)));
                 }
             }
             SideItem::Stash(si) => {
                 if let Some(stx) = app.stashes.get(si) {
                     let lab = format!("{{{si}}} ");
-                    let avail = w.saturating_sub(indent(1) - inner.x + 2) as usize;
+                    let when = rel_time(stx.time);
+                    let avail = w.saturating_sub(indent(1) - inner.x + 2 + when.width() as u16 + 1) as usize;
                     put(f, indent(1), y, w, &[(&lab, st(MAGENTA)), (&fit(&stx.msg, avail.saturating_sub(lab.width())), st(FG))]);
+                    right.push((when, st(FAINT)));
                 }
             }
             SideItem::Worktree(wi) => {
                 if let Some(wt) = app.worktrees.get(wi) {
                     let name = wt.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                     let br = wt.branch.clone().unwrap_or_else(|| "detached".into());
-                    put(f, indent(1), y, w, &[(if wt.current { "✓ " } else { "  " }, st(GREEN)), (&name, st(FG))]);
-                    right.push((fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string(), st(FAINT)));
+                    put(f, indent(1), y, w, &[(if wt.current { "● " } else { "  " }, bold(GREEN)), (&name, st(FG))]);
+                    right.push((fit(br.rsplit('/').next().unwrap_or(&br), 12).trim_end().to_string(), st(DIM)));
                 }
             }
             SideItem::Submodule(mi) => {
@@ -662,6 +895,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                             "run" => ("…", YELLOW),
                             _ => ("", CYAN),
                         };
+                        let c = if pr.draft { FAINT } else { c }; // a draft PR stays faint
                         right.push((format!("{}{}{mark}", fg.num(), pr.number), st(c)));
                     }
                     if app.worktrees.iter().any(|w| !w.current && w.branch.as_deref() == Some(r.name.as_str())) {
@@ -669,10 +903,10 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                     }
                 }
                 let (icon, icon_style, name_style) = match r.kind {
-                    RefKind::Local if head => ("✓ ", bold(GREEN), bold(GREEN)),
+                    RefKind::Local if head => ("● ", bold(GREEN), bold(GREEN)),
                     RefKind::Local => ("  ", st(FG), st(FG)),
                     RefKind::Remote => ("  ", st(FG), st(DIM)),
-                    RefKind::Tag => ("  ", st(FG), st(FG)),
+                    RefKind::Tag => ("  ", st(FG), st(TITLE)),
                 };
                 let x = indent(depth);
                 let rw: u16 = right.iter().map(|(t, _)| t.width() as u16 + 1).sum();
@@ -690,105 +924,6 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
             f.buffer_mut().set_style(Rect { x: inner.x, y, width: w, height: 1 }, sel_bg(focused));
         }
         app.hits.push((Rect { x: inner.x, y, width: w, height: 1 }, Hit::Side(i)));
-    }
-    if !ex_lines.is_empty() && inner.height as usize > ex_lines.len() + 2 {
-        let top = inner.bottom() - ex_lines.len() as u16 - 1;
-        put(f, inner.x, top, w, &[(&"─".repeat(w as usize), st(BORDER))]);
-        for (k, l) in ex_lines.iter().enumerate() {
-            put(f, inner.x + 1, top + 1 + k as u16, w - 1, &[(l, st(CYAN))]);
-        }
-    }
-}
-
-pub(crate) fn ref_explain(app: &App) -> String {
-    match app.side.get(app.side_sel) {
-        Some(SideItem::Changes) => {
-            let n = app.status.change_count();
-            if n == 0 { "working tree clean".into() } else { format!("{n} changed file{} — Enter to stage & commit", if n == 1 { "" } else { "s" }) }
-        }
-        Some(SideItem::AllCommits) => if app.scope_all { "The graph of every branch".into() } else { "Only the history of the current branch".into() },
-        Some(SideItem::Spacer(_)) => String::new(),
-        Some(SideItem::Header { key, count, .. }) => {
-            let pl = |n: &usize, one: &str, many: &str| format!("{n} {}", if *n == 1 { one } else { many });
-            match key.as_str() {
-                "sec:branches" => format!("Branches on this computer · {}", pl(count, "branch", "branches")),
-                "sec:remotes" => {
-                    let names: Vec<&str> = app.remotes.iter().map(|(n, _)| n.as_str()).collect();
-                    format!("Branches on the server ({}) — updated by fetch · {}", if names.is_empty() { "—".to_string() } else { names.join(", ") }, pl(count, "branch", "branches"))
-                }
-                "sec:tags" => format!("Named versions · {}", pl(count, "tag", "tags")),
-                "sec:stashes" => format!("Changes put aside for later · {}", pl(count, "stash", "stashes")),
-                "sec:worktrees" => format!("Folders with a branch checked out · {}", pl(count, "folder", "folders")),
-                _ => format!("Other repositories inside this one · {count}"),
-            }
-        }
-        Some(SideItem::Remote { name, count, .. }) => {
-            let url = app.remotes.iter().find(|(n, _)| n == name).map(|(_, u)| short_url(u)).unwrap_or_default();
-            if *count == 0 {
-                format!("{name} → {url} · nothing fetched yet")
-            } else {
-                format!("{name} → {url} · {count} branch{}", if *count == 1 { "" } else { "es" })
-            }
-        }
-        Some(SideItem::Folder { label, .. }) => format!("Group of branches named {label}…"),
-        Some(SideItem::Stash(i)) => app.stashes.get(*i).map(|s| format!("stash on {} · {}", if s.branch.is_empty() { "?" } else { &s.branch }, rel_time(s.time))).unwrap_or_default(),
-        Some(SideItem::Worktree(i)) => app
-            .worktrees
-            .get(*i)
-            .map(|w| if w.current { "this folder".to_string() } else { format!("separate folder {}", home_path(&w.path)) })
-            .unwrap_or_default(),
-        Some(SideItem::Submodule(i)) => app
-            .submodules
-            .get(*i)
-            .map(|s| match s.state {
-                '-' => "submodule not downloaded yet".to_string(),
-                '+' => "checked out commit differs from the recorded one".to_string(),
-                _ => format!("submodule at {}", s.sha),
-            })
-            .unwrap_or_default(),
-        Some(SideItem::Ref { idx, .. }) => {
-            let r = &app.data.refs[*idx];
-            match r.kind {
-                RefKind::Local => {
-                    let mut p = Vec::new();
-                    if app.data.head_branch.as_deref() == Some(&r.name) {
-                        p.push("current branch".to_string());
-                    }
-                    match app.data.ahead_behind(&r.name) {
-                        None if app.data.has_upstream(&r.name) => p.push("checking origin…".into()),
-                        None => p.push("not pushed yet".into()),
-                        Some((0, 0)) => p.push("in sync with origin".into()),
-                        Some((a, b)) => {
-                            if a > 0 {
-                                p.push(format!("{a} to push"));
-                            }
-                            if b > 0 {
-                                p.push(format!("{b} to pull"));
-                            }
-                        }
-                    }
-                    if let (Some(pr), Some(fg)) = (app.prs.get(&r.name), &app.forge) {
-                        let ci = match pr.ci {
-                            "ok" => ", CI passed",
-                            "fail" => ", CI failed",
-                            "run" => ", CI running",
-                            _ => "",
-                        };
-                        p.push(format!("{} {}{} {}{ci}", fg.abbr(), fg.num(), pr.number, if pr.draft { "draft" } else { "open" }));
-                    }
-                    if let Some(w) = app.worktrees.iter().find(|w| !w.current && w.branch.as_deref() == Some(r.name.as_str())) {
-                        p.push(format!("open in worktree {}", w.path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
-                    }
-                    if !app.data.index.contains_key(&r.target) {
-                        p.push("older than the loaded history".into());
-                    }
-                    p.join(" · ")
-                }
-                RefKind::Remote => format!("{} — a branch on the server; checking it out makes a local copy", r.name),
-                RefKind::Tag => format!("tag at {}", r.target.to_hex_with_len(7)),
-            }
-        }
-        None => String::new(),
     }
 }
 
@@ -827,7 +962,7 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         put(f, inner.x + 2, inner.y, inner.width.saturating_sub(2), &[(if app.data.loading { "Loading…" } else { "No commits yet" }, st(DIM))]);
         return;
     }
-    let bar = commit_bar(app);
+    let bar = commit_bar(app, !app.search_in_header);
     let ih = (inner.height as usize).saturating_sub(usize::from(bar.is_some()));
     if app.focus == Focus::Commits {
         app.page = ih;
@@ -869,8 +1004,11 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // ---- text ----
-    let meta = inner.width >= 86;
-    let right_w: u16 = if meta { 34 } else { 8 };
+    // Fork-style columns on the right: Author │ hash │ date (only the hash when narrow)
+    const AUTHOR_W: usize = 14;
+    const DATE_W: usize = 18;
+    let meta = inner.width >= 100;
+    let right_w: u16 = if meta { (1 + 2 + AUTHOR_W + 2 + 7 + 2 + DATE_W + 1) as u16 } else { 8 };
     let filtering = app.filtering();
     for i in off..end {
         let y = inner.y + (i - off) as u16;
@@ -896,8 +1034,10 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             segs.push((" HEAD ".into(), bold(Color::Black).bg(RED)));
             segs.push((" ".into(), Style::default()));
         }
-        // every label is a pill: current branch bright, other branches / remotes / tags tinted;
-        // a remote that a local branch here tracks is shown as ☁ inside that branch's pill
+        // labels are coloured text in [ ], no background: a filled cell always touches the
+        // labels of the rows above / below, which reads as one blurred block. Fork's colours:
+        // branches orange (the current one with ●), remote-only branches a faded orange, tags
+        // lavender; a remote that a local branch here tracks is not shown again.
         let tracked: Vec<String> = app
             .data
             .refs_at(&c.id)
@@ -913,19 +1053,18 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         here.sort_by(|a, b| rank(a.kind).cmp(&rank(b.kind)).then_with(|| crate::repo::natural_cmp(&a.name, &b.name)));
         for r in here {
             let is_head = r.kind == RefKind::Local && app.data.head_branch.as_deref() == Some(&r.name);
-            let synced = r.kind == RefKind::Local && app.data.upstreams.get(&r.name).is_some_and(|u| app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short));
-            let cloud = if synced { " ☁" } else { "" };
-            match r.kind {
-                RefKind::Local if is_head => segs.push((format!(" ✓ {}{cloud} ", r.name), bold(Color::Black).bg(GREEN))),
-                RefKind::Local => segs.push((format!(" {}{cloud} ", r.name), bold(GREEN).bg(ADD_STRONG))),
-                RefKind::Remote => {
-                    if tracked.contains(&r.name) {
-                        continue; // shown as ☁ on the local branch
-                    }
-                    segs.push((format!(" ☁ {} ", r.name), st(RED).bg(DEL_BG)));
-                }
-                RefKind::Tag => segs.push((format!(" ◆ {} ", r.name), bold(YELLOW).bg(TAG_BG))),
-            }
+            let (text, style) = match r.kind {
+                RefKind::Local if is_head => (format!("● {}", r.name), bold(BRANCH)),
+                RefKind::Local => (r.name.clone(), bold(BRANCH)),
+                RefKind::Remote if tracked.contains(&r.name) => continue,
+                RefKind::Remote => (r.name.clone(), st(BRANCH_DIM)),
+                RefKind::Tag => (r.name.clone(), bold(TAG)),
+            };
+            // [ ] in the label's colour frame it, so it never reads as part of the subject
+            let fg = style.fg.unwrap_or(FG);
+            segs.push(("[".into(), st(fg)));
+            segs.push((text, style));
+            segs.push(("]".into(), st(fg)));
             segs.push((" ".into(), Style::default()));
         }
         let total: usize = segs.iter().map(|(s, _)| s.width()).sum();
@@ -941,11 +1080,16 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         let ms = if dim { st(FAINT) } else if filtering { st(YELLOW) } else { st(FG) };
         put(f, x, y, avail.saturating_sub(x - tx), &[(&summary, ms)]);
         let mx = inner.right() - right_w;
-        let (ca, cd, cs) = if dim { (FAINT, FAINT, FAINT) } else { (CYAN, DIM, YELLOW) };
+        let (ca, cd, cs) = if dim { (FAINT, FAINT, FAINT) } else { (TITLE, DIM, FAINT) };
         if meta {
-            let a = fit(&c.author, 13);
-            let d = format!(" {}", fit(&rel_time(c.time), 10));
-            put(f, mx, y, right_w, &[(&a, st(ca)), (&d, st(cd)), (&format!(" {}", c.short), st(cs))]);
+            // author · hash · date; a small dot in the author's own colour stands in for
+            // Fork's avatar, the name itself stays plain
+            let dot = if dim { st(FAINT) } else { st(tint(author_rgb(&c.author), 0.9)) };
+            let a = format!("{}  ", fit(&c.author, AUTHOR_W));
+            let h = format!("{:<7}  ", c.short);
+            let d = fit(&when(c.time), DATE_W);
+            let ast = if i == app.sel { bold(BRIGHT) } else { st(ca) };
+            put(f, mx, y, right_w, &[(" ", Style::default()), ("• ", dot), (&a, ast), (&h, st(cs)), (&d, st(cd))]);
         } else {
             put(f, mx + 1, y, right_w - 1, &[(&c.short, st(cs))]);
         }
@@ -956,15 +1100,24 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(INPUT_BG));
         let b: Vec<(&str, Style)> = segs.iter().map(|(s, st)| (s.as_str(), *st)).collect();
         put(f, inner.x, y, inner.width, &b);
+        if app.history.is_none() && app.compare_a.is_none() && !app.search_in_header {
+            app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::SearchBox));
+        }
     }
 }
 
 /// Status line at the bottom of the Commits panel (search input / filter / compare).
-pub(crate) fn commit_bar(app: &App) -> Option<Vec<(String, Style)>> {
-    if let Some(s) = &app.search {
+pub(crate) fn commit_bar(app: &App, show_search: bool) -> Option<Vec<(String, Style)>> {
+    if let Some(s) = app.search.as_ref().filter(|_| show_search) {
         let mode = if s.mode == SearchMode::Text { "[message] " } else { "[code content -S] " };
         if s.typing {
-            return Some(vec![("/".into(), bold(YELLOW)), (mode.into(), st(MAGENTA)), (s.q.clone(), st(FG)), ("█".into(), st(FG))]);
+            let mut v = vec![("/ ".into(), bold(YELLOW)), (mode.into(), st(MAGENTA)), (s.q.clone(), st(FG)), ("█".into(), st(FG))];
+            if s.mode == SearchMode::Text && !s.q.is_empty() {
+                // live: the list is already filtered while typing
+                let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
+                v.push((format!("  {n} result{}", if n == 1 { "" } else { "s" }), st(DIM)));
+            }
+            return Some(v);
         }
         if !s.q.is_empty() {
             let n = (0..app.data.commits.len()).filter(|&i| app.is_match(i)).count();
@@ -978,14 +1131,15 @@ pub(crate) fn commit_bar(app: &App) -> Option<Vec<(String, Style)>> {
         let c = &app.data.commits[a];
         return Some(vec![("COMPARE  ".into(), bold(MAGENTA)), (format!("A = {} ", c.short), st(YELLOW)), ("· now select B — the Commit panel shows what B changed since A".into(), st(DIM))]);
     }
-    None
+    // narrow terminal (no field in the top bar): the empty search box lives here
+    show_search.then(|| vec![("/ ".into(), st(DIM)), ("Search commits — message, author, SHA".into(), st(FAINT))])
 }
 
 // ------------------------------------------------------------------ Files
 
 pub(crate) fn file_status_color(s: char) -> Color {
     match s {
-        'A' => GREEN,
+        'A' => ADD_FG,
         'D' => RED,
         'R' => MAGENTA,
         _ => YELLOW,
@@ -1165,7 +1319,7 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
             None => ("", fd.path.as_str()),
         };
         let name_style = match fd.status {
-            'A' => st(GREEN),
+            'A' => st(ADD_FG),
             'D' => st(RED).add_modifier(Modifier::CROSSED_OUT),
             'R' => st(MAGENTA),
             _ => st(FG),
@@ -1176,7 +1330,7 @@ pub(crate) fn draw_files(f: &mut Frame, app: &mut App, area: Rect) {
         put(f, list.x + 1, yy, 1, &[(&status, bold(file_status_color(fd.status)))]);
         put(f, list.x + 3 + tree_x, yy, w.saturating_sub(cw + 3 + tree_x), &[(&dir_s, st(DIM)), (&name_s, name_style)]);
         if cw > 0 {
-            put(f, list.right() - cw - 1, yy, cw, &[(&a, st(if fd.binary { CYAN } else { GREEN })), (&d, st(RED))]);
+            put(f, list.right() - cw - 1, yy, cw, &[(&a, st(if fd.binary { CYAN } else { ADD_FG })), (&d, st(RED))]);
         }
         if ri == app.file_row {
             f.buffer_mut().set_style(Rect { x: list.x, y: yy, width: w, height: 1 }, sel_bg(focused));
@@ -1456,7 +1610,7 @@ pub(crate) fn put_code(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner:
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_line(f: &mut Frame, x: u16, y: u16, w: u16, l: &Line, partner: Option<&str>, both_numbers: bool, hl: &Hl, part: usize) {
     let (sign, sign_style, bg) = match l.kind {
-        LineKind::Add => ("+", bold(GREEN), Some(ADD_BG)),
+        LineKind::Add => ("+", bold(ADD_FG), Some(ADD_BG)),
         LineKind::Del => ("-", bold(RED), Some(DEL_BG)),
         LineKind::Context => (" ", st(DIM), None),
     };
@@ -1537,7 +1691,7 @@ pub(crate) fn draw_drow_part(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow, 
             f.buffer_mut().set_style(Rect { x, y, width: w, height: 1 }, Style::default().bg(INPUT_BG));
             let tag = format!("file {}/{}", i + 1, n);
             let (a, d) = counts_of(fd);
-            put(f, x, y, w.saturating_sub(tag.width() as u16 + 2), &[(&format!(" {} ", fd.status), bold(file_status_color(fd.status))), (&fd.path, bold(FG)), ("   ", Style::default()), (&a, st(GREEN)), (&d, st(RED))]);
+            put(f, x, y, w.saturating_sub(tag.width() as u16 + 2), &[(&format!(" {} ", fd.status), bold(file_status_color(fd.status))), (&fd.path, bold(FG)), ("   ", Style::default()), (&a, st(ADD_FG)), (&d, st(RED))]);
             put(f, x + w - tag.width() as u16 - 1, y, tag.width() as u16, &[(&tag, st(FAINT))]);
         }
         DRow::Note(t, c) => {
@@ -1609,12 +1763,12 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     {
         let inner = panel(f, app, area, Focus::Diff, &format!("Folder · {path}/"), &format!("{} files", fs.len()));
         let (ad, dd) = fs.iter().fold((0, 0), |(a, d), &k| (a + all[k].adds, d + all[k].dels));
-        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[(&format!("{} files changed  ", fs.len()), st(FG)), (&format!("+{ad}"), st(GREEN)), ("  ", Style::default()), (&format!("-{dd}"), st(RED))]);
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[(&format!("{} files changed  ", fs.len()), st(FG)), (&format!("+{ad}"), st(ADD_FG)), ("  ", Style::default()), (&format!("-{dd}"), st(RED))]);
         for (r, &k) in fs.iter().enumerate().take(inner.height.saturating_sub(2) as usize) {
             let fd = &all[k];
             let (a, d) = counts_of(fd);
             let rel = fd.path.strip_prefix(&format!("{path}/")).unwrap_or(&fd.path);
-            put(f, inner.x + 1, inner.y + 2 + r as u16, inner.width.saturating_sub(2), &[(&format!("{} ", fd.status), bold(file_status_color(fd.status))), (rel, st(FG)), ("  ", Style::default()), (&a, st(GREEN)), (&d, st(RED))]);
+            put(f, inner.x + 1, inner.y + 2 + r as u16, inner.width.saturating_sub(2), &[(&format!("{} ", fd.status), bold(file_status_color(fd.status))), (rel, st(FG)), ("  ", Style::default()), (&a, st(ADD_FG)), (&d, st(RED))]);
         }
         return;
     }
