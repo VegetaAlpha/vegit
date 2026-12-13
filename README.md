@@ -19,7 +19,7 @@ macOS, Windows and Linux.
   ![Changes: stage single lines](images/changes.png)
 
 - **Branches and history editing** — checkout, merge, rebase, cherry-pick, revert,
-  reset; reword / squash / fixup / drop / reorder commits right on the graph; stash,
+  reset; reword / squash / fixup / drop / reorder / split commits right on the graph; stash,
   tags, worktrees, submodules, bisect, conflict resolver, pull requests.
 - **Undo / redo** (`z` / `Z`) for commits, resets, rebases and more.
 - **Fetch / pull / push** in the background; asks for passwords and SSH passphrases

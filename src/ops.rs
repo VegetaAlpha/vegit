@@ -623,6 +623,58 @@ impl App {
         }
     }
 
+    /// Split a commit: a rebase stops on it and its changes come back unstaged in Changes (new
+    /// files too, as intent-to-add). Each part is committed as usual; Continue commits what is
+    /// left with the original message and replays the newer commits on top.
+    pub fn do_split(&mut self, id: ObjectId) {
+        if self.is_merge(&id) {
+            return self.toast("Can't split a merge commit");
+        }
+        let Some(parent) = self.parent_of(&id) else { return self.toast("Can't split the very first commit of the repo") };
+        self.rewrite_one(id, "Split commit", |plan, i| {
+            plan[i].0 = RAction::Edit;
+            true
+        }, vec![], Some(parent));
+        // stopped on the commit (with no change: the same id)?
+        let w = self.data.workdir.clone();
+        let ids = id.to_string();
+        let at = git::ok(&w, &["rev-parse", "HEAD"]).is_ok_and(|s| s.trim() == ids);
+        if self.status.op.is_none() || !at {
+            return;
+        }
+        if self.git_logged(&["reset", "-q", "HEAD~"]).is_none() {
+            return;
+        }
+        // files the commit added: tracked again (intent-to-add) so they show as new and get committed
+        let added = git::ok(&w, &["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--diff-filter=A", &ids]).unwrap_or_default();
+        if !added.trim_matches('\0').is_empty() {
+            let mut c = git::command(&w, &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            let out = git::run_with(c, Some(&added));
+            self.log_cmd("git add -N (files the commit added)", &out);
+        }
+        let _ = std::fs::write(self.data.git_dir.join("vegit-split"), &ids);
+        self.splitting = Some(id);
+        self.draft_msg = (String::new(), String::new());
+        self.reload();
+        self.view = View::Changes;
+        self.last_side = Side::Unstaged;
+        self.focus = Focus::Unstaged;
+        self.toast(format!("Splitting {}: stage a part and commit it, as many times as needed — Continue commits the rest with the original message", Self::short(&id)));
+    }
+
+    /// Continue a split: what is left goes into one last commit with the original message,
+    /// author and date. False when that commit failed.
+    fn finish_split(&mut self, id: ObjectId) -> bool {
+        if self.status.entries.iter().all(|e| e.untracked) {
+            return true;
+        }
+        if self.git_logged(&["add", "-u"]).is_none() {
+            return false;
+        }
+        self.git_logged(&["commit", "-C", &id.to_string()]).is_some()
+    }
+
     /// Absorb: each staged change goes into the commit of this branch that wrote the lines it
     /// touches (blame), as fixup commits replayed right after their targets. Changes that don't
     /// clearly belong to one commit stay staged. One undo step puts everything back.
@@ -1113,6 +1165,16 @@ impl App {
         if what == "--skip" && matches!(op.kind, Merge | SquashMerge) {
             return self.toast("A merge can't skip — abort it instead");
         }
+        let split = self.splitting.is_some();
+        if what == "--skip" && split {
+            return self.toast("Skipping would throw this commit's changes away — Continue, or Abort to cancel the split");
+        }
+        if what == "--continue"
+            && let Some(id) = self.splitting
+            && !self.finish_split(id)
+        {
+            return self.reload();
+        }
         if op.kind == SquashMerge {
             if what == "--continue" {
                 return self.open_commit(false);
@@ -1157,8 +1219,10 @@ impl App {
             return;
         }
         let msg = match what {
+            "--abort" if split => "Split aborted — the commit is back as it was".to_string(),
             "--abort" => format!("{verb} aborted — back to before it started"),
             "--skip" => "Skipped that commit".to_string(),
+            _ if split => "Split finished".to_string(),
             _ => format!("{verb} continued"),
         };
         self.after_op(&out, &msg);
@@ -1403,8 +1467,15 @@ let before_head = before.head_id;
         }
         if let Some(op) = &self.status.op
             && op.kind == crate::status::OpKind::Rebase
+            && self.splitting.is_none()
         {
             return self.op_cmd("--continue");
+        }
+        if amend
+            && let Some(s) = self.splitting
+            && self.data.head_id == self.parent_of(&s)
+        {
+            return self.toast("Commit a first part before amending — that commit isn't part of the split");
         }
         if self.status.conflicts() > 0 {
             return self.toast("Resolve the conflicted files first");
@@ -1453,6 +1524,10 @@ let before_head = before.head_id;
             FormKind::Commit { amend },
         );
         f.desc = vec![format!("{staged} file(s) staged")];
+        if let Some(s) = self.splitting {
+            let subj = self.commit_of(&s).map(|c| c.summary).unwrap_or_default();
+            f.desc.push(format!("One part of {} “{subj}” — what you leave out stays for the next part", Self::short(&s)));
+        }
         self.popups.push(Popup::Form(f));
     }
 
@@ -1471,8 +1546,11 @@ let before_head = before.head_id;
         let out = self.git_out(&args);
         let _ = std::fs::remove_file(&f);
         if out.ok {
-            // undoing a merge commit goes back to before the merge (not to "changes staged")
-            self.push_undo(before, if amend { "amend" } else if merging { "merge" } else { "commit" });
+            // undoing a merge commit goes back to before the merge (not to "changes staged");
+            // a part of a split is no step of its own (undo takes back the whole split)
+            if self.splitting.is_none() {
+                self.push_undo(before, if amend { "amend" } else if merging { "merge" } else { "commit" });
+            }
             self.draft_msg = (String::new(), String::new());
             let first = out.stdout.lines().next().unwrap_or("").to_string();
             self.toast(if first.is_empty() { "Committed".to_string() } else { first });

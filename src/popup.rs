@@ -83,6 +83,8 @@ pub enum Act {
     Drop(ObjectId),
     MoveCommit(ObjectId, isize),
     AmendInto(ObjectId),
+    /// Split a commit into several: stop on it with its changes back in Changes.
+    Split(ObjectId),
     /// Staged changes into the commits that wrote those lines.
     Absorb,
     CherryPick(Vec<ObjectId>),
@@ -473,6 +475,8 @@ impl Form {
 pub enum RAction {
     Pick,
     Reword,
+    /// Stop on the commit (split commit).
+    Edit,
     Squash,
     Fixup,
     Drop,
@@ -483,6 +487,7 @@ impl RAction {
         match self {
             RAction::Pick => "pick",
             RAction::Reword => "reword",
+            RAction::Edit => "edit",
             RAction::Squash => "squash",
             RAction::Fixup => "fixup",
             RAction::Drop => "drop",

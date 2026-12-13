@@ -83,7 +83,13 @@ fn draw_op_banner(f: &mut Frame, app: &mut App, r: Rect) {
     f.buffer_mut().set_style(r, Style::default().bg(if unres > 0 { WARN_BG } else { OK_BG }));
     let head = app.head_name();
     let mut segs: Vec<(String, Style)> = Vec::new();
+    let split = app.splitting.map(|s| (s.to_hex_with_len(7).to_string(), app.data.index.get(&s).and_then(|&i| app.data.commits.get(i)).map(|c| c.summary.clone()).unwrap_or_default()));
     match &app.status.op {
+        Some(_) if unres == 0 && let Some((short, subj)) = split => {
+            segs.push(("✂ SPLITTING ".into(), bold(YELLOW)));
+            segs.push((format!("{short} {subj}"), bold(FG)));
+            segs.push(("  ·  commit it in parts — Continue puts what is left in a last commit with the original message".into(), st(DIM)));
+        }
         Some(op) => {
             let (word, detail) = match op.kind {
                 OpKind::Rebase => (
@@ -659,6 +665,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 let (word, ws) = match it.action {
                     RAction::Pick => ("pick  ", bold(BLUE)),
                     RAction::Reword => ("reword", bold(YELLOW)),
+                    RAction::Edit => ("edit  ", bold(YELLOW)),
                     RAction::Squash => ("squash", bold(MAGENTA)),
                     RAction::Fixup => ("fixup ", bold(MAGENTA)),
                     RAction::Drop => ("drop  ", bold(RED)),
