@@ -513,11 +513,15 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     }
     let lim = right_x.saturating_sub(1);
     let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(INK).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
-    if let Some(b) = &app.data.head_branch
-        && let Some((a, be)) = app.data.ahead_behind(b)
-    {
-        let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
-        x = put(f, x, r.y, lim.saturating_sub(x), &[(&s1, st(if a > 0 { GREEN } else { DIM })), (&s2, st(if be > 0 { YELLOW } else { DIM }))]);
+    if let Some(b) = &app.data.head_branch {
+        if let Some((a, be)) = app.data.ahead_behind(b) {
+            let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
+            x = put(f, x, r.y, lim.saturating_sub(x), &[(&s1, st(if a > 0 { GREEN } else { DIM })), (&s2, st(if be > 0 { YELLOW } else { DIM }))]);
+        } else if let Some(&n) = app.data.unpushed.get(b) {
+            // never pushed yet
+            let s1 = format!("  ↑{n}");
+            x = put(f, x, r.y, lim.saturating_sub(x), &[(&s1, st(if n > 0 { GREEN } else { DIM })), (" new", st(if n > 0 { GREEN } else { DIM }))]);
+        }
     }
     let badge = |f: &mut Frame, x: u16, t: &str, bg: Color| put(f, x + 2, r.y, lim.saturating_sub(x + 2), &[(t, bold(INK).bg(bg))]);
     if let Some(op) = &app.status.op {
@@ -891,6 +895,12 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                         }
                         if b > 0 {
                             right.push((format!("↓{b}"), st(YELLOW)));
+                        }
+                    } else if let Some(&n) = app.data.unpushed.get(&r.name) {
+                        // never pushed: "new", and how many of its commits no remote has yet
+                        right.push(("new".into(), st(GREEN))); // same colour as the ↑ count
+                        if n > 0 {
+                            right.push((format!("↑{n}"), st(GREEN)));
                         }
                     }
                     if let (Some(pr), Some(fg)) = (app.prs.get(&r.name), &app.forge) {
