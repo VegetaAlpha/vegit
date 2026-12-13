@@ -856,6 +856,10 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
             SideItem::Remote { name, count, closed, .. } => {
                 // room for "▸ name" before the right-hand text (the name is cut, never overdrawn)
                 let room = w.saturating_sub(indent(1) - inner.x + 2 + 1) as usize;
+                // the remote P pushes to, when there is more than one
+                if app.remotes.len() > 1 && app.default_remote().as_deref() == Some(name.as_str()) && name.width() + 1 + "default".len() <= room {
+                    right.push(("default".into(), st(GREEN)));
+                }
                 if count == 0 {
                     // "not fetched" only when it fits next to the whole name
                     if name.width() + 1 + "not fetched".len() <= room {

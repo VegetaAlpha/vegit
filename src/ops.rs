@@ -969,38 +969,47 @@ impl App {
         self.spawn_job(vec!["pull".into(), mode.into(), "--autostash".into()], "pulling…", After::Pull { then_push, snap: Box::new(snap) });
     }
 
-    /// `P`: where the branch goes by default. One remote: there. Several: the one the branch
-    /// tracks, or every remote when "All remotes" is its default; a branch that tracks none
-    /// asks once ("Push to…").
+    /// `P`: the branch goes to the default remote (`default_remote`). Several remotes and no
+    /// way to tell which one: ask once and remember it (`remote.pushDefault`).
     pub fn push_branch(&mut self, branch: &str, force: bool, tags: bool, open_pr: bool) {
-        let names = self.remote_names();
-        if names.len() > 1 {
-            if self.data.push_all.contains(branch) {
-                let first_push = !self.has_upstream(branch);
-                return self.push_job(branch, self.tracked_first(branch, names), vec![], force, tags, open_pr, first_push);
-            }
-            if !self.has_upstream(branch) {
-                return self.push_to_form(Some(branch.to_string()));
-            }
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
         }
-        let remote = self.remote_for(branch);
+        let Some(remote) = self.default_remote() else {
+            let items = self.remotes.iter().take(9).enumerate().map(|(i, (n, u))| item(&(i + 1).to_string(), format!("{n}   {u}"), Act::SetPushDefault(n.clone(), Some(branch.to_string())))).collect();
+            return self.popups.push(Popup::Menu(Menu::new("Push to which remote by default?", items)));
+        };
         let first_push = !self.has_upstream(branch);
         self.push_job(branch, vec![remote], vec![], force, tags, open_pr, first_push);
     }
 
-    /// The configured remotes (origin first).
-    fn remote_names(&self) -> Vec<String> {
-        self.remotes.iter().map(|(n, _)| n.clone()).collect()
+    /// The remote `P` pushes to: `remote.pushDefault` (set from the sidebar), else the only
+    /// remote, else origin. None: several remotes and none of those.
+    pub fn default_remote(&self) -> Option<String> {
+        let has = |n: &str| self.remotes.iter().any(|(r, _)| r == n);
+        if let Some(d) = &self.data.push_default
+            && has(d)
+        {
+            return Some(d.clone());
+        }
+        if self.remotes.len() == 1 {
+            return self.remotes.first().map(|(n, _)| n.clone());
+        }
+        has("origin").then(|| "origin".to_string())
     }
 
-    /// Remotes with the branch's own (else origin) first: `-u` goes to that one.
-    fn tracked_first(&self, branch: &str, mut names: Vec<String>) -> Vec<String> {
-        let first = self.data.upstreams.get(branch).map(|u| u.remote.clone()).unwrap_or_else(|| "origin".into());
-        if let Some(i) = names.iter().position(|n| *n == first) {
-            let n = names.remove(i);
-            names.insert(0, n);
+    /// Make `remote` the one `P` pushes to (git's own `remote.pushDefault`, so a plain
+    /// `git push` agrees), then push `then_push` there.
+    pub fn set_push_default(&mut self, remote: &str, then_push: Option<String>) {
+        if self.git_logged(&["config", "remote.pushDefault", remote]).is_none() {
+            return;
         }
-        names
+        self.data.push_default = Some(remote.to_string());
+        self.rebuild_side();
+        self.toast(format!("P now pushes to {remote}"));
+        if let Some(b) = then_push {
+            self.push_branch(&b, false, false, false);
+        }
     }
 
     /// Push `branch` to the first of `remotes`; the job goes on with the rest when it succeeds.
@@ -1032,62 +1041,45 @@ impl App {
         self.spawn_job(args, &busy, After::Push { branch: branch.into(), remote, rest: remotes, done, tags, force, open_pr });
     }
 
-    /// "Push to…": one remote or all of them, once or as the default for `P`.
+    /// "Push to…": tick any of the remotes (the default one is ticked), push once. Doesn't
+    /// change the default.
     pub fn push_to_form(&mut self, branch: Option<String>) {
+        const KEYS: [&str; 12] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"];
         let Some(branch) = branch.or_else(|| self.data.head_branch.clone()) else { return self.toast("Detached HEAD — check out a branch first") };
         if self.remotes.is_empty() {
             return self.toast("No remote yet — add one: Remotes in the sidebar → n");
         }
-        let up = self.data.upstreams.get(&branch).map(|u| u.remote.clone());
-        let all = self.data.push_all.contains(&branch) && self.remotes.len() > 1;
-        let mut opts: Vec<(String, String, String)> = self
-            .remotes
+        let def = self.default_remote();
+        let remotes: Vec<(String, String)> = self.remotes.iter().take(KEYS.len()).cloned().collect();
+        let mut fields: Vec<Field> = remotes
             .iter()
-            .map(|(n, u)| {
-                let def = !all && up.as_deref() == Some(n.as_str());
-                (n.clone(), n.clone(), if def { format!("default · {u}") } else { u.clone() })
+            .zip(KEYS)
+            .map(|((n, u), k)| {
+                let is_def = def.as_deref() == Some(n.as_str());
+                check(k, n, is_def, &if is_def { format!("default · {u}") } else { u.clone() })
             })
             .collect();
-        if self.remotes.len() > 1 {
-            let names = self.remote_names().join(" + ");
-            opts.push(("*".into(), "All remotes".into(), if all { format!("default · {names}") } else { names }));
-        }
-        let sel = if all {
-            opts.len() - 1
-        } else {
-            up.as_ref().or(Some(&"origin".to_string())).and_then(|r| opts.iter().position(|o| o.0 == *r)).unwrap_or(0)
-        };
-        let first = up.is_none();
-        let mut f = Form::new(
-            format!("Push '{branch}' to"),
-            vec![radio("r", "Remote", opts, sel), check("d", "Make it the default for P", first, "P pushes here from now on")],
-            "Push",
-            FormKind::PushTo { branch: branch.clone() },
-        );
-        f.desc = vec![if first { format!("'{branch}' isn't on any remote yet — pick where it goes") } else { "Once, or tick the box to change where P pushes it".to_string() }];
+        fields.push(check("f", "Force with lease", false, "overwrite, only after rewriting pushed commits"));
+        let mut f = Form::new(format!("Push '{branch}' to"), fields, "Push", FormKind::PushTo { branch, remotes: remotes.into_iter().map(|(n, _)| n).collect() });
+        f.desc = vec!["Once — P keeps pushing to the default remote".into()];
         f.width = 74;
         self.popups.push(Popup::Form(f));
     }
 
-    pub fn push_to_submit(&mut self, branch: &str, pick: &str, make_default: bool) {
-        let key = format!("branch.{branch}.vegitPushAll");
-        let tracked = self.has_upstream(branch);
-        if pick == "*" {
-            if make_default && !self.data.push_all.contains(branch) {
-                self.git_logged(&["config", "--bool", &key, "true"]);
-                self.data.push_all.insert(branch.to_string());
-            }
-            let names = self.tracked_first(branch, self.remote_names());
-            return self.push_job(branch, names, vec![], false, false, false, make_default && !tracked);
+    /// The remotes ticked in "Push to…" (the default one first: a first push tracks it).
+    pub fn push_to_submit(&mut self, branch: &str, picked: Vec<String>, force: bool) {
+        if picked.is_empty() {
+            return self.toast("Tick at least one remote");
         }
-        let mut set_up = false;
-        if make_default {
-            if self.data.push_all.remove(branch) {
-                self.git_out(&["config", "--unset", &key]);
-            }
-            set_up = self.data.upstreams.get(branch).is_none_or(|u| u.remote != pick);
+        let mut picked = picked;
+        if let Some(d) = self.default_remote()
+            && let Some(i) = picked.iter().position(|n| *n == d)
+        {
+            let n = picked.remove(i);
+            picked.insert(0, n);
         }
-        self.push_job(branch, vec![pick.to_string()], vec![], false, false, false, set_up);
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, picked, vec![], force, false, false, first_push);
     }
 
     pub fn open_pr(&mut self, branch: Option<String>) {

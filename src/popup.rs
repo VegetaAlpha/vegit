@@ -58,6 +58,8 @@ pub enum Act {
     PushToForm(Option<String>),
     /// Push a branch to these remotes once (force: with lease).
     PushTo { branch: String, remotes: Vec<String>, force: bool },
+    /// Make a remote the one `P` pushes to (then push this branch there).
+    SetPushDefault(String, Option<String>),
     /// Push every local branch to a remote (a new, empty repo).
     PushAllBranches(String),
     OpenPr(Option<String>),
@@ -451,7 +453,8 @@ pub enum FormKind {
     StashRename { index: usize },
     Pull,
     Push,
-    PushTo { branch: String },
+    /// "Push to…": the remotes behind the check boxes r0, r1…
+    PushTo { branch: String, remotes: Vec<String> },
     WorktreeNew,
     SubmoduleAdd,
     RemoteAdd,
