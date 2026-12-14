@@ -74,6 +74,8 @@ pub enum Act {
     RemoteRemove(String),
     RemoteRemoveNow(String),
     RemoteFetch(String),
+    /// Draw / leave out a remote's branches in the graph.
+    ToggleRemoteGraph(String),
     // ---- refs
     Checkout(String),
     CheckoutCommit(ObjectId, String),
@@ -151,6 +153,8 @@ pub enum Act {
     /// Full details and message of a commit
     CommitInfo(ObjectId),
     RecentRepos,
+    /// The menu of what works from anywhere (end of every `x` menu).
+    MoreMenu,
     /// This repo is a submodule: open the repo it belongs to.
     OpenParent,
     /// The clone form (URL prefilled).

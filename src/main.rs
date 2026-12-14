@@ -207,7 +207,7 @@ fn main() -> Result<()> {
     let data = if args.clone.is_some() { open_or_start(&args.path, |_| bail!("cloning"))? } else { open_or_start(&args.path, repo::open)? };
     let start = data.git_dir.as_os_str().is_empty();
     // refs first (fast), history streams in the background
-    let loader = (!start).then(|| repo::spawn_history(&data, args.limit, true));
+    let loader = (!start).then(|| repo::spawn_history(&data, args.limit, true, &data.hidden_remotes(&sys::graph_remotes(&data.workdir))));
     let mut terminal = ratatui::init();
     // the terminal's own cursor (shown only in the search field) blinks as a thin bar
     execute!(std::io::stdout(), EnableMouseCapture, SetCursorStyle::BlinkingBar)?;

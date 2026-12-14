@@ -213,6 +213,8 @@ pub struct App {
     /// How many commits one page of history has (more load as you scroll).
     pub limit: usize,
     pub scope_all: bool,
+    /// The remotes the user turned on / off in this repo's graph (see `RepoData::hidden_remotes`).
+    pub remote_shown: HashMap<String, bool>,
     want_sel: Option<ObjectId>,
 
     pub view: View,
@@ -391,6 +393,7 @@ impl App {
             ab_done: false,
             limit: 50_000,
             scope_all: true,
+            remote_shown: HashMap::new(),
             want_sel: None,
             view: View::Log,
             focus: Focus::Commits,
@@ -518,8 +521,14 @@ impl App {
         app
     }
 
+    /// The remotes the graph leaves out now.
+    pub fn hidden_remotes(&self) -> Vec<String> {
+        self.data.hidden_remotes(&self.remote_shown)
+    }
+
     /// Everything that depends on the repository (also after switching repos).
     fn init_repo_state(&mut self) {
+        self.remote_shown = sys::graph_remotes(&self.data.workdir);
         for c in &self.data.commits {
             self.rows.push(self.layouter.push(c));
         }
@@ -620,7 +629,8 @@ impl App {
     /// Switch the app to another repository (worktree, submodule, recent repo).
     pub fn reset_with(&mut self, data: RepoData) {
         self.start = false;
-        self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all));
+        self.remote_shown = sys::graph_remotes(&data.workdir);
+        self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all, &data.hidden_remotes(&self.remote_shown)));
         self.data = data;
         self.rows.clear();
         self.layouter = Layouter::default();
@@ -881,7 +891,7 @@ impl App {
                 d.unpushed = std::mem::take(&mut self.data.unpushed);
                 // load at least as much as was there, so the selection is still in it
                 let count = self.limit.max(self.data.commits.len());
-                self.loader = Some(repo::spawn_history(&d, count, self.scope_all));
+                self.loader = Some(repo::spawn_history(&d, count, self.scope_all, &d.hidden_remotes(&self.remote_shown)));
                 self.data = d;
                 self.rows.clear();
                 self.layouter = Layouter::default();
@@ -946,7 +956,7 @@ impl App {
         }
         // (git wants a 32-bit count; "-1" means no limit)
         let count = if all { 1_000_000_000 } else { self.limit };
-        self.loader = Some(repo::spawn_more(&self.data, self.data.commits.len(), count, self.scope_all));
+        self.loader = Some(repo::spawn_more(&self.data, self.data.commits.len(), count, self.scope_all, &self.hidden_remotes()));
         self.data.loading = true;
         self.load_done = false;
         // ahead/behind is already known
@@ -1303,11 +1313,14 @@ impl App {
         self.side_follow = true;
         if let SideItem::Ref { idx, .. } = self.side[self.side_sel] {
             let target = self.data.refs[idx].target;
+            let hidden = self.hidden_remotes();
             if let Some(&ci) = self.data.index.get(&target) {
                 if self.view != View::Log {
                     self.view = View::Log;
                 }
                 self.select_commit_idx(ci);
+            } else if let Some(remote) = self.data.remote_of(&self.data.refs[idx]).filter(|r| hidden.iter().any(|h| h == r)) {
+                self.toast(format!("{remote} is hidden from the graph · h on {remote} shows it"));
             } else if self.data.truncated && self.scope_all {
                 // older than what is loaded: load the rest, then select it
                 self.want_sel = Some(target);
@@ -2156,11 +2169,15 @@ impl App {
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:worktrees" => Act::WorktreeForm,
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:remotes" => Act::RemoteAddForm,
             (SideItem::Remote { name, .. }, _) => match code {
+                KeyCode::Char('h') => Act::ToggleRemoteGraph(name.clone()),
                 KeyCode::Char('n') => Act::RemoteAddForm,
                 KeyCode::Char('f') => Act::RemoteFetch(name.clone()),
                 KeyCode::Char('R') => Act::RemoteEditForm(name.clone()),
                 KeyCode::Char('d') => Act::RemoteRemove(name.clone()),
                 KeyCode::Char('o') => Act::OpenWeb(crate::popup::Web::Remote(name.clone())),
+                KeyCode::Char('D') => Act::SetPushDefault(name.clone(), None),
+                KeyCode::Char('P') => Act::PushAllBranches(name.clone()),
+                KeyCode::Char('S') => Act::SignOut(name.clone()),
                 KeyCode::Char('y') => match self.remote_url(name) {
                     Some(u) => Act::Copy(u),
                     None => return false,
@@ -2202,6 +2219,8 @@ impl App {
                         RefKind::Tag => confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n)),
                     },
                     KeyCode::Char('R') if r.kind == RefKind::Local => Act::RenameBranchForm(n),
+                    // a new branch starts at the selected ref (not at HEAD)
+                    KeyCode::Char('b') => Act::NewBranchForm(Some(r.target)),
                     KeyCode::Char('y') => Act::Copy(n),
                     KeyCode::Char('=') if !is_cur => Act::CompareWith(n),
                     KeyCode::Char('o') if r.kind == RefKind::Local => Act::OpenPr(Some(n)),
@@ -2243,6 +2262,8 @@ impl App {
                         return true;
                     }
                     KeyCode::Char('u') => Act::SubUpdate(Some(s.path)),
+                    KeyCode::Char('o') => Act::SubOpen(s.path),
+                    KeyCode::Char('y') => Act::Copy(s.path),
                     KeyCode::Char('n') => Act::SubAddForm,
                     KeyCode::Char('d') => confirm("Remove submodule?", vec![s.path.clone()], "Remove", true, Act::SubRemove(s.path)),
                     _ => return false,
@@ -2320,11 +2341,23 @@ impl App {
             KeyCode::Char('a') => Act::ToggleScope,
             KeyCode::Char('=') => Act::ToggleCompare,
             KeyCode::Char('v') => Act::RangeLog,
-            KeyCode::Char(' ') if Some(h) == self.data.head_id => {
+            KeyCode::Char(' ') => match self.checkout_targets(h).as_slice() {
+                [] if Some(h) == self.data.head_id => {
+                    self.toast("This commit is already checked out");
+                    return true;
+                }
+                [] => crate::menus::detach_confirm(h, &c.short),
+                [one] => Act::Checkout(one.clone()),
+                many => {
+                    self.checkout_menu(h, &c.short, many);
+                    return true;
+                }
+            },
+            KeyCode::Char('u') if Some(h) == self.data.head_id => {
                 self.toast("This commit is already checked out");
                 return true;
             }
-            KeyCode::Char(' ') => confirm(format!("Checkout commit {}?", c.short), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(h, c.short.clone())),
+            KeyCode::Char('u') => crate::menus::detach_confirm(h, &c.short),
             KeyCode::Char('b') => Act::NewBranchForm(Some(h)),
             KeyCode::Char('T') => Act::TagForm(h),
             KeyCode::Char('C') => Act::CherryPick(vec![h]),

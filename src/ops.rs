@@ -1172,6 +1172,14 @@ impl App {
             KeyCode::Char('c' | 'n') => self.clone_form(""),
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.exec(Act::Help),
+            KeyCode::Char('x') => {
+                let mut items = Vec::new();
+                if let Some(Some(p)) = self.start_items().get(self.start_sel) {
+                    items.push(item("Enter", format!("Open {}", crate::ui::home_path(p)), Act::Key(KeyCode::Enter)));
+                }
+                items.extend([item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
+                self.popups.push(Popup::Menu(Menu::new("vegit", items)));
+            }
             _ => {}
         }
     }
@@ -1559,11 +1567,19 @@ impl App {
     pub fn checkout(&mut self, name: &str) {
         let is_local = self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == name);
         let is_tag = self.data.refs.iter().any(|r| r.kind == RefKind::Tag && r.name == name);
+        // switching to an existing local branch through its remote: it may lag behind that remote
+        let mut behind = 0usize;
         let args: Vec<String> = if is_local {
             vec!["checkout".into(), name.into()]
         } else if let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Remote && r.name == name) {
             let local = r.name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_else(|| r.name.clone());
             if self.data.refs.iter().any(|x| x.kind == RefKind::Local && x.name == local) {
+                // known already when the local branch tracks that very remote branch (the ↓ in the
+                // sidebar): no git process — only another remote branch needs counting
+                behind = match (self.data.upstreams.get(&local), self.data.ahead_behind(&local)) {
+                    (Some(u), Some((_, b))) if u.short == name => b,
+                    _ => git::run(&self.data.workdir, &["rev-list", "--count", &format!("{local}..{name}")]).stdout.trim().parse().unwrap_or(0),
+                };
                 vec!["checkout".into(), local]
             } else {
                 vec!["checkout".into(), "--track".into(), name.into()]
@@ -1579,7 +1595,11 @@ impl App {
         if out.ok {
             self.push_undo(before, &format!("checkout {name}"));
             let shown = args.last().map(|a| a.trim_start_matches("origin/").to_string()).unwrap_or_else(|| name.to_string());
-            self.toast(format!("Switched to {shown}"));
+            if behind > 0 {
+                self.toast(format!("Switched to {shown}, {behind} behind {name}: pull to update"));
+            } else {
+                self.toast(format!("Switched to {shown}"));
+            }
             self.reload();
             self.select_head();
         } else if out.text().contains("would be overwritten") {
