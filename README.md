@@ -59,10 +59,13 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
   address, or a token (the user name is filled in). vegit never stores a password —
   git's own credential helper does.
 
-### Clone
+### Open and clone
 
-- `vegit clone URL [FOLDER]`, or start vegit outside a repository: a start screen to
-  clone one or open a recent one. The new repo opens when the clone is done.
+- Start vegit outside a repository for the start screen: open a repository already on
+  your computer (type its folder, or drag the folder onto the terminal), clone one, or
+  pick a recent one. Inside a repo the same is under `Ctrl+R` (`o` open · `n` clone) and
+  `:open <folder>`.
+- `vegit clone URL [FOLDER]` clones, then opens the new repo when the clone is done.
 
 ![Start screen: clone a repository or open a recent one](images/start.png)
 

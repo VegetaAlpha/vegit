@@ -179,6 +179,13 @@ impl App {
             Act::PushTo { branch, remotes, force } => self.push_job(&branch, remotes, vec![], force, false, false, false),
             Act::SignOut(url) => self.sign_out(&url),
             Act::CloneForm(u) => self.clone_form(&u),
+            Act::OpenForm(p) if p.trim().is_empty() => self.open_form(""),
+            Act::OpenForm(p) => {
+                if let Err(msg) = self.open_submit(&p) {
+                    self.open_form(&p);
+                    self.toast(msg);
+                }
+            }
             Act::OpenParent => self.open_parent(),
             Act::MoreMenu => self.more_menu(),
             Act::SetPushDefault(r, then) => self.set_push_default(&r, then),
@@ -822,6 +829,11 @@ impl App {
                     reopen(self, f, &msg);
                 }
             }
+            FormKind::Open => {
+                if let Err(msg) = self.open_submit(&f.get("p")) {
+                    reopen(self, f, &msg);
+                }
+            }
             FormKind::SubmoduleAdd => {
                 let (u, p) = (f.get("u").trim().to_string(), f.get("p").trim().to_string());
                 if u.is_empty() {
@@ -1085,6 +1097,8 @@ impl App {
                 }
             }
             Some(Popup::Ask(a)) => a.input.insert_str(s),
+            // a folder dragged onto the start screen: the open form, with its path
+            None if self.start => self.open_form(s.trim()),
             _ => {
                 if let Some(sr) = &mut self.search
                     && sr.typing
@@ -1537,6 +1551,7 @@ impl App {
             Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),
             Cmd::act("repo", "^R", "Switch to a recent repo", Act::RecentRepos),
             Cmd::act("parent", "", "Back to the repo this submodule belongs to", Act::OpenParent).dis(self.data.superproject.is_none().then(|| "This repo isn't a submodule".to_string())),
+            Cmd::new("open", "^R o", "Open a repository on this computer", |_, t| Act::OpenForm(t.to_string())).text(true, "<folder>  (optional — the form opens)"),
             Cmd::new("clone", "^R n", "Clone a repository into a folder, then open it", |_, t| Act::CloneForm(t.to_string())).text(true, "<url>  (optional — the form opens)"),
             Cmd::act("sidebar", "\\", "Show / hide the sidebar", Act::ToggleSidebar),
             Cmd::act("fold", "", "Fold / unfold [3] Commits (Log) or [2] Staged (Changes) to its title row", Act::Fold),
@@ -1606,7 +1621,7 @@ impl App {
             item("@", if self.show_cmd_log { "Hide the git command log" } else { "Show the git command log" }, Act::ToggleCmdLog),
             item("^l", "Reset layout", Act::ResetLayout),
             SEP,
-            item("^r", "Recent repos · clone a repository…", Act::RecentRepos),
+            item("^r", "Recent repos · open / clone a repository…", Act::RecentRepos),
             item(":", "Command bar — every command by name", Act::Palette),
             item("?", "Every key", Act::Help),
             item("q", "Quit vegit", Act::Quit),
@@ -2212,13 +2227,13 @@ impl App {
         let repos: Vec<_> = sys::recent_repos().into_iter().filter(|p| *p != cur).take(12).collect();
         let keys = "123456789abc";
         // name first: long paths would hide it
-        let mut items = vec![item("n", "Clone a repository…", Act::CloneForm(String::new())), SEP];
+        let mut items = vec![item("o", "Open a repository on this computer…", Act::OpenForm(String::new())), item("n", "Clone a repository…", Act::CloneForm(String::new())), SEP];
         items.extend(repos.iter().enumerate().map(|(i, p)| {
             let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             item(&keys[i..i + 1], format!("{name:<20}  {}", crate::ui::home_path(p)), Act::OpenRepo(p.clone()))
         }));
         if repos.is_empty() {
-            items.push(disabled("", "No other recent repos yet", "open one with: vegit <path>"));
+            items.push(disabled("", "No other recent repos yet", "o opens one by its folder"));
         }
         self.popups.push(Popup::Menu(Menu::new("Recent repos", items)));
     }
