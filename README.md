@@ -22,6 +22,7 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
 
 - Staged and unstaged files as **folder trees**; stage a file, a folder, a hunk or
   **single lines**; discard; add to `.gitignore`; commit and amend.
+- Opens at once, even with thousands of changed files — diffs are read in the background.
 - **Absorb** (`F`): each staged fix goes into the commit of the branch that wrote those
   lines — no need to find it yourself.
 
@@ -39,7 +40,9 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
 
 ### Branches and remotes
 
-- Checkout, merge, rebase, cherry-pick, revert, reset; stash (also single files);
+- `Space` on a commit checks out its branch (a remote one becomes a local branch);
+  `u` checks out the commit itself.
+- Merge, rebase, cherry-pick, revert, reset; stash (also single files);
   tags, worktrees, submodules (`‹ parent` takes you back from one), bisect, a conflict
   resolver, pull / merge requests (`o`).
 - **Remotes** in the sidebar: add, rename, change the URL, remove. `P` pushes to the
@@ -63,10 +66,13 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
 
 ![Start screen: clone a repository or open a recent one](images/start.png)
 
-### Command bar
+### Command bar and menus
 
 Forgot a key? `:` lists what you can do with the selected item, then every command,
-with its key.
+with its key. `x` (or a right click) opens a menu with every action for the item under
+the cursor; `More…` at its end has what works from anywhere.
+
+The sidebar remembers which groups you opened or closed, per repository.
 
 ![Command bar](images/commands.png)
 
@@ -76,8 +82,9 @@ with its key.
 |---|---|
 | `?` | every key |
 | `:` | command bar |
-| `x` or right click | menu for the selected item |
+| `x` or right click | every action for the selected item |
 | `1`–`5` | jump to a panel: refs · changes · commits · files · diff |
+| `Space` / `u` | on a commit: check out its branch / the commit itself |
 | `c` / `A` | commit / amend |
 | `f` / `p` / `P` | fetch / pull / push |
 | `/` | search commits |
@@ -92,15 +99,28 @@ with its key.
 brew install VegetaAlpha/tap/vegit
 ```
 
-**Windows — winget**
+**Windows — PowerShell** (no admin needed; run it again to update)
 
 ```powershell
-winget install vegit
+irm https://raw.githubusercontent.com/VegetaAlpha/vegit/main/install.ps1 | iex
 ```
 
+It downloads the newest release, checks its checksum, puts `vegit.exe` in
+`%LOCALAPPDATA%\Programs\vegit` and adds that folder to your `PATH`. Open a new terminal
+and type `vegit`. (vegit is also on its way to winget.)
+
+vegit needs [Git for Windows](https://git-scm.com/download/win) and the
+[Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) — most PCs
+already have it; the script tells you if one is missing.
+
 **Manual** — download the archive for your system from
-[Releases](https://github.com/VegetaAlpha/vegit/releases), unpack it and put
-`vegit` (`vegit.exe` on Windows) in a folder on your `PATH`. `git` must be installed.
+[Releases](https://github.com/VegetaAlpha/vegit/releases) and unpack it. `git` must be installed.
+
+- macOS / Linux: put `vegit` in a folder on your `PATH`, e.g. `sudo mv vegit /usr/local/bin/`.
+- Windows: put `vegit.exe` in a folder, e.g. `%LOCALAPPDATA%\Programs\vegit`. Then
+  Start → type *environment variables* → **Edit environment variables for your account**
+  → `Path` → **Edit** → **New** → that folder → OK. Open a new terminal (PowerShell, cmd
+  or Git Bash) and type `vegit`.
 
 Then run `vegit` inside any git repository (or `vegit path/to/repo`, or `vegit clone URL`).
 
