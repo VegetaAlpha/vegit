@@ -2161,6 +2161,9 @@ impl App {
                 KeyCode::Char('R') => Act::RemoteEditForm(name.clone()),
                 KeyCode::Char('d') => Act::RemoteRemove(name.clone()),
                 KeyCode::Char('o') => Act::OpenWeb(crate::popup::Web::Remote(name.clone())),
+                KeyCode::Char('D') => Act::SetPushDefault(name.clone(), None),
+                KeyCode::Char('P') => Act::PushAllBranches(name.clone()),
+                KeyCode::Char('S') => Act::SignOut(name.clone()),
                 KeyCode::Char('y') => match self.remote_url(name) {
                     Some(u) => Act::Copy(u),
                     None => return false,
@@ -2202,6 +2205,8 @@ impl App {
                         RefKind::Tag => confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n)),
                     },
                     KeyCode::Char('R') if r.kind == RefKind::Local => Act::RenameBranchForm(n),
+                    // a new branch starts at the selected ref (not at HEAD)
+                    KeyCode::Char('b') => Act::NewBranchForm(Some(r.target)),
                     KeyCode::Char('y') => Act::Copy(n),
                     KeyCode::Char('=') if !is_cur => Act::CompareWith(n),
                     KeyCode::Char('o') if r.kind == RefKind::Local => Act::OpenPr(Some(n)),
@@ -2243,6 +2248,8 @@ impl App {
                         return true;
                     }
                     KeyCode::Char('u') => Act::SubUpdate(Some(s.path)),
+                    KeyCode::Char('o') => Act::SubOpen(s.path),
+                    KeyCode::Char('y') => Act::Copy(s.path),
                     KeyCode::Char('n') => Act::SubAddForm,
                     KeyCode::Char('d') => confirm("Remove submodule?", vec![s.path.clone()], "Remove", true, Act::SubRemove(s.path)),
                     _ => return false,

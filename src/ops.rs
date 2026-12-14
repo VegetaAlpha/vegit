@@ -1172,6 +1172,14 @@ impl App {
             KeyCode::Char('c' | 'n') => self.clone_form(""),
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.exec(Act::Help),
+            KeyCode::Char('x') => {
+                let mut items = Vec::new();
+                if let Some(Some(p)) = self.start_items().get(self.start_sel) {
+                    items.push(item("Enter", format!("Open {}", crate::ui::home_path(p)), Act::Key(KeyCode::Enter)));
+                }
+                items.extend([item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
+                self.popups.push(Popup::Menu(Menu::new("vegit", items)));
+            }
             _ => {}
         }
     }
