@@ -176,6 +176,13 @@ fn main() -> Result<()> {
                 term.draw(|f| ui::draw(f, &mut app))?;
             }
         }
+        // the diffs / line counts that drawing asked for: read on threads, so draw again with them
+        for _ in 0..3 {
+            if !app.wait_reads(std::time::Duration::from_secs(10)) {
+                break;
+            }
+            term.draw(|f| ui::draw(f, &mut app))?;
+        }
         let buf = term.backend().buffer().clone();
         if let Some(file) = &args.html {
             shot::write(&app, &buf, file)?;

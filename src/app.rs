@@ -2896,6 +2896,19 @@ impl App {
     }
 
 
+    /// Snapshot testing: the diffs and line counts asked while drawing have arrived (they are
+    /// read on worker threads; a real terminal just draws again when they come).
+    pub fn wait_reads(&mut self, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        let mut waited = false;
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            self.drain_background();
+            waited = true;
+        }
+        waited
+    }
+
     /// Snapshot testing: wait until background jobs are done (and handle their results).
     pub fn wait_jobs(&mut self, max: Duration) {
         let end = Instant::now() + max;
@@ -3039,6 +3052,10 @@ mod watch_tests {
         for e in rd.flatten() {
             let p = e.path();
             if p.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            // a symlink: git check-ignore stops at a path "beyond a symbolic link"
+            if e.file_type().is_ok_and(|t| t.is_symlink()) {
                 continue;
             }
             // a submodule: git check-ignore refuses its paths
