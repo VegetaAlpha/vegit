@@ -1,6 +1,7 @@
 //! Application state, the event loop, keys and mouse.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
 
 use crate::askpass::{self, Ask};
-use crate::changes::{CItem, ConflictView, Side, WorkDiff};
+use crate::changes::{CItem, ConflictView, DiffDone, DiffReq, Side, WorkDiff};
 use crate::diff::{self, FileDiff};
 use crate::filetree::FileTree;
 use crate::forge::{self, Forge};
@@ -300,6 +301,14 @@ pub struct App {
     pub last_side: Side,
     pub range_f: Option<(Side, String)>,
     pub work_diffs: HashMap<(Side, String), WorkDiff>,
+    /// the diffs from before the last refresh, shown until the new ones are read
+    pub work_diffs_old: HashMap<(Side, String), WorkDiff>,
+    /// asked of the diff worker, not answered yet
+    pub diff_wanted: HashSet<(Side, String)>,
+    pub diff_gen: u64,
+    pub diff_ver: u64,
+    pub diff_req: Option<Sender<DiffReq>>,
+    pub diff_done: Option<Receiver<DiffDone>>,
     pub dcur: usize,
     pub vstart: Option<usize>,
     pub cd_off: usize,
@@ -356,10 +365,17 @@ pub struct App {
     pub undo: Vec<Snap>,
     pub redo: Vec<Snap>,
     watcher: Option<notify::RecommendedWatcher>,
-    fs_rx: Option<Receiver<bool>>,
+    /// file-system changes: (when, touches refs)
+    fs_rx: Option<Receiver<(Instant, bool)>>,
     fs_dirty: Option<(Instant, bool)>,
     quiet_until: Instant,
     last_status: Instant,
+    /// the newest file-system change seen, also one the quiet window dropped
+    last_change: Option<Instant>,
+    /// when the status / the refs shown were read: a change from before is in them
+    status_read: Instant,
+    refs_read: Instant,
+    counts_rx: Option<Receiver<status::Counts>>,
     last_click: (Instant, u16, u16),
     /// mouse text selection: where a left-button drag started (and the panel inside)
     drag: Option<(u16, u16, Rect)>,
@@ -458,6 +474,12 @@ impl App {
             last_side: Side::Unstaged,
             range_f: None,
             work_diffs: HashMap::new(),
+            work_diffs_old: HashMap::new(),
+            diff_wanted: HashSet::new(),
+            diff_gen: 0,
+            diff_ver: 0,
+            diff_req: None,
+            diff_done: None,
             dcur: 0,
             vstart: None,
             cd_off: 0,
@@ -502,6 +524,10 @@ impl App {
             fs_dirty: None,
             quiet_until: Instant::now(),
             last_status: Instant::now(),
+            last_change: None,
+            status_read: Instant::now(),
+            refs_read: Instant::now(),
+            counts_rx: None,
             last_click: (Instant::now() - Duration::from_secs(5), 0, 0),
             drag: None,
             text_sel: None,
@@ -589,31 +615,14 @@ impl App {
 
     fn watch(&mut self) {
         use notify::Watcher;
-        let (tx, rx) = mpsc::channel::<bool>();
-        let git_dir = self.data.git_dir.clone();
+        let (raw_tx, raw_rx) = mpsc::channel::<(Instant, Vec<PathBuf>)>();
         let res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             if matches!(ev.kind, notify::EventKind::Access(_)) {
                 return;
             }
-            let mut refs = false;
-            let mut any = false;
-            for p in &ev.paths {
-                let s = p.to_string_lossy();
-                if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
-                    continue;
-                }
-                any = true;
-                if p.starts_with(&git_dir) {
-                    let rel = p.strip_prefix(&git_dir).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
-                    if rel.starts_with("refs") || rel == "HEAD" || rel == "packed-refs" {
-                        refs = true;
-                    }
-                }
-            }
-            if any {
-                let _ = tx.send(refs);
-            }
+            // stamped here: the event loop may be busy and read it late
+            let _ = raw_tx.send((Instant::now(), ev.paths));
         });
         if let Ok(mut w) = res
             && w.watch(&self.data.workdir, notify::RecursiveMode::Recursive).is_ok()
@@ -621,6 +630,9 @@ impl App {
             if !self.data.git_dir.starts_with(&self.data.workdir) {
                 let _ = w.watch(&self.data.git_dir, notify::RecursiveMode::Recursive);
             }
+            let (tx, rx) = mpsc::channel();
+            let (workdir, git_dir) = (self.data.workdir.clone(), self.data.git_dir.clone());
+            std::thread::spawn(move || filter_fs_events(&workdir, &git_dir, raw_rx, tx));
             self.watcher = Some(w);
             self.fs_rx = Some(rx);
         }
@@ -688,6 +700,7 @@ impl App {
                 self.msg.as_ref().map(|(m, _)| m.len()),
                 self.loader.is_some(),
                 self.ab_done,
+                self.diff_ver,
             );
             if input || self.pending || last_sig != Some(sig) {
                 terminal.draw(|f| ui::draw(f, self))?;
@@ -700,7 +713,13 @@ impl App {
                 }
             }
             input = false;
-            let wait = if !self.busy.is_empty() { 90 } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() { 60 } else { 250 };
+            let wait = if !self.busy.is_empty() {
+                90
+            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || !self.diff_wanted.is_empty() {
+                60
+            } else {
+                250
+            };
             if event::poll(Duration::from_millis(wait))? {
                 input = true;
                 // handle everything that is already queued, then draw once
@@ -734,6 +753,7 @@ impl App {
 
     /// Jobs, password prompts, PR info and file-system changes.
     fn drain_background(&mut self) {
+        self.drain_diffs();
         let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
         for d in done {
             self.job_done(d);
@@ -747,13 +767,29 @@ impl App {
         if let Ok(m) = self.pr_rx.try_recv() {
             self.prs = m;
         }
+        let counted = self.counts_rx.as_ref().map(|rx| rx.try_recv());
+        match counted {
+            Some(Ok(c)) => {
+                self.status.counts_u = c.unstaged;
+                self.status.counts_s = c.staged;
+                self.status_gen += 1;
+                self.counts_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.counts_rx = None,
+            _ => {}
+        }
         if let Some(rx) = &self.fs_rx {
-            for refs in rx.try_iter() {
+            for (t, refs) in rx.try_iter() {
+                self.last_change = Some(self.last_change.map_or(t, |c| c.max(t)));
+                // already in what was read after it
+                if t < self.status_read && (!refs || t < self.refs_read) {
+                    continue;
+                }
                 if Instant::now() < self.quiet_until {
                     continue;
                 }
                 let r = self.fs_dirty.map(|(_, r)| r).unwrap_or(false) || refs;
-                self.fs_dirty = Some((Instant::now(), r));
+                self.fs_dirty = Some((t, r));
             }
         }
         if let Some((t, refs)) = self.fs_dirty
@@ -885,8 +921,13 @@ impl App {
     /// Re-read refs, history, stashes, worktrees and status after a change.
     pub fn reload(&mut self) {
         let keep = self.data.commits.get(self.sel).map(|c| c.id);
+        let started = Instant::now();
         match repo::open(&self.data.workdir) {
             Ok(mut d) => {
+                self.refs_read = started;
+                if self.fs_dirty.is_some_and(|(t, _)| t < started) {
+                    self.fs_dirty = None;
+                }
                 d.ahead_behind = std::mem::take(&mut self.data.ahead_behind);
                 d.unpushed = std::mem::take(&mut self.data.unpushed);
                 // load at least as much as was there, so the selection is still in it
@@ -918,15 +959,33 @@ impl App {
         }
     }
 
-    /// The status is known to be current: the file watcher runs, no change waits to be picked
-    /// up, and it was read after the last quiet window (whose events are dropped). Then opening
-    /// Changes need not run `git status` again — on a big working tree that is most of a second.
+    /// The status is known to be current: the file watcher runs and saw no change since the
+    /// status was read (also none the quiet window dropped). Then opening Changes need not run
+    /// `git status` again. Changes vegit made itself (checkout, commit) come before its reload.
     pub fn status_fresh(&self) -> bool {
-        self.watcher.is_some() && self.fs_dirty.is_none() && self.last_status > self.quiet_until && self.status.error.is_none()
+        self.watcher.is_some() && self.last_change.is_none_or(|t| t < self.status_read) && self.status.error.is_none()
     }
 
     pub fn refresh_status(&mut self) {
-        self.status = status::load(&self.data.workdir, &self.data.git_dir);
+        let started = Instant::now();
+        let mut st = status::load(&self.data.workdir, &self.data.git_dir);
+        let same_repo = self.status.workdir == st.workdir;
+        if st.entries.is_empty() {
+            self.counts_rx = None;
+        } else {
+            // the line counts come a moment later; until then the old ones stay, no flicker
+            if same_repo {
+                st.counts_u = std::mem::take(&mut self.status.counts_u);
+                st.counts_s = std::mem::take(&mut self.status.counts_s);
+            }
+            let untracked = st.entries.iter().filter(|e| e.untracked).map(|e| e.path.clone()).collect();
+            self.counts_rx = Some(status::spawn_counts(&self.data.workdir, untracked));
+        }
+        self.status = st;
+        self.status_read = started;
+        if self.fs_dirty.is_some_and(|(t, refs)| !refs && t < started) {
+            self.fs_dirty = None;
+        }
         self.status_gen += 1;
         // a split lasts as long as its rebase
         let sf = self.data.git_dir.join("vegit-split");
@@ -937,7 +996,10 @@ impl App {
         } else if self.splitting.take().is_some() || sf.exists() {
             let _ = std::fs::remove_file(&sf);
         }
-        self.work_diffs.clear();
+        self.clear_work_diffs();
+        if !same_repo {
+            self.work_diffs_old.clear();
+        }
         self.last_status = Instant::now();
         if let Some(c) = &self.conflict
             && !self.status.get(&c.path).is_some_and(|e| e.conflict)
@@ -1512,9 +1574,9 @@ impl App {
             }
             return;
         }
-        let wd = self.work_diff(side, &e.path);
-        let n = match wd.as_ref() {
-            Ok(Some(fd)) => Self::picks(fd).len(),
+        // not read yet: scroll, never wait for git on a key
+        let n = match self.work_diffs.get(&(side, e.path.clone())).map(|d| d.as_ref()) {
+            Some(Ok(Some(fd))) => Self::picks(fd).len(),
             _ => 0,
         };
         if n == 0 {
@@ -2834,6 +2896,19 @@ impl App {
     }
 
 
+    /// Snapshot testing: the diffs and line counts asked while drawing have arrived (they are
+    /// read on worker threads; a real terminal just draws again when they come).
+    pub fn wait_reads(&mut self, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        let mut waited = false;
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            self.drain_background();
+            waited = true;
+        }
+        waited
+    }
+
     /// Snapshot testing: wait until background jobs are done (and handle their results).
     pub fn wait_jobs(&mut self, max: Duration) {
         let end = Instant::now() + max;
@@ -2847,6 +2922,65 @@ impl App {
         }
         self.drain_loader();
     }
+}
+
+/// Pass on the file-system events that can change what vegit shows, as (when, touches refs).
+/// Changes in folders git ignores are dropped: a game editor or a build writing its cache all
+/// the time would otherwise make vegit re-read the status again and again.
+fn filter_fs_events(workdir: &Path, git_dir: &Path, raw: Receiver<(Instant, Vec<PathBuf>)>, tx: Sender<(Instant, bool)>) {
+    let repo = gix::open(workdir).ok();
+    let mut excludes = repo.as_ref().and_then(exclude_stack);
+    for (t, paths) in raw {
+        let mut refs = false;
+        let mut any = false;
+        for p in &paths {
+            let s = p.to_string_lossy();
+            if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(git_dir) {
+                any = true;
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.starts_with("refs") || rel == "HEAD" || rel == "packed-refs" {
+                    refs = true;
+                }
+                if rel == "info/exclude" {
+                    excludes = repo.as_ref().and_then(exclude_stack);
+                }
+                continue;
+            }
+            if p.file_name().is_some_and(|n| n == ".gitignore") {
+                any = true;
+                excludes = repo.as_ref().and_then(exclude_stack);
+                continue;
+            }
+            if let (Some(r), Some(ex), Ok(rel)) = (&repo, excludes.as_mut(), p.strip_prefix(workdir))
+                && ignored(r, ex, rel, p.is_dir())
+            {
+                continue;
+            }
+            any = true;
+        }
+        if any && tx.send((t, refs)).is_err() {
+            break;
+        }
+    }
+}
+
+fn exclude_stack(repo: &gix::Repository) -> Option<gix::AttributeStack<'_>> {
+    let index = repo.index_or_empty().ok()?;
+    repo.excludes(&index, None, Default::default()).ok()
+}
+
+/// Git ignores the path and does not track it (a tracked file still shows its changes).
+fn ignored(repo: &gix::Repository, excludes: &mut gix::AttributeStack<'_>, rel: &Path, is_dir: bool) -> bool {
+    use gix::bstr::ByteSlice;
+    let mode = is_dir.then_some(gix::index::entry::Mode::DIR);
+    if !excludes.at_path(rel, mode).is_ok_and(|p| p.is_excluded()) {
+        return false;
+    }
+    let key = rel.to_string_lossy().replace('\\', "/");
+    !repo.index_or_empty().is_ok_and(|i| i.entry_by_path(key.as_bytes().as_bstr()).is_some())
 }
 
 /// Build the folder tree for ref names (`feature/x` → folder `feature/`).
@@ -2907,6 +3041,58 @@ fn sha_prefix(id: &ObjectId, q: &str) -> bool {
             };
             nib == want
         })
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            // a symlink: git check-ignore stops at a path "beyond a symbolic link"
+            if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
+            // a submodule: git check-ignore refuses its paths
+            if p.is_dir() && !p.join(".git").exists() {
+                files(&p, root, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+
+    /// `VEGIT_CMP_REPO=path cargo test -- --ignored ignored_matches_git`: every file on disk,
+    /// ignored by gix vs `git check-ignore` (which also leaves tracked files out).
+    #[test]
+    #[ignore]
+    fn ignored_matches_git() {
+        let dir = PathBuf::from(std::env::var("VEGIT_CMP_REPO").unwrap_or_else(|_| ".".into()));
+        let repo = gix::open(&dir).unwrap();
+        let root = repo.workdir().unwrap().to_path_buf();
+        let mut ex = exclude_stack(&repo).unwrap();
+        let mut all = Vec::new();
+        files(&root, &root, &mut all);
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let mine: HashSet<String> = all.iter().filter(|p| ignored(&repo, &mut ex, p, false)).map(|p| slash(p)).collect();
+        // through a file: a big list written to a pipe while git answers on another would block
+        let list = std::env::temp_dir().join(format!("vegit-ignore-test-{}", std::process::id()));
+        std::fs::write(&list, all.iter().map(|p| slash(p) + "\n").collect::<String>()).unwrap();
+        let mut c = git::command(&root, &["check-ignore", "--stdin"]);
+        c.stdin(std::fs::File::open(&list).unwrap());
+        let out = c.output().unwrap();
+        let _ = std::fs::remove_file(&list);
+        let git: HashSet<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        let only_mine: Vec<_> = mine.difference(&git).take(10).collect();
+        let only_git: Vec<_> = git.difference(&mine).take(10).collect();
+        assert!(only_mine.is_empty() && only_git.is_empty(), "only gix: {only_mine:?}\nonly git: {only_git:?}");
+        eprintln!("{} files, {} ignored, identical", all.len(), git.len());
+    }
 }
 
 #[cfg(test)]

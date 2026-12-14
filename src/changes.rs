@@ -1,8 +1,9 @@
 //! The Changes view: unstaged / staged lists as folder trees, staging files, folders, hunks and
 //! single lines, discarding, and the conflict resolver.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use crate::app::{App, Focus};
 use crate::diff::{self, FileDiff, LineKind};
@@ -285,6 +286,82 @@ pub fn parse_conflict(path: &str, text: &str) -> ConflictView {
 
 pub type WorkDiff = Rc<std::result::Result<Option<FileDiff>, String>>;
 
+/// Files the worker reads in one git call.
+pub const DIFF_BATCH: usize = 20;
+
+/// A file to read: a staged rename's old path, a new file read from disk.
+pub struct DiffFile {
+    path: String,
+    orig: Option<String>,
+    untracked: bool,
+}
+
+/// Diffs to read on the worker thread; `generation` drops the answers of a working tree since changed.
+pub struct DiffReq {
+    generation: u64,
+    side: Side,
+    workdir: std::path::PathBuf,
+    files: Vec<DiffFile>,
+}
+
+pub struct DiffDone {
+    generation: u64,
+    side: Side,
+    path: String,
+    diff: std::result::Result<Option<FileDiff>, String>,
+}
+
+/// Read the asked diffs, the newest request first: it is the file the cursor is on now.
+fn diff_worker(rx: Receiver<DiffReq>, tx: Sender<DiffDone>) {
+    while let Ok(first) = rx.recv() {
+        let mut queue = vec![first];
+        queue.extend(rx.try_iter());
+        while let Some(req) = queue.pop() {
+            for d in read_diffs(req) {
+                if tx.send(d).is_err() {
+                    return;
+                }
+            }
+            queue.extend(rx.try_iter());
+        }
+    }
+}
+
+fn read_diffs(req: DiffReq) -> Vec<DiffDone> {
+    let staged = req.side.staged();
+    let mut out = Vec::new();
+    let mut spec = Vec::new();
+    let mut tracked = Vec::new();
+    for f in req.files {
+        if f.untracked {
+            let d = diff::untracked_diff(&req.workdir, &f.path);
+            out.push(DiffDone { generation: req.generation, side: req.side, path: f.path, diff: Ok(Some(d)) });
+        } else {
+            spec.extend(f.orig);
+            spec.push(f.path.clone());
+            tracked.push(f.path);
+        }
+    }
+    if tracked.is_empty() {
+        return out;
+    }
+    match diff::work_diffs(&req.workdir, &spec, staged) {
+        Ok(list) => {
+            let mut by_path: HashMap<String, FileDiff> = list.into_iter().map(|f| (f.path.clone(), f)).collect();
+            for path in tracked {
+                let diff = Ok(by_path.remove(&path));
+                out.push(DiffDone { generation: req.generation, side: req.side, path, diff });
+            }
+        }
+        Err(err) => {
+            for path in tracked {
+                out.push(DiffDone { generation: req.generation, side: req.side, path, diff: Err(err.to_string()) });
+            }
+        }
+    }
+    out
+}
+
 impl App {
     pub fn items(&mut self, side: Side) -> Rc<Vec<CItem>> {
         let key = (self.status_gen, self.ch_ver, self.ch_tree);
@@ -378,6 +455,122 @@ impl App {
         let d = Rc::new(d);
         self.work_diffs.insert(key, d.clone());
         d
+    }
+
+    /// The diff of a file as far as it is known, never running git: the one read, else the one
+    /// from before the last refresh (shown until the new one arrives, so the panel doesn't flash).
+    pub fn known_diff(&self, side: Side, path: &str) -> Option<WorkDiff> {
+        let key = (side, path.to_string());
+        self.work_diffs.get(&key).or_else(|| self.work_diffs_old.get(&key)).cloned()
+    }
+
+    /// The diff to draw for a file: the known one; when it is not read yet, the worker reads it
+    /// together with the files around it in one git call. Never waits for git. `allow_old`:
+    /// false while lines are being picked, which must be the lines staging will see.
+    pub fn diff_to_show(&mut self, side: Side, path: &str, allow_old: bool) -> Option<WorkDiff> {
+        if !self.diff_asked(side, path) {
+            let mut want = vec![path.to_string()];
+            want.extend(self.paths_near(side, path).into_iter().filter(|p| p != path));
+            self.request_diffs(side, &want);
+        }
+        if allow_old { self.known_diff(side, path) } else { self.work_diffs.get(&(side, path.to_string())).cloned() }
+    }
+
+    /// Read already, or on its way: asking again would send a git call for the files around it.
+    pub fn diff_asked(&self, side: Side, path: &str) -> bool {
+        let key = (side, path.to_string());
+        self.work_diffs.contains_key(&key) || self.diff_wanted.contains(&key)
+    }
+
+    /// The files around `path` in its list, in the order shown: read with it, moving the
+    /// cursor on finds them ready.
+    fn paths_near(&mut self, side: Side, path: &str) -> Vec<String> {
+        let files: Vec<String> = self
+            .items(side)
+            .iter()
+            .filter_map(|it| match it {
+                CItem::File { entry, .. } => self.status.entries.get(*entry).map(|e| e.path.clone()),
+                CItem::Dir { .. } => None,
+            })
+            .collect();
+        let at = files.iter().position(|p| p == path).unwrap_or(0);
+        files[at.saturating_sub(5)..(at + DIFF_BATCH).min(files.len())].to_vec()
+    }
+
+    /// Ask the worker thread for the diffs not read or asked for yet.
+    pub fn request_diffs(&mut self, side: Side, paths: &[String]) {
+        let mut files = Vec::new();
+        for p in paths {
+            let key = (side, p.clone());
+            if self.work_diffs.contains_key(&key) || self.diff_wanted.contains(&key) {
+                continue;
+            }
+            match self.status.get(p) {
+                None => {
+                    self.work_diffs.insert(key, Rc::new(Ok(None)));
+                }
+                Some(e) => {
+                    files.push(DiffFile { path: p.clone(), orig: if side.staged() { e.orig.clone() } else { None }, untracked: e.untracked && !side.staged() });
+                    self.diff_wanted.insert(key);
+                }
+            }
+        }
+        if files.is_empty() {
+            return;
+        }
+        if self.diff_req.is_none() {
+            let (req_tx, req_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+            std::thread::spawn(move || diff_worker(req_rx, done_tx));
+            self.diff_req = Some(req_tx);
+            self.diff_done = Some(done_rx);
+        }
+        let req = DiffReq { generation: self.diff_gen, side, workdir: self.data.workdir.clone(), files };
+        if let Some(tx) = &self.diff_req {
+            let _ = tx.send(req);
+        }
+    }
+
+    /// Take the diffs the worker has read (of the current working tree only).
+    pub fn drain_diffs(&mut self) {
+        let Some(rx) = &self.diff_done else { return };
+        let mut done: Vec<DiffDone> = rx.try_iter().collect();
+        let dead = match rx.try_recv() {
+            Ok(d) => {
+                done.push(d);
+                false
+            }
+            Err(e) => e == mpsc::TryRecvError::Disconnected,
+        };
+        for d in done {
+            if d.generation != self.diff_gen {
+                continue;
+            }
+            let key = (d.side, d.path);
+            self.diff_wanted.remove(&key);
+            self.work_diffs.entry(key).or_insert_with(|| Rc::new(d.diff));
+            self.diff_ver += 1;
+        }
+        if dead {
+            // the worker died: what it was asked fails (no retry loop); a new one starts on demand
+            self.diff_req = None;
+            self.diff_done = None;
+            for key in std::mem::take(&mut self.diff_wanted) {
+                self.work_diffs.insert(key, Rc::new(Err("couldn't read the diff".into())));
+            }
+            self.diff_ver += 1;
+        }
+    }
+
+    /// The working tree changed: the diffs read so far are out of date. They stay on screen
+    /// until the new ones are read.
+    pub fn clear_work_diffs(&mut self) {
+        let old = std::mem::take(&mut self.work_diffs);
+        if !old.is_empty() {
+            self.work_diffs_old = old;
+        }
+        self.diff_wanted.clear();
+        self.diff_gen += 1;
     }
 
     /// Lines that can be picked in the current file diff: (hunk, line).
@@ -540,7 +733,7 @@ impl App {
             if self.git_logged(&["add", "-N", "--", &e.path]).is_none() {
                 return;
             }
-            self.work_diffs.clear();
+            self.clear_work_diffs();
         }
         let fd = if e.untracked {
             match diff::work_diff(&self.data.workdir, &e.path, None, false) {
@@ -696,7 +889,7 @@ impl App {
         if let Err(err) = std::fs::write(workdir.join(&path), text) {
             return self.toast(format!("Couldn't write {path}: {err}"));
         }
-        self.work_diffs.clear();
+        self.clear_work_diffs();
         if choice.is_some() {
             self.toast(if left == 0 { "All blocks resolved — mark the file resolved".to_string() } else { format!("{left} block(s) left") });
         }
@@ -820,5 +1013,36 @@ mod tests {
         assert!(crlf.render().contains("||||||| base\r\nb\r\n"));
         let d3 = "<<<<<<< ours\no\n||||||| merged common ancestors\n=======\nt\n>>>>>>> theirs\n";
         assert_eq!(parse_conflict("h", d3).render(), d3);
+    }
+
+    #[test]
+    fn worker_reads_a_batch_in_one_go() {
+        let dir = std::env::temp_dir().join(format!("vegit-diff-worker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\nmore\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "x\ny\n").unwrap();
+        let file = |p: &str, untracked| DiffFile { path: p.into(), orig: None, untracked };
+        let (req_tx, req_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || diff_worker(req_rx, done_tx));
+        let files = vec![file("a.txt", false), file("b.txt", false), file("new.txt", true)];
+        req_tx.send(DiffReq { generation: 7, side: Side::Unstaged, workdir: dir.clone(), files }).unwrap();
+        let mut got: HashMap<String, Option<FileDiff>> = HashMap::new();
+        for _ in 0..3 {
+            let d = done_rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
+            assert_eq!(d.generation, 7);
+            got.insert(d.path, d.diff.unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got["a.txt"].as_ref().map(|f| f.adds), Some(1));
+        assert!(got["b.txt"].is_none()); // unchanged: no diff
+        assert_eq!(got["new.txt"].as_ref().map(|f| f.hunks[0].lines.len()), Some(2));
     }
 }
