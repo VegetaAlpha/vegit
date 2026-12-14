@@ -955,28 +955,35 @@ pub fn draw_palette(f: &mut Frame, app: &mut App, area: Rect) {
 // ------------------------------------------------------------------ start screen (no repository)
 
 pub fn draw_start(f: &mut Frame, app: &mut App, body: Rect) {
+    use crate::ops::StartItem;
     let items = app.start_items();
+    let recent = items.iter().any(|it| matches!(it, StartItem::Recent(_)));
     let w = body.width.saturating_sub(4).min(84);
-    let rows = items.len() as u16 + if items.len() > 1 { 3 } else { 4 };
+    let rows = items.len() as u16 + 3;
     let h = (rows + 3).min(body.height);
     let area = Rect { x: body.x + (body.width - w) / 2, y: body.y + body.height.saturating_sub(h) / 3, width: w, height: h };
     let inner = panel_box(f, area, "Open a repository");
     let mut y = inner.y + 1;
+    let mut header = false;
     for (i, it) in items.iter().enumerate() {
         if y >= inner.bottom() {
             break;
         }
-        if i == 1 {
+        if matches!(it, StartItem::Recent(_)) && !header {
+            header = true;
             put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(&"─".repeat(inner.width.saturating_sub(2) as usize), st(BORDER))]);
             put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("Recent", bold(BRIGHT))]);
             y += 2;
         }
         let row = Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 };
         match it {
-            None => {
+            StartItem::Open => {
+                put(f, row.x + 2, y, row.width.saturating_sub(2), &[("› ", st(GREEN)), ("Open a repository on this computer…", bold(FG))]);
+            }
+            StartItem::Clone => {
                 put(f, row.x + 2, y, row.width.saturating_sub(2), &[("+ ", st(GREEN)), ("Clone a repository…", bold(FG))]);
             }
-            Some(p) => {
+            StartItem::Recent(p) => {
                 let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let path = crate::ui::home_path(p);
                 put(f, row.x + 4, y, row.width.saturating_sub(4), &[(&format!("{name:<22} "), st(FG)), (&path, st(DIM))]);
@@ -988,7 +995,7 @@ pub fn draw_start(f: &mut Frame, app: &mut App, body: Rect) {
         app.hits.push((row, Hit::Start(i)));
         y += 1;
     }
-    if items.len() == 1 && y + 1 < inner.bottom() {
+    if !recent && y + 1 < inner.bottom() {
         put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("No recent repos yet — or start vegit inside one: vegit ~/path/to/repo", st(FAINT))]);
     }
 }

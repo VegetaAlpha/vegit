@@ -54,6 +54,15 @@ pub struct PrInfo {
     pub ci: &'static str,
 }
 
+/// A row of the start screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartItem {
+    /// Open a repository already on this computer (type / drag its folder).
+    Open,
+    Clone,
+    Recent(PathBuf),
+}
+
 impl App {
     // ---------------------------------------------------------------- running git
 
@@ -1153,10 +1162,11 @@ impl App {
 
     // ---------------------------------------------------------------- clone / start screen
 
-    /// Rows of the start screen: "Clone a repository…", then the recent repos.
-    pub fn start_items(&self) -> Vec<Option<PathBuf>> {
-        let mut v = vec![None];
-        v.extend(sys::recent_repos().into_iter().take(15).map(Some));
+    /// Rows of the start screen: "Open a repository on this computer…", "Clone a repository…",
+    /// then the recent repos.
+    pub fn start_items(&self) -> Vec<StartItem> {
+        let mut v = vec![StartItem::Open, StartItem::Clone];
+        v.extend(sys::recent_repos().into_iter().take(15).map(StartItem::Recent));
         v
     }
 
@@ -1170,26 +1180,62 @@ impl App {
             KeyCode::End => self.start_sel = n.saturating_sub(1),
             KeyCode::Enter | KeyCode::Char(' ') => self.start_open(),
             KeyCode::Char('c' | 'n') => self.clone_form(""),
+            KeyCode::Char('o') => self.open_form(""),
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.exec(Act::Help),
             KeyCode::Char('x') => {
                 let mut items = Vec::new();
-                if let Some(Some(p)) = self.start_items().get(self.start_sel) {
+                if let Some(StartItem::Recent(p)) = self.start_items().get(self.start_sel) {
                     items.push(item("Enter", format!("Open {}", crate::ui::home_path(p)), Act::Key(KeyCode::Enter)));
                 }
-                items.extend([item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
+                items.extend([item("o", "Open a repository on this computer…", Act::OpenForm(String::new())), item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
                 self.popups.push(Popup::Menu(Menu::new("vegit", items)));
             }
             _ => {}
         }
     }
 
-    /// Enter on a start-screen row: clone, or open that repo.
+    /// Enter on a start-screen row: the open / clone form, or that recent repo.
     pub fn start_open(&mut self) {
         match self.start_items().get(self.start_sel).cloned() {
-            Some(None) => self.clone_form(""),
-            Some(Some(p)) => self.switch_repo(p),
+            Some(StartItem::Open) => self.open_form(""),
+            Some(StartItem::Clone) => self.clone_form(""),
+            Some(StartItem::Recent(p)) => self.switch_repo(p),
             None => {}
+        }
+    }
+
+    /// The "open a repository on this computer" form: one folder field (a folder dragged onto the
+    /// terminal pastes its path).
+    pub fn open_form(&mut self, path: &str) {
+        let base = crate::ui::home_path(&self.clone_parent());
+        let mut f = Form::new(
+            "Open a local repository",
+            vec![text("p", "Folder", path, "~/path/to/repo  ·  or drag the folder here")],
+            "Open",
+            FormKind::Open,
+        );
+        f.desc = vec!["Any folder inside a git repository works".into(), format!("A relative path starts from {base}")];
+        f.width = 80;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The open form was sent (or `:open <path>`): open that repo (Err: the message, the form stays).
+    pub fn open_submit(&mut self, path: &str) -> Result<(), String> {
+        if path.trim().is_empty() {
+            return Err("Type the folder of a repository".into());
+        }
+        let p = crate::clone::typed_path(path);
+        let p = if p.is_relative() { self.clone_parent().join(p) } else { p };
+        if !p.is_dir() {
+            return Err(format!("No such folder: {}", crate::ui::home_path(&p)));
+        }
+        match crate::repo::open(&p) {
+            Ok(data) => {
+                self.open_data(data);
+                Ok(())
+            }
+            Err(_) => Err(format!("Not a git repository (nor a folder inside one): {}", crate::ui::home_path(&p))),
         }
     }
 
@@ -2013,13 +2059,17 @@ let before_head = before.head_id;
 
     pub fn switch_repo(&mut self, path: PathBuf) {
         match crate::repo::open(&path) {
-            Ok(data) => {
-                sys::remember_repo(&data.workdir);
-                self.reset_with(data);
-                self.toast(format!("Opened {}", path.display()));
-            }
+            Ok(data) => self.open_data(data),
             Err(e) => self.toast(format!("Couldn't open: {e}")),
         }
+    }
+
+    /// Show a freshly opened repo (it joins the recent repos).
+    fn open_data(&mut self, data: crate::repo::RepoData) {
+        sys::remember_repo(&data.workdir);
+        let shown = crate::ui::home_path(&data.workdir);
+        self.reset_with(data);
+        self.toast(format!("Opened {shown}"));
     }
 
     // ---------------------------------------------------------------- commit

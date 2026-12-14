@@ -159,6 +159,8 @@ pub enum Act {
     OpenParent,
     /// The clone form (URL prefilled).
     CloneForm(String),
+    /// Open a repository on this computer: the form (empty), or that folder at once.
+    OpenForm(String),
     OpenRepo(std::path::PathBuf),
     WorktreeForm,
     WorktreeOpen(std::path::PathBuf),
@@ -472,6 +474,8 @@ pub enum FormKind {
     /// Message for an interactive-rebase line.
     IRebaseReword { index: usize },
     Clone,
+    /// Open a repository on this computer.
+    Open,
 }
 
 #[derive(Clone, Debug)]
