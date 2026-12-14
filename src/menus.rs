@@ -189,6 +189,19 @@ impl App {
             Act::RemoteEditForm(n) => self.remote_form(Some(n)),
             Act::RemoteRemove(n) => self.remote_remove_ask(n),
             Act::RemoteRemoveNow(n) => self.remote_remove(&n),
+            Act::ToggleRemoteGraph(name) => {
+                let show = self.hidden_remotes().contains(&name);
+                // keep only what differs from the default
+                let shown_by_default = !self.data.hidden_remotes(&HashMap::new()).contains(&name);
+                if show == shown_by_default {
+                    self.remote_shown.remove(&name);
+                } else {
+                    self.remote_shown.insert(name.clone(), show);
+                }
+                sys::save_graph_remotes(&self.data.workdir, &self.remote_shown);
+                self.toast(if show { format!("{name} is drawn in the graph") } else { format!("{name} is hidden from the graph · h shows it again") });
+                self.reload();
+            }
             Act::RemoteFetch(n) => self.spawn_job(vec!["fetch".into(), "--prune".into(), n.clone()], &format!("fetching {n}…"), crate::ops::After::Fetch),
             Act::OpenCommitWeb(id) => match self.forge.clone() {
                 Some(f) => self.open_url(&f.commit_url(&id.to_string())),
@@ -1746,6 +1759,7 @@ impl App {
                     format!("Remote {name}"),
                     vec![
                         item("Enter", "Open / close its branches", Act::Key(KeyCode::Enter)),
+                        item("h", if self.hidden_remotes().contains(&name) { "Show in graph" } else { "Hide from graph" }, Act::ToggleRemoteGraph(name.clone())),
                         item("f", format!("Fetch {name}"), Act::RemoteFetch(name.clone())),
                         if self.default_remote().as_deref() == Some(name.as_str()) {
                             disabled("D", "Make default for push (P)", "It already is")
@@ -1841,11 +1855,18 @@ impl App {
             Some(w) => disabled(k, l, w),
             None => item(k, l, a),
         };
-        self.popups.push(Popup::Menu(Menu::new(
+        // Space checks out the commit's branch when it has one (like Fork), the commit itself otherwise
+        let detach_only = "Checkout the commit only (detached HEAD)";
+        let (space, detach) = match self.checkout_targets(h).as_slice() {
+            [] => (item("Space", "Checkout commit (detached HEAD)", detach_confirm(h, &short)), None),
+            [one] => (item("Space", self.checkout_label(one), Act::Checkout(one.clone())), item("c", detach_only, detach_confirm(h, &short))),
+            _ => (item("Space", "Checkout a branch here…", Act::Key(KeyCode::Char(' '))), item("c", detach_only, detach_confirm(h, &short))),
+        };
+        let mut menu = Menu::new(
             format!("{short} · {}", c.summary.chars().take(40).collect::<String>()),
             vec![
                 item("Enter", "Show its files", Act::Key(KeyCode::Enter)),
-                item("Space", "Checkout commit (detached HEAD)", confirm(format!("Checkout commit {short}?"), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(h, short.clone()))),
+                space,
                 item("b", "New branch here…", Act::NewBranchForm(Some(h))),
                 item("T", "New tag here…", Act::TagForm(h)),
                 SEP,
@@ -1878,7 +1899,50 @@ impl App {
                 if self.filtering() { item("N", "Previous match", Act::Key(KeyCode::Char('N'))) } else { disabled("N", "Previous match", "No search") },
                 item("a", if self.scope_all { "Only the current branch" } else { "All branches" }, Act::ToggleScope),
             ],
-        )));
+        );
+        // right under the Space item
+        if detach.is_some() {
+            menu.items.insert(2, detach);
+        }
+        self.popups.push(Popup::Menu(menu));
+    }
+
+    /// Branches Space switches to from a commit row: its local branches, then its remote ones
+    /// (`checkout` makes a tracking branch for those, or uses the local branch of that name).
+    /// The current branch, and a remote whose local name is already listed, are left out.
+    pub fn checkout_targets(&self, id: ObjectId) -> Vec<String> {
+        let mut taken: Vec<&str> = self.data.head_branch.as_deref().into_iter().collect();
+        let mut targets = Vec::new();
+        for kind in [RefKind::Local, RefKind::Remote] {
+            for r in self.data.refs_at(&id).filter(|r| r.kind == kind) {
+                let local = if kind == RefKind::Local { r.name.as_str() } else { local_name(&r.name) };
+                if !taken.contains(&local) {
+                    taken.push(local);
+                    targets.push(r.name.clone());
+                }
+            }
+        }
+        targets
+    }
+
+    fn checkout_label(&self, target: &str) -> String {
+        let has_local = |n: &str| self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == n);
+        let local = local_name(target);
+        if has_local(target) {
+            format!("Checkout branch {target}")
+        } else if has_local(local) {
+            format!("Checkout branch {local} (your local copy of {target})")
+        } else {
+            format!("Checkout {target} as new local branch {local}")
+        }
+    }
+
+    /// Space on a commit row that has several branches: pick one, or the commit itself.
+    pub fn checkout_menu(&mut self, id: ObjectId, short: &str, targets: &[String]) {
+        let mut items: Vec<Option<MItem>> = targets.iter().enumerate().map(|(i, t)| item(&(i + 1).to_string(), self.checkout_label(t), Act::Checkout(t.clone()))).collect();
+        items.push(SEP);
+        items.push(item("c", "Checkout the commit only (detached HEAD)", detach_confirm(id, short)));
+        self.popups.push(Popup::Menu(Menu::new(format!("Checkout {short}"), items)));
     }
 
     pub fn range_ids(&self, anchor: usize) -> Vec<ObjectId> {
@@ -2250,6 +2314,15 @@ pub fn remote_delete_cmd(n: &str) -> String {
     }
 }
 
+/// `origin/feature/x` → `feature/x` (the same rule as `checkout`).
+fn local_name(remote: &str) -> &str {
+    remote.split_once('/').map_or(remote, |(_, b)| b)
+}
+
+pub fn detach_confirm(id: ObjectId, short: &str) -> Act {
+    confirm(format!("Checkout commit {short}?"), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(id, short.to_string()))
+}
+
 pub fn help() -> Info {
     let t = |s: &str| vec![(s.to_string(), Tone::Title)];
     let k = |key: &str, d: &str| vec![(format!(" {key:<14}"), Tone::Key), (d.to_string(), Tone::Normal)];
@@ -2292,6 +2365,7 @@ pub fn help() -> Info {
         k("g", "pop stash"),
         k("n / u", "new worktree · add submodule / update submodule · add remote"),
         k("f / o", "on a remote: fetch it / open its page"),
+        k("h", "on a remote: draw / hide its branches in the graph (only the default remote is drawn at first)"),
         vec![],
         t("COMMITS (graph)"),
         k("Enter", "show the commit's files"),
@@ -2306,7 +2380,7 @@ pub fn help() -> Info {
         k("v", "multi-select commits → C cherry-pick · R revert"),
         k("=", "compare: pick A, then go to B"),
         k("B / G", "bisect: bad / good"),
-        k("Space", "checkout commit"),
+        k("Space", "checkout its branch (remote → new local branch), else the commit"),
         k("b / T", "new branch / tag at the commit"),
         k("C / R", "cherry-pick / revert"),
         k("i", "interactive rebase from here"),

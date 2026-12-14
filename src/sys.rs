@@ -55,6 +55,38 @@ pub fn save_sidebar_folds(repo: &Path, open: &[String], closed: &[String]) {
     let _ = std::fs::write(d.join("sidebar.json"), serde_json::to_string_pretty(&all).unwrap_or_default());
 }
 
+/// The remotes the user turned on / off in this repo's graph (only what differs from the
+/// default, see `RepoData::hidden_remotes`).
+pub fn graph_remotes(repo: &Path) -> std::collections::HashMap<String, bool> {
+    read_json("graph-remotes.json")
+        .get(repo.display().to_string())
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect())
+        .unwrap_or_default()
+}
+
+pub fn save_graph_remotes(repo: &Path, shown: &std::collections::HashMap<String, bool>) {
+    let Some(d) = config_dir() else { return };
+    let mut all = read_json("graph-remotes.json");
+    let Some(map) = all.as_object_mut() else { return };
+    let key = repo.display().to_string();
+    if shown.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, serde_json::json!(shown));
+    }
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join("graph-remotes.json"), serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+fn read_json(file: &str) -> serde_json::Value {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 fn read_folds() -> serde_json::Value {
     config_dir()
         .and_then(|d| std::fs::read_to_string(d.join("sidebar.json")).ok())

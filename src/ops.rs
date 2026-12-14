@@ -1567,11 +1567,14 @@ impl App {
     pub fn checkout(&mut self, name: &str) {
         let is_local = self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == name);
         let is_tag = self.data.refs.iter().any(|r| r.kind == RefKind::Tag && r.name == name);
+        // switching to an existing local branch through its remote: it may lag behind that remote
+        let mut behind = 0usize;
         let args: Vec<String> = if is_local {
             vec!["checkout".into(), name.into()]
         } else if let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Remote && r.name == name) {
             let local = r.name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_else(|| r.name.clone());
             if self.data.refs.iter().any(|x| x.kind == RefKind::Local && x.name == local) {
+                behind = git::run(&self.data.workdir, &["rev-list", "--count", &format!("{local}..{name}")]).stdout.trim().parse().unwrap_or(0);
                 vec!["checkout".into(), local]
             } else {
                 vec!["checkout".into(), "--track".into(), name.into()]
@@ -1587,7 +1590,11 @@ impl App {
         if out.ok {
             self.push_undo(before, &format!("checkout {name}"));
             let shown = args.last().map(|a| a.trim_start_matches("origin/").to_string()).unwrap_or_else(|| name.to_string());
-            self.toast(format!("Switched to {shown}"));
+            if behind > 0 {
+                self.toast(format!("Switched to {shown}, {behind} behind {name}: pull to update"));
+            } else {
+                self.toast(format!("Switched to {shown}"));
+            }
             self.reload();
             self.select_head();
         } else if out.text().contains("would be overwritten") {

@@ -75,6 +75,8 @@ pub struct RepoData {
     /// Git Credential Manager signs in over HTTPS (it opens a browser window by itself):
     /// `credential.helper` says "manager" — and on Windows, where Git for Windows sets it up.
     pub cred_manager: bool,
+    /// The configured remotes (`remote.<name>.url`), sorted.
+    pub remote_names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,12 +110,52 @@ impl RepoData {
         self.ahead_behind.get(branch).copied()
     }
 
-    pub fn tips(&self) -> Vec<ObjectId> {
-        let mut tips: Vec<ObjectId> = self.refs.iter().map(|r| r.target).collect();
+    /// Where the graph starts: every ref and HEAD, except the branches of `hidden` remotes.
+    pub fn tips(&self, hidden: &[String]) -> Vec<ObjectId> {
+        let mut tips: Vec<ObjectId> = self.refs.iter().filter(|r| !self.in_remote(r, hidden)).map(|r| r.target).collect();
         tips.extend(self.head_id);
         tips.sort();
         tips.dedup();
         tips
+    }
+
+    /// The remote a remote branch belongs to (`origin` for `origin/feature/x`).
+    pub fn remote_of<'a>(&self, r: &'a RefInfo) -> Option<&'a str> {
+        if r.kind != RefKind::Remote {
+            return None;
+        }
+        // the longest configured name that fits (a remote may be called `team/a`)
+        let configured = self.remote_names.iter().filter(|n| r.name.len() > n.len() && r.name.starts_with(n.as_str()) && r.name.as_bytes()[n.len()] == b'/').max_by_key(|n| n.len());
+        match configured {
+            Some(n) => Some(&r.name[..n.len()]),
+            None => r.name.split_once('/').map(|(n, _)| n),
+        }
+    }
+
+    /// `r` is a branch of one of the `hidden` remotes.
+    pub fn in_remote(&self, r: &RefInfo, hidden: &[String]) -> bool {
+        self.remote_of(r).is_some_and(|n| hidden.iter().any(|h| h == n))
+    }
+
+    /// The remotes the graph leaves out. By default all but the default remote (the one `P`
+    /// pushes to, as `App::default_remote` picks it); `shown` holds the user's own choices.
+    /// With no default remote to go by, every remote is drawn.
+    pub fn hidden_remotes(&self, shown: &HashMap<String, bool>) -> Vec<String> {
+        let mut names = self.remote_names.clone();
+        for r in &self.refs {
+            if let Some(n) = self.remote_of(r)
+                && !names.iter().any(|x| x == n)
+            {
+                names.push(n.to_string());
+            }
+        }
+        let has = |n: &str| names.iter().any(|x| x == n);
+        let default = match &self.push_default {
+            Some(d) if has(d) => Some(d.clone()),
+            _ if names.len() == 1 => names.first().cloned(),
+            _ => has("origin").then(|| "origin".to_string()),
+        };
+        names.iter().filter(|n| !shown.get(*n).copied().unwrap_or(default.is_none() || default.as_ref() == Some(*n))).cloned().collect()
     }
 
     pub fn append(&mut self, batch: Vec<CommitInfo>) {
@@ -210,9 +252,10 @@ pub fn open(path: &Path) -> Result<RepoData> {
     let upstreams = upstreams_gix(&repo, &refs).unwrap_or_else(|| read_upstreams(&workdir));
     let cfg = repo.config_snapshot();
     let push_default = cfg.string("remote.pushDefault").map(|s| s.to_string()).filter(|s| !s.is_empty());
+    let remote_names = repo.remote_names().into_iter().map(|n| n.to_string()).collect();
     let cred_manager = cfg!(windows) || cfg.string("credential.helper").is_some_and(|h| h.to_string().contains("manager"));
     let superproject = superproject(&workdir, &git_dir);
-    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, cred_manager, superproject, loading: true, ..Default::default() })
+    Ok(RepoData { workdir, git_dir, refs, head_branch, head_id, upstreams, push_default, cred_manager, superproject, remote_names, loading: true, ..Default::default() })
 }
 
 /// Upstream of each local branch from the config (`branch.<b>.remote` / `.merge` mapped through
@@ -337,11 +380,11 @@ fn parse_track(t: &str) -> Option<(usize, usize)> {
 const BATCH: usize = 2000;
 
 /// Walk the history newest-first on a background thread, sending batches of commits.
-/// `all == false`: only the history of HEAD (the current branch).
-pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadMsg> {
+/// `all == false`: only the history of HEAD (the current branch). `hidden`: remotes left out.
+pub fn spawn_history(data: &RepoData, limit: usize, all: bool, hidden: &[String]) -> Receiver<LoadMsg> {
     let (tx, rx) = mpsc::channel();
     let workdir = data.workdir.clone();
-    let tips = if all { data.tips() } else { data.head_id.into_iter().collect() };
+    let tips = if all { data.tips(hidden) } else { data.head_id.into_iter().collect() };
     // local branches that have an upstream: their ahead / behind is shown
     let branches: HashSet<String> =
         data.refs.iter().filter(|r| r.kind == RefKind::Local && data.upstreams.contains_key(&r.name)).map(|r| r.name.clone()).collect();
@@ -403,10 +446,10 @@ pub fn spawn_history(data: &RepoData, limit: usize, all: bool) -> Receiver<LoadM
 
 /// The next page of history: `count` commits after the first `skip` (same order as the first
 /// load, so the graph layout simply continues).
-pub fn spawn_more(data: &RepoData, skip: usize, count: usize, all: bool) -> Receiver<LoadMsg> {
+pub fn spawn_more(data: &RepoData, skip: usize, count: usize, all: bool, hidden: &[String]) -> Receiver<LoadMsg> {
     let (tx, rx) = mpsc::channel();
     let workdir = data.workdir.clone();
-    let tips = if all { data.tips() } else { data.head_id.into_iter().collect() };
+    let tips = if all { data.tips(hidden) } else { data.head_id.into_iter().collect() };
     std::thread::spawn(move || {
         if let Err(e) = walk(&workdir, tips, skip, count, &tx) {
             let _ = tx.send(LoadMsg::Failed(e.to_string()));
@@ -518,7 +561,7 @@ fn parse_record(text: &str, names: &mut HashMap<String, Arc<str>>) -> Option<Com
 /// Blocking load of everything (used by `--snapshot` and `--graph-png`).
 pub fn load(path: &Path, limit: usize) -> Result<RepoData> {
     let mut data = open(path)?;
-    let rx = spawn_history(&data, limit, true);
+    let rx = spawn_history(&data, limit, true, &data.hidden_remotes(&crate::sys::graph_remotes(&data.workdir)));
     let mut got_ab = false;
     let mut done = false;
     while !(done && got_ab) {
@@ -537,6 +580,50 @@ pub fn load(path: &Path, limit: usize) -> Result<RepoData> {
 
 #[cfg(test)]
 mod tests {
+    use super::{RefInfo, RefKind, RepoData};
+    use std::collections::HashMap;
+
+    fn data(remotes: &[&str], refs: &[(&str, RefKind, u8)], push_default: Option<&str>) -> RepoData {
+        let id = |n: u8| {
+            let mut b = [0u8; 20];
+            b[0] = n;
+            gix::ObjectId::from_bytes_or_panic(&b)
+        };
+        RepoData {
+            remote_names: remotes.iter().map(|s| s.to_string()).collect(),
+            refs: refs.iter().map(|(n, k, t)| RefInfo { name: n.to_string(), kind: *k, target: id(*t) }).collect(),
+            push_default: push_default.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn only_the_default_remote_is_drawn_at_first() {
+        let refs = [("develop", RefKind::Local, 1), ("origin/develop", RefKind::Remote, 1), ("template/develop", RefKind::Remote, 2), ("template/fix/a", RefKind::Remote, 3)];
+        let d = data(&["origin", "template"], &refs, None);
+        let none = HashMap::new();
+        assert_eq!(d.hidden_remotes(&none), vec!["template".to_string()]);
+        // template's branches are not followed, origin's are
+        assert_eq!(d.tips(&d.hidden_remotes(&none)).len(), 1);
+        // the user turns template on, and origin off
+        let mine = HashMap::from([("template".to_string(), true), ("origin".to_string(), false)]);
+        assert_eq!(d.hidden_remotes(&mine), vec!["origin".to_string()]);
+        // remote.pushDefault decides which one is the default
+        assert_eq!(data(&["origin", "template"], &refs, Some("template")).hidden_remotes(&none), vec!["origin".to_string()]);
+        // no default to go by: everything is drawn
+        assert!(data(&["fork", "upstream"], &[("fork/x", RefKind::Remote, 1), ("upstream/x", RefKind::Remote, 2)], None).hidden_remotes(&none).is_empty());
+        // one remote, whatever its name
+        assert!(data(&["company"], &[("company/x", RefKind::Remote, 1)], None).hidden_remotes(&none).is_empty());
+    }
+
+    #[test]
+    fn a_remote_name_with_a_slash_keeps_its_branches() {
+        let d = data(&["origin", "team/a"], &[("team/a/feature/x", RefKind::Remote, 1)], None);
+        assert_eq!(d.remote_of(&d.refs[0]), Some("team/a"));
+        assert!(d.in_remote(&d.refs[0], &["team/a".to_string()]));
+        assert!(!d.in_remote(&d.refs[0], &["team".to_string()]));
+    }
+
     #[test]
     fn parses_upstream_track() {
         use super::parse_track;

@@ -44,6 +44,8 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
   resolver, pull / merge requests (`o`).
 - **Remotes** in the sidebar: add, rename, change the URL, remove. `P` pushes to the
   default remote (marked `●`); *Push to…* sends a branch to any remotes at once.
+- The graph draws the default remote's branches; other remotes (a template, an upstream)
+  start hidden. `h` on a remote draws it too or hides it again, remembered per repository.
 - View a branch, tag or commit on GitHub, GitLab, Gitea or Bitbucket.
 
 ### Fetch, pull, push — and signing in

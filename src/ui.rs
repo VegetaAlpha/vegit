@@ -361,8 +361,8 @@ fn draw_log_view(f: &mut Frame, app: &mut App, body: Rect) {
             let main = draw_sidebar(f, app, body);
             let log_h = if app.commits_folded {
                 // folded: only the frame with its title (and the tabs) stays
-                let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
-                panel(f, app, Rect { height: 2, ..main }, Focus::Commits, title, "");
+                let title = commits_title(app);
+                panel(f, app, Rect { height: 2, ..main }, Focus::Commits, &title, "");
                 2
             } else {
                 let h = ((main.height as f32 * 0.56).round() as u16).max(6).min(main.height.saturating_sub(4));
@@ -625,7 +625,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             Some(SideItem::Header { key, .. }) if key == "sec:remotes" => h(&[("Enter", "open / close"), ("n", "add remote")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("h", "show / hide in graph"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
             Some(SideItem::Parent) => h(&[("Enter", "back to the parent repo")]),
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
@@ -897,6 +897,10 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 } else if closed {
                     right.push((count.to_string(), st(DIM)));
                 }
+                let hidden = app.hidden_remotes().contains(&name);
+                if hidden {
+                    right.insert(0, ("hidden".into(), st(FAINT)));
+                }
                 let rw = right.iter().map(|(t, _)| t.width() + 1).sum::<usize>();
                 // ● = the remote P pushes to (only marked when there is a choice)
                 let def = app.remotes.len() > 1 && app.default_remote().as_deref() == Some(name.as_str());
@@ -906,7 +910,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                     indent(1),
                     y,
                     w.saturating_sub(indent(1) - inner.x),
-                    &[(arrow(closed), st(FAINT)), (dot, st(GREEN)), (&fit(&name, room.saturating_sub(rw + dot.width())), bold(BRIGHT))],
+                    &[(arrow(closed), st(FAINT)), (dot, st(GREEN)), (&fit(&name, room.saturating_sub(rw + dot.width())), if hidden { st(FAINT) } else { bold(BRIGHT) })],
                 );
             }
             SideItem::Folder { label, depth, closed, key } => {
@@ -1053,12 +1057,24 @@ pub(crate) fn wrap(t: &str, w: usize) -> Vec<String> {
 
 // ------------------------------------------------------------------ Commits
 
+/// "Commits · All branches", and the remotes the graph leaves out.
+fn commits_title(app: &App) -> String {
+    if !app.scope_all {
+        return "Commits · Current branch".into();
+    }
+    match app.hidden_remotes().as_slice() {
+        [] => "Commits · All branches".into(),
+        [one] => format!("Commits · All branches · {one} hidden"),
+        many => format!("Commits · All branches · {} remotes hidden", many.len()),
+    }
+}
+
 pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     let n = app.data.commits.len();
     // "1/3000+" while older pages are not loaded yet
     let footer = if n == 0 { String::new() } else { format!("{}/{}{}", app.sel + 1, n, if app.data.truncated { "+" } else { "" }) };
-    let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
-    let inner = panel(f, app, area, Focus::Commits, title, &footer);
+    let title = commits_title(app);
+    let inner = panel(f, app, area, Focus::Commits, &title, &footer);
     if n == 0 {
         put(f, inner.x + 2, inner.y, inner.width.saturating_sub(2), &[(if app.data.loading { "Loading…" } else { "No commits yet" }, st(DIM))]);
         return;
@@ -1079,11 +1095,18 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     app.off = app.off.min(n.saturating_sub(ih.max(1)));
     let (off, end) = (app.off, (app.off + ih).min(n));
     let focused = app.focus == Focus::Commits;
+    // the branch / tag picked in the sidebar: its row is lit as if the graph had the focus
+    let picked: Option<String> = match (app.focus, app.side.get(app.side_sel)) {
+        (Focus::Refs, Some(SideItem::Ref { idx, .. })) => app.data.refs.get(*idx).filter(|r| app.data.commits.get(app.sel).is_some_and(|c| c.id == r.target)).map(|r| r.name.clone()),
+        _ => None,
+    };
+    let lit = focused || picked.is_some();
+    let hidden = app.hidden_remotes();
     let lanes = app.rows[off..end].iter().map(|r| r.width()).max().unwrap_or(1).min(64);
     let gw = graph::cells_for_lanes(lanes).min(inner.width / 2);
 
     // ---- graph (image) ----
-    let key = GraphKey { off, rows: end - off, sel: (app.sel >= off && app.sel < end).then(|| app.sel - off), cells_w: gw, focused, loaded: end };
+    let key = GraphKey { off, rows: end - off, sel: (app.sel >= off && app.sel < end).then(|| app.sel - off), cells_w: gw, focused: lit, loaded: end };
     if !app.text_graph && app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
         let fs = app.picker.font_size();
         let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied()).filter(|&i| i >= off && i < end).map(|i| i - off);
@@ -1096,7 +1119,7 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
                 cell_w: fs.width as f32 * scale,
                 cell_h: fs.height as f32 * scale,
                 selected: key.sel,
-                selected_rgb: if focused { SEL } else { SEL_DIM },
+                selected_rgb: if lit { SEL } else { SEL_DIM },
                 head,
             },
         );
@@ -1147,7 +1170,7 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         // the image paints the selection in its own column; text cells need it here
         let hx = if app.text_graph { 0 } else { gw };
         if i == app.sel {
-            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(focused));
+            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(lit));
         } else if in_range {
             f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(false));
         }
@@ -1186,24 +1209,29 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             let (text, style) = match r.kind {
                 RefKind::Local if is_head => (format!("● {}", r.name), bold(BRANCH)),
                 RefKind::Local => (r.name.clone(), bold(BRANCH)),
-                RefKind::Remote if tracked.contains(&r.name) => continue,
+                RefKind::Remote if tracked.contains(&r.name) || app.data.in_remote(r, &hidden) => continue,
                 RefKind::Remote => (r.name.clone(), st(BRANCH_DIM)),
                 RefKind::Tag => (r.name.clone(), bold(TAG)),
             };
             // [ ] in the label's colour frame it, so it never reads as part of the subject
             let fg = style.fg.unwrap_or(FG);
-            segs.push(("[".into(), st(fg)));
-            segs.push((text, style));
             // pushed and in step with its remote branch (which is then not shown on its own):
             // the remote's name, faint, inside the same label — `[develop · origin]`
-            if r.kind == RefKind::Local
-                && let Some(u) = app.data.upstreams.get(&r.name)
-                && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short)
-            {
+            let folded = app
+                .data
+                .upstreams
+                .get(&r.name)
+                .filter(|u| r.kind == RefKind::Local && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short));
+            // the label of the ref picked in the sidebar is filled, so the eye finds it at once
+            let filled = i == app.sel && picked.as_deref().is_some_and(|p| p == r.name || folded.is_some_and(|u| u.short == p));
+            let (frame, style, faint) = if filled { (bold(INK).bg(fg), bold(INK).bg(fg), st(INK).bg(fg)) } else { (st(fg), style, st(BRANCH_DIM)) };
+            segs.push(("[".into(), frame));
+            segs.push((text, style));
+            if let Some(u) = folded {
                 let remote = u.short.split_once('/').map_or(u.short.as_str(), |(rm, _)| rm);
-                segs.push((format!(" · {remote}"), st(BRANCH_DIM)));
+                segs.push((format!(" · {remote}"), faint));
             }
-            segs.push(("]".into(), st(fg)));
+            segs.push(("]".into(), frame));
             segs.push((" ".into(), Style::default()));
         }
         let total: usize = segs.iter().map(|(s, _)| s.width()).sum();

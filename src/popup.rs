@@ -74,6 +74,8 @@ pub enum Act {
     RemoteRemove(String),
     RemoteRemoveNow(String),
     RemoteFetch(String),
+    /// Draw / leave out a remote's branches in the graph.
+    ToggleRemoteGraph(String),
     // ---- refs
     Checkout(String),
     CheckoutCommit(ObjectId, String),
