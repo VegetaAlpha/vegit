@@ -1574,7 +1574,12 @@ impl App {
         } else if let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Remote && r.name == name) {
             let local = r.name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_else(|| r.name.clone());
             if self.data.refs.iter().any(|x| x.kind == RefKind::Local && x.name == local) {
-                behind = git::run(&self.data.workdir, &["rev-list", "--count", &format!("{local}..{name}")]).stdout.trim().parse().unwrap_or(0);
+                // known already when the local branch tracks that very remote branch (the ↓ in the
+                // sidebar): no git process — only another remote branch needs counting
+                behind = match (self.data.upstreams.get(&local), self.data.ahead_behind(&local)) {
+                    (Some(u), Some((_, b))) if u.short == name => b,
+                    _ => git::run(&self.data.workdir, &["rev-list", "--count", &format!("{local}..{name}")]).stdout.trim().parse().unwrap_or(0),
+                };
                 vec!["checkout".into(), local]
             } else {
                 vec!["checkout".into(), "--track".into(), name.into()]

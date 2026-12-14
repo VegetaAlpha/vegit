@@ -1222,9 +1222,8 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
                 .upstreams
                 .get(&r.name)
                 .filter(|u| r.kind == RefKind::Local && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short));
-            // the label of the ref picked in the sidebar is filled, so the eye finds it at once
-            let filled = i == app.sel && picked.as_deref().is_some_and(|p| p == r.name || folded.is_some_and(|u| u.short == p));
-            let (frame, style, faint) = if filled { (bold(INK).bg(fg), bold(INK).bg(fg), st(INK).bg(fg)) } else { (st(fg), style, st(BRANCH_DIM)) };
+            // labels are coloured text, never filled (the row of the ref picked in the sidebar is lit)
+            let (frame, faint) = (st(fg), st(BRANCH_DIM));
             segs.push(("[".into(), frame));
             segs.push((text, style));
             if let Some(u) = folded {

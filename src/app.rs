@@ -2353,6 +2353,11 @@ impl App {
                     return true;
                 }
             },
+            KeyCode::Char('u') if Some(h) == self.data.head_id => {
+                self.toast("This commit is already checked out");
+                return true;
+            }
+            KeyCode::Char('u') => crate::menus::detach_confirm(h, &c.short),
             KeyCode::Char('b') => Act::NewBranchForm(Some(h)),
             KeyCode::Char('T') => Act::TagForm(h),
             KeyCode::Char('C') => Act::CherryPick(vec![h]),

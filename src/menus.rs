@@ -1857,11 +1857,14 @@ impl App {
         };
         // Space checks out the commit's branch when it has one (like Fork), the commit itself otherwise
         let detach_only = "Checkout the commit only (detached HEAD)";
-        let (space, detach) = match self.checkout_targets(h).as_slice() {
-            [] => (item("Space", "Checkout commit (detached HEAD)", detach_confirm(h, &short)), None),
-            [one] => (item("Space", self.checkout_label(one), Act::Checkout(one.clone())), item("c", detach_only, detach_confirm(h, &short))),
-            _ => (item("Space", "Checkout a branch here…", Act::Key(KeyCode::Char(' '))), item("c", detach_only, detach_confirm(h, &short))),
+        let space = match self.checkout_targets(h).as_slice() {
+            [] if is_head => disabled("Space", "Checkout commit (detached HEAD)", "This commit is checked out"),
+            [] => item("Space", "Checkout commit (detached HEAD)", detach_confirm(h, &short)),
+            [one] => item("Space", self.checkout_label(one), Act::Checkout(one.clone())),
+            _ => item("Space", "Checkout a branch here…", Act::Key(KeyCode::Char(' '))),
         };
+        // u: the commit itself, on every row (Space takes its branch when it has one)
+        let detach = if is_head { disabled("u", detach_only, "This commit is checked out") } else { item("u", detach_only, detach_confirm(h, &short)) };
         let mut menu = Menu::new(
             format!("{short} · {}", c.summary.chars().take(40).collect::<String>()),
             vec![
@@ -1901,9 +1904,7 @@ impl App {
             ],
         );
         // right under the Space item
-        if detach.is_some() {
-            menu.items.insert(2, detach);
-        }
+        menu.items.insert(2, detach);
         self.popups.push(Popup::Menu(menu));
     }
 
@@ -1941,7 +1942,7 @@ impl App {
     pub fn checkout_menu(&mut self, id: ObjectId, short: &str, targets: &[String]) {
         let mut items: Vec<Option<MItem>> = targets.iter().enumerate().map(|(i, t)| item(&(i + 1).to_string(), self.checkout_label(t), Act::Checkout(t.clone()))).collect();
         items.push(SEP);
-        items.push(item("c", "Checkout the commit only (detached HEAD)", detach_confirm(id, short)));
+        items.push(item("u", "Checkout the commit only (detached HEAD)", detach_confirm(id, short)));
         self.popups.push(Popup::Menu(Menu::new(format!("Checkout {short}"), items)));
     }
 
@@ -2381,6 +2382,7 @@ pub fn help() -> Info {
         k("=", "compare: pick A, then go to B"),
         k("B / G", "bisect: bad / good"),
         k("Space", "checkout its branch (remote → new local branch), else the commit"),
+        k("u", "checkout the commit itself (detached HEAD), even when it has a branch"),
         k("b / T", "new branch / tag at the commit"),
         k("C / R", "cherry-pick / revert"),
         k("i", "interactive rebase from here"),
