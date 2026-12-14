@@ -53,6 +53,26 @@ impl Forge {
             Kind::Bitbucket => format!("{}/pull-requests/{n}", self.base),
         }
     }
+    /// The page of a branch (its files at the tip).
+    pub fn branch_url(&self, branch: &str) -> String {
+        let b = encode(branch);
+        match self.kind {
+            Kind::GitHub => format!("{}/tree/{b}", self.base),
+            Kind::GitLab => format!("{}/-/tree/{b}", self.base),
+            Kind::Gitea => format!("{}/src/branch/{b}", self.base),
+            Kind::Bitbucket => format!("{}/src/{b}", self.base),
+        }
+    }
+    /// The page of a tag (GitHub: its release page, which also shows a tag without a release).
+    pub fn tag_url(&self, tag: &str) -> String {
+        let t = encode(tag);
+        match self.kind {
+            Kind::GitHub => format!("{}/releases/tag/{t}", self.base),
+            Kind::GitLab => format!("{}/-/tags/{t}", self.base),
+            Kind::Gitea => format!("{}/src/tag/{t}", self.base),
+            Kind::Bitbucket => format!("{}/src/{t}", self.base),
+        }
+    }
     pub fn commit_url(&self, sha: &str) -> String {
         match self.kind {
             Kind::GitHub | Kind::Gitea => format!("{}/commit/{sha}", self.base),
@@ -82,9 +102,18 @@ pub fn detect(url: &str) -> Option<Forge> {
     if url.starts_with("file:") || url.starts_with('/') || url.starts_with('.') || url.starts_with('~') || (b.len() > 2 && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')) {
         return None;
     }
+    // an http(s) URL keeps its scheme and port for the web page (a self-hosted Gitea on
+    // http://git.company.lan:3000); an ssh port is not the web port
+    let mut web_scheme = "https";
+    let mut web_port = None;
     let (host, path) = if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        if url.starts_with("http://") {
+            web_scheme = "http";
+        }
         let rest = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
-        rest.split_once('/')?
+        let (h, p) = rest.split_once('/')?;
+        web_port = h.split_once(':').map(|(_, port)| port.to_string());
+        (h, p)
     } else if let Some(rest) = url.strip_prefix("ssh://") {
         let rest = rest.split_once('@').map(|(_, r)| r).unwrap_or(rest);
         let (h, p) = rest.split_once('/')?;
@@ -114,7 +143,8 @@ pub fn detect(url: &str) -> Option<Forge> {
     };
     // ssh.github.com style hosts → web host
     let web = host.trim_start_matches("ssh.").to_string();
-    Some(Forge { kind, base: format!("https://{web}/{path}") })
+    let port = web_port.map(|p| format!(":{p}")).unwrap_or_default();
+    Some(Forge { kind, base: format!("{web_scheme}://{web}{port}/{path}") })
 }
 
 #[cfg(test)]
@@ -133,6 +163,12 @@ mod tests {
         assert_eq!((c.kind, c.base.as_str()), (Kind::Gitea, "https://codeberg.org/me/x"));
         let b = detect("https://user@bitbucket.org/team/repo.git").unwrap();
         assert_eq!(b.pr_url(7), "https://bitbucket.org/team/repo/pull-requests/7");
+        assert_eq!(g.branch_url("feature/x"), "https://github.com/VegetaAlpha/vegit/tree/feature/x");
+        assert_eq!(g.tag_url("v0.1.1"), "https://github.com/VegetaAlpha/vegit/releases/tag/v0.1.1");
+        assert_eq!(l.branch_url("dev"), "https://gitlab.com/group/sub/proj/-/tree/dev");
+        assert_eq!(c.branch_url("main"), "https://codeberg.org/me/x/src/branch/main");
+        let h = detect("http://git.company.lan:3000/team/app.git").unwrap();
+        assert_eq!((h.kind, h.base.as_str()), (Kind::Gitea, "http://git.company.lan:3000/team/app"));
         assert!(detect("/local/path").is_none());
         assert!(detect("file:///tmp/x.git").is_none());
         assert!(detect("C:/repos/x.git").is_none());

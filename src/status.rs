@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
 
 use crate::git;
 
@@ -213,7 +214,49 @@ pub fn detect_op(workdir: &Path, git_dir: &Path) -> Option<Op> {
     Some(Op { kind, step: None, head_name: String::new(), onto: String::new() })
 }
 
-/// Read everything (runs a few fast git commands).
+/// `(adds, dels)` per path of both sides, read apart from the status (see `spawn_counts`).
+#[derive(Debug, Default)]
+pub struct Counts {
+    pub unstaged: HashMap<String, (usize, usize)>,
+    pub staged: HashMap<String, (usize, usize)>,
+}
+
+/// Count the changed lines on a thread. `git diff --numstat` reads every changed file and is
+/// the slow part of a status (most of a second on a big working tree), so the list shows first.
+pub fn spawn_counts(workdir: &Path, untracked: Vec<String>) -> Receiver<Counts> {
+    let (tx, rx) = mpsc::channel();
+    let workdir = workdir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = tx.send(counts(&workdir, &untracked));
+    });
+    rx
+}
+
+fn counts(workdir: &Path, untracked: &[String]) -> Counts {
+    // `diff-files`, not `diff`: `git diff` refreshes and rewrites the index (even with
+    // GIT_OPTIONAL_LOCKS=0), which would fight a stage running at the same time over index.lock
+    let (u, s) = std::thread::scope(|sc| {
+        let u = sc.spawn(|| git::run(workdir, &["diff-files", "--numstat", "-z", "--no-ext-diff"]));
+        let s = sc.spawn(|| git::run(workdir, &["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"]));
+        let done = |h: std::thread::ScopedJoinHandle<'_, git::Out>| h.join().unwrap_or_default();
+        (done(u), done(s))
+    });
+    let mut c = Counts { unstaged: parse_numstat(&u.stdout), staged: parse_numstat(&s.stdout) };
+    for path in untracked {
+        let p = workdir.join(path);
+        if let Ok(meta) = std::fs::metadata(&p)
+            && meta.len() < 2_000_000
+            && let Ok(b) = std::fs::read(&p)
+            && !b.iter().take(8000).any(|c| *c == 0)
+        {
+            let n = b.iter().filter(|c| **c == b'\n').count() + usize::from(!b.is_empty() && !b.ends_with(b"\n"));
+            c.unstaged.insert(path.clone(), (n, 0));
+        }
+    }
+    c
+}
+
+/// Read the status without the line counts (runs a few fast git commands).
 pub fn load(workdir: &Path, git_dir: &Path) -> Status {
     let mut st = Status { workdir: workdir.to_path_buf(), ..Default::default() };
     let mut c = git::command(workdir, &["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
@@ -230,9 +273,7 @@ pub fn load(workdir: &Path, git_dir: &Path) -> Status {
         // ~100 ms on a Windows machine with an antivirus — in a row they added up)
         let untracked = st.entries.iter().any(|e| e.untracked);
         let added = st.entries.iter().any(|e| e.x == 'A' || e.x == 'D');
-        let (u, s, dirs, head_dirs) = std::thread::scope(|sc| {
-            let u = sc.spawn(|| git::run(workdir, &["diff", "--numstat", "-z", "--no-ext-diff"]));
-            let s = sc.spawn(|| git::run(workdir, &["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"]));
+        let (dirs, head_dirs) = std::thread::scope(|sc| {
             // folders that are new as a whole ("normal" lists them as `dir/`)
             let dirs = untracked.then(|| {
                 sc.spawn(|| {
@@ -243,21 +284,8 @@ pub fn load(workdir: &Path, git_dir: &Path) -> Status {
             });
             let head_dirs = added.then(|| sc.spawn(|| git::run(workdir, &["ls-tree", "-r", "-d", "--name-only", "HEAD"])));
             let done = |h: std::thread::ScopedJoinHandle<'_, git::Out>| h.join().unwrap_or_default();
-            (done(u), done(s), dirs.map(done), head_dirs.map(done))
+            (dirs.map(done), head_dirs.map(done))
         });
-        st.counts_u = parse_numstat(&u.stdout);
-        st.counts_s = parse_numstat(&s.stdout);
-        for e in st.entries.iter().filter(|e| e.untracked) {
-            let p = workdir.join(&e.path);
-            if let Ok(meta) = std::fs::metadata(&p)
-                && meta.len() < 2_000_000
-                && let Ok(b) = std::fs::read(&p)
-                && !b.iter().take(8000).any(|c| *c == 0)
-            {
-                let n = b.iter().filter(|c| **c == b'\n').count() + usize::from(!b.is_empty() && !b.ends_with(b"\n"));
-                st.counts_u.insert(e.path.clone(), (n, 0));
-            }
-        }
         if let Some(o) = dirs {
             for rec in o.stdout.split('\0') {
                 if let Some(d) = rec.strip_prefix("? ").and_then(|p| p.strip_suffix('/')) {

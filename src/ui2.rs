@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Clear};
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, Focus, Hit, View};
-use crate::changes::{CItem, CSeg, Side, dir_status, status_label};
+use crate::changes::{CItem, CSeg, DIFF_BATCH, Side, dir_status, status_label};
 use crate::diff::LineKind;
 use crate::palette::{self, Row};
 use crate::popup::{FieldKind, Popup, RAction, TextInput, Tone};
@@ -83,7 +83,13 @@ fn draw_op_banner(f: &mut Frame, app: &mut App, r: Rect) {
     f.buffer_mut().set_style(r, Style::default().bg(if unres > 0 { WARN_BG } else { OK_BG }));
     let head = app.head_name();
     let mut segs: Vec<(String, Style)> = Vec::new();
+    let split = app.splitting.map(|s| (s.to_hex_with_len(7).to_string(), app.data.index.get(&s).and_then(|&i| app.data.commits.get(i)).map(|c| c.summary.clone()).unwrap_or_default()));
     match &app.status.op {
+        Some(_) if unres == 0 && let Some((short, subj)) = split => {
+            segs.push(("✂ SPLITTING ".into(), bold(YELLOW)));
+            segs.push((format!("{short} {subj}"), bold(FG)));
+            segs.push(("  ·  commit it in parts — Continue puts what is left in a last commit with the original message".into(), st(DIM)));
+        }
         Some(op) => {
             let (word, detail) = match op.kind {
                 OpKind::Rebase => (
@@ -280,19 +286,43 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
         }
         Some(CItem::Dir { path, files, .. }) => {
             let inner = panel(f, app, area, Focus::CDiff, &format!("{} · {path}/ · {} files", if side.staged() { "Staged" } else { "Unstaged" }, files.len()), "");
+            let ih = inner.height as usize;
+            if focused {
+                app.page = ih;
+            }
+            // only the files that fill the panel down to where it is scrolled, and a page more:
+            // a folder can hold hundreds of changed files; scrolling on reads the next ones
             let paths: Vec<String> = files.iter().map(|&i| app.status.entries[i].path.clone()).collect();
-            let diffs: Vec<_> = paths.iter().map(|p| app.work_diff(side, p)).collect();
+            let want = app.cd_off.saturating_add(ih * 2);
+            let mut diffs = Vec::new();
+            let mut height = 0;
+            let mut loading = false;
+            for (i, p) in paths.iter().enumerate() {
+                if height >= want {
+                    break;
+                }
+                if !app.diff_asked(side, p) {
+                    app.request_diffs(side, &paths[i..(i + DIFF_BATCH).min(paths.len())]);
+                }
+                let Some(d) = app.known_diff(side, p) else {
+                    loading = true;
+                    break;
+                };
+                if let Ok(Some(fd)) = d.as_ref() {
+                    height += 2 + fd.hunks.iter().map(|h| h.lines.len() + 1).sum::<usize>();
+                }
+                diffs.push(d);
+            }
             let mut rows: Vec<DRow> = Vec::new();
             for (i, d) in diffs.iter().enumerate() {
                 if let Ok(Some(fd)) = d.as_ref() {
-                    rows.push(DRow::FileHead(fd, i, diffs.len()));
+                    rows.push(DRow::FileHead(fd, i, paths.len()));
                     file_rows(fd, false, &mut app.hl, &mut rows);
                     rows.push(DRow::Note(String::new(), FAINT));
                 }
             }
-            let ih = inner.height as usize;
-            if focused {
-                app.page = ih;
+            if loading {
+                rows.push(DRow::Note("loading…".into(), FAINT));
             }
             let vr = visual_rows(&rows, inner.width, app.wrap);
             app.cd_off = app.cd_off.min(vr.len().saturating_sub(ih));
@@ -305,9 +335,13 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             if e.conflict {
                 return draw_resolver(f, app, area, &e.path);
             }
-            let wd = app.work_diff(side, &e.path);
+            let Some(wd) = app.diff_to_show(side, &e.path, !focused) else {
+                let inner = panel(f, app, area, Focus::CDiff, &e.path, "");
+                put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("loading…", st(FAINT))]);
+                return;
+            };
             let fd = match wd.as_ref() {
-                Ok(Some(fd)) => fd.clone(),
+                Ok(Some(fd)) => fd,
                 Ok(None) => {
                     let inner = panel(f, app, area, Focus::CDiff, &e.path, "");
                     put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("(no diff)", st(FAINT))]);
@@ -319,7 +353,7 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
                     return;
                 }
             };
-            let picks = App::picks(&fd);
+            let picks = App::picks(fd);
             app.dcur = app.dcur.min(picks.len().saturating_sub(1));
             // row index of every pick: each hunk is a separator + its lines
             let mut pick_rows = Vec::with_capacity(picks.len());
@@ -341,7 +375,7 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let footer = if app.vstart.is_some() { format!("{} lines selected", b - a + 1) } else if fd.binary { "binary".into() } else { String::new() };
             let mut rows: Vec<DRow> = Vec::new();
-            file_rows(&fd, false, &mut app.hl, &mut rows);
+            file_rows(fd, false, &mut app.hl, &mut rows);
             let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
             let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
             let ih = inner.height as usize;
@@ -637,18 +671,43 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 put(f, inner.right().saturating_sub(pct.width() as u16 + 1), inner.bottom().saturating_sub(1), pct.width() as u16, &[(&pct, st(FAINT))]);
             }
         }
+        Popup::Ask(a) if !a.choices.is_empty() => {
+            let choices = a.choices.clone();
+            let sel = a.sel;
+            let host = crate::auth::parse_prompt(&a.prompt).map(|p| p.host).unwrap_or_default();
+            let inner = frame(f, app, area, 76, choices.len() as u16 + 7, &format!("Sign in to {host}"), false);
+            put(f, inner.x + 2, inner.y + 1, inner.width.saturating_sub(4), &[("This remote uses HTTPS — pick how to sign in:", st(FG))]);
+            for (i, c) in choices.iter().enumerate() {
+                let y = inner.y + 3 + i as u16;
+                let row = Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 };
+                put(f, row.x, y, row.width, &[(&format!(" {:<4}", i + 1), bold(BLUE)), (&c.label(), st(FG))]);
+                if i == sel {
+                    f.buffer_mut().set_style(row, Style::default().bg(rgb(SEL)));
+                }
+                if top {
+                    app.hits.push((row, Hit::MenuItem(i)));
+                }
+            }
+            let y = inner.y + 4 + choices.len() as u16;
+            put(f, inner.x + 2, y, inner.width.saturating_sub(4), &[("vegit keeps no passwords — git's credential helper does", st(FAINT))]);
+        }
         Popup::Ask(a) => {
             let prompt = a.prompt.clone();
             let input = a.input.clone();
+            let plain = a.note.is_empty();
+            let note = if plain { "Asked by git / ssh — vegit doesn't store it".to_string() } else { a.note.clone() };
             let lines = wrap(&prompt, 64);
-            let inner = frame(f, app, area, 72, lines.len() as u16 + 8, if input.masked { "Password / passphrase" } else { "git asks" }, false);
+            let notes = wrap(&note, 64);
+            let inner = frame(f, app, area, 72, lines.len() as u16 + notes.len() as u16 + 7, if input.masked { "Password / passphrase" } else { "git asks" }, false);
             for (i, l) in lines.iter().enumerate() {
                 put(f, inner.x + 2, inner.y + 1 + i as u16, inner.width.saturating_sub(4), &[(l, st(FG))]);
             }
             let y = inner.y + 2 + lines.len() as u16;
             draw_input(f, inner.x + 2, y, inner.width.saturating_sub(4), &input, true);
-            put(f, inner.x + 2, y + 2, inner.width.saturating_sub(4), &[("Asked by git / ssh — vegit doesn't store it", st(FAINT))]);
-            buttons(f, app, inner.x + 2, y + 4, "Send");
+            for (i, l) in notes.iter().enumerate() {
+                put(f, inner.x + 2, y + 2 + i as u16, inner.width.saturating_sub(4), &[(l, st(if plain { FAINT } else { YELLOW }))]);
+            }
+            buttons(f, app, inner.x + 2, y + 3 + notes.len() as u16, "Send");
         }
         Popup::IRebase(ir) => {
             let ir = ir.clone();
@@ -659,6 +718,7 @@ pub fn draw_popup(f: &mut Frame, app: &mut App, area: Rect, idx: usize, top: boo
                 let (word, ws) = match it.action {
                     RAction::Pick => ("pick  ", bold(BLUE)),
                     RAction::Reword => ("reword", bold(YELLOW)),
+                    RAction::Edit => ("edit  ", bold(YELLOW)),
                     RAction::Squash => ("squash", bold(MAGENTA)),
                     RAction::Fixup => ("fixup ", bold(MAGENTA)),
                     RAction::Drop => ("drop  ", bold(RED)),
@@ -890,4 +950,55 @@ pub fn draw_palette(f: &mut Frame, app: &mut App, area: Rect) {
         put(f, area.right() - rw - 1, y, rw, &b);
     }
     let _ = View::Log;
+}
+
+// ------------------------------------------------------------------ start screen (no repository)
+
+pub fn draw_start(f: &mut Frame, app: &mut App, body: Rect) {
+    let items = app.start_items();
+    let w = body.width.saturating_sub(4).min(84);
+    let rows = items.len() as u16 + if items.len() > 1 { 3 } else { 4 };
+    let h = (rows + 3).min(body.height);
+    let area = Rect { x: body.x + (body.width - w) / 2, y: body.y + body.height.saturating_sub(h) / 3, width: w, height: h };
+    let inner = panel_box(f, area, "Open a repository");
+    let mut y = inner.y + 1;
+    for (i, it) in items.iter().enumerate() {
+        if y >= inner.bottom() {
+            break;
+        }
+        if i == 1 {
+            put(f, inner.x + 1, y, inner.width.saturating_sub(2), &[(&"─".repeat(inner.width.saturating_sub(2) as usize), st(BORDER))]);
+            put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("Recent", bold(BRIGHT))]);
+            y += 2;
+        }
+        let row = Rect { x: inner.x + 1, y, width: inner.width.saturating_sub(2), height: 1 };
+        match it {
+            None => {
+                put(f, row.x + 2, y, row.width.saturating_sub(2), &[("+ ", st(GREEN)), ("Clone a repository…", bold(FG))]);
+            }
+            Some(p) => {
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let path = crate::ui::home_path(p);
+                put(f, row.x + 4, y, row.width.saturating_sub(4), &[(&format!("{name:<22} "), st(FG)), (&path, st(DIM))]);
+            }
+        }
+        if i == app.start_sel {
+            f.buffer_mut().set_style(row, Style::default().bg(rgb(SEL)));
+        }
+        app.hits.push((row, Hit::Start(i)));
+        y += 1;
+    }
+    if items.len() == 1 && y + 1 < inner.bottom() {
+        put(f, inner.x + 3, y + 1, inner.width.saturating_sub(4), &[("No recent repos yet — or start vegit inside one: vegit ~/path/to/repo", st(FAINT))]);
+    }
+}
+
+/// A plain rounded box with a title (not a focusable panel).
+fn panel_box(f: &mut Frame, area: Rect, title: &str) -> Rect {
+    use ratatui::widgets::{Block, BorderType, Borders, Clear};
+    f.render_widget(Clear, area);
+    let b = Block::default().borders(Borders::ALL).border_type(BorderType::Rounded).border_style(st(BORDER)).title(ratatui::text::Span::styled(format!(" {title} "), bold(BRIGHT)));
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    inner
 }

@@ -92,16 +92,19 @@ pub fn range_diff(workdir: &Path, a: &ObjectId, b: &ObjectId, ignore_ws: bool) -
 
 /// Working tree vs index (`staged == false`) or index vs HEAD (`staged == true`) for one file.
 pub fn work_diff(workdir: &Path, path: &str, orig: Option<&str>, staged: bool) -> Result<Option<FileDiff>> {
+    let paths: Vec<String> = orig.into_iter().chain([path]).map(String::from).collect();
+    Ok(work_diffs(workdir, &paths, staged)?.into_iter().find(|f| f.path == path))
+}
+
+/// `work_diff` of several files in one git call (a staged rename needs its old path listed too).
+pub fn work_diffs(workdir: &Path, paths: &[String], staged: bool) -> Result<Vec<FileDiff>> {
     let mut args: Vec<String> = ["diff", "--no-color", "--no-ext-diff", "-M"].map(String::from).to_vec();
     if staged {
         args.push("--cached".into());
     }
     args.push("--".into());
-    if let Some(o) = orig {
-        args.push(o.into());
-    }
-    args.push(path.into());
-    Ok(run(workdir, &args)?.into_iter().find(|f| f.path == path))
+    args.extend(paths.iter().cloned());
+    run(workdir, &args)
 }
 
 /// A new, untracked file shown as one big addition (git has no diff for it yet).

@@ -18,9 +18,12 @@ use crate::sys;
 pub enum After {
     Fetch,
     Pull { then_push: Option<(String, bool, bool)>, snap: Box<Snap> },
-    Push { branch: String, tags: bool, force: bool, open_pr: bool },
+    /// One push to `remote`; then the same branch goes on to the `rest` (pushing to several remotes).
+    Push { branch: String, remote: String, rest: Vec<String>, done: Vec<String>, tags: bool, force: bool, open_pr: bool },
     Simple { ok_msg: String },
     SubUpdate,
+    /// `git clone` into `dest`: open it when done.
+    Clone { dest: PathBuf },
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
     /// big repo `-S` takes many seconds and used to freeze the screen).
     Search { q: String, mode: crate::app::SearchMode },
@@ -85,6 +88,10 @@ impl App {
         self.job_seq += 1;
         let id = self.job_seq;
         self.job_after.insert(id, after);
+        self.job_args.insert(id, args.clone());
+        if self.busy.is_empty() {
+            self.busy_since = Some(std::time::Instant::now());
+        }
         self.busy.push(busy.to_string());
         git::spawn(&self.data.workdir, args, id, self.job_tx.clone());
     }
@@ -94,15 +101,32 @@ impl App {
         if !self.busy.is_empty() {
             self.busy.remove(0);
         }
+        self.busy_since = (!self.busy.is_empty()).then(std::time::Instant::now);
+        let args = self.job_args.remove(&done.id);
         let Some(after) = self.job_after.remove(&done.id) else { return };
         let out = done.out;
+        // the remote was just switched to SSH to sign in: run the command again
+        if !out.ok
+            && self.auth_retry
+            && let Some(mut a) = args
+        {
+            self.auth_retry = false;
+            // a clone switched to its SSH address: the URL argument changes
+            if let (After::Clone { .. }, Some(u)) = (&after, self.clone_url_swap.take())
+                && let Some(i) = a.iter().position(|x| Some(x) == self.cloning.as_ref())
+            {
+                a[i] = u.clone();
+                self.cloning = Some(u);
+            }
+            return self.spawn_job(a, "trying again over SSH…", after);
+        }
         match after {
             After::Fetch => {
                 if out.ok {
                     let news = out.stderr.lines().filter(|l| l.contains("->")).count();
                     self.toast(if news == 0 { "Fetched — nothing new".to_string() } else { format!("Fetched — {news} ref(s) updated") });
                 } else {
-                    self.toast(format!("Fetch failed: {}", out.error_line()));
+                    self.toast(fail("Fetch failed", &out));
                 }
                 self.reload();
             }
@@ -119,38 +143,70 @@ impl App {
                     self.toast("Pull stopped on conflicts — resolve them, then continue");
                     self.goto_conflicts();
                 } else {
-                    self.toast(format!("Pull failed: {}", out.error_line()));
+                    self.toast(fail("Pull failed", &out));
                 }
             }
-            After::Push { branch, tags, force, open_pr } => {
+            After::Push { branch, remote, rest, mut done, tags, force, open_pr } => {
                 let text = out.text();
+                let several = !rest.is_empty() || !done.is_empty();
+                // already there before? (said only for a single push)
+                let same = text.contains("Everything up-to-date");
                 if out.ok {
-                    self.toast(if text.contains("Everything up-to-date") { "Everything up-to-date".to_string() } else { format!("Pushed {branch}") });
+                    done.push(remote.clone());
+                    if !rest.is_empty() {
+                        return self.push_job(&branch, rest, done, force, tags, open_pr, false);
+                    }
+                    let tracked = self.data.upstreams.get(&branch).is_some_and(|u| u.remote == remote);
+                    self.toast(if several {
+                        format!("Pushed {branch} → {}", done.join(", "))
+                    } else if same {
+                        format!("Everything up-to-date{}", if tracked || self.remotes.len() < 2 { String::new() } else { format!(" on {remote}") })
+                    } else if tracked || self.remotes.len() < 2 {
+                        format!("Pushed {branch}")
+                    } else {
+                        format!("Pushed {branch} → {remote}")
+                    });
                     self.reload();
                     if open_pr {
                         self.open_pr(Some(branch));
                     }
-                } else if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
-                    let items = vec![
-                        item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }),
-                        item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }),
-                        danger("f", "Force with lease (overwrite origin — only after a rebase)", Act::Push { branch: Some(branch.clone()), force: true, tags }),
-                        SEP,
-                        item("Esc", "Cancel", Act::None),
-                    ];
-                    let _ = force;
-                    self.popups.push(Popup::Menu(Menu::new("Push rejected — origin has commits you don't have", items)));
+                    return;
+                }
+                let before = if done.is_empty() { String::new() } else { format!(" (pushed to {} already)", done.join(", ")) };
+                if text.contains("[rejected]") || text.contains("non-fast-forward") || text.contains("fetch first") {
+                    // pulling only makes sense from the remote the branch tracks
+                    let tracked = self.data.upstreams.get(&branch).is_none_or(|u| u.remote == remote);
+                    let mut items = Vec::new();
+                    if tracked {
+                        items.push(item("p", "Pull (merge), then push", Act::PullThenPush { rebase: false, branch: branch.clone(), tags }));
+                        items.push(item("r", "Pull --rebase, then push", Act::PullThenPush { rebase: true, branch: branch.clone(), tags }));
+                    }
+                    items.push(danger("f", format!("Force with lease (overwrite {remote} — only after a rebase)"), Act::PushTo { branch: branch.clone(), remotes: vec![remote.clone()], force: true }));
+                    items.push(SEP);
+                    items.push(item("Esc", "Cancel", Act::None));
+                    self.reload();
+                    self.popups.push(Popup::Menu(Menu::new(format!("Push rejected — {remote} has commits you don't have{before}"), items)));
                 } else {
-                    self.toast(format!("Push failed: {}", out.error_line()));
+                    self.toast(format!("{}{before}", fail(&format!("Push to {remote} failed"), &out)));
+                    self.reload();
                 }
             }
             After::Simple { ok_msg } => {
                 if out.ok {
                     self.toast(ok_msg);
                 } else {
-                    self.toast(out.error_line());
+                    self.toast(crate::auth::explain(&out.text()).unwrap_or_else(|| out.error_line()));
                 }
                 self.reload();
+            }
+            After::Clone { dest } => {
+                self.cloning = None;
+                if out.ok {
+                    self.switch_repo(dest.clone());
+                    self.toast(format!("Cloned into {}", crate::ui::home_path(&dest)));
+                } else {
+                    self.toast(fail("Clone failed", &out));
+                }
             }
             After::SubUpdate => {
                 self.toast(if out.ok { "Submodules updated".to_string() } else { out.error_line() });
@@ -264,12 +320,14 @@ impl App {
                 _ => {}
             }
         }
-        // 4. staged changes that went into a rewritten commit
+        // 4. staged changes that went into a rewritten commit (`--mixed` left the files as they
+        // are, so only the index gets them back)
         if let Some(p) = &target.restage {
-            let mut c = git::command(&self.data.workdir, &["apply", "--index", "--binary", "--whitespace=nowarn", "-"]);
+            let to = if mode == "--mixed" { "--cached" } else { "--index" };
+            let mut c = git::command(&self.data.workdir, &["apply", to, "--binary", "--whitespace=nowarn", "-"]);
             c.env("GIT_OPTIONAL_LOCKS", "0");
             let out = git::run_with(c, Some(p));
-            self.log_cmd("git apply --index (restore staged changes)", &out);
+            self.log_cmd(&format!("git apply {to} (restore staged changes)"), &out);
         }
         // 5. branches created since
         for b in cur.branches.keys() {
@@ -621,6 +679,243 @@ impl App {
         }
     }
 
+    /// Split a commit: a rebase stops on it and its changes come back unstaged in Changes (new
+    /// files too, as intent-to-add). Each part is committed as usual; Continue commits what is
+    /// left with the original message and replays the newer commits on top.
+    pub fn do_split(&mut self, id: ObjectId) {
+        if self.is_merge(&id) {
+            return self.toast("Can't split a merge commit");
+        }
+        let Some(parent) = self.parent_of(&id) else { return self.toast("Can't split the very first commit of the repo") };
+        self.rewrite_one(id, "Split commit", |plan, i| {
+            plan[i].0 = RAction::Edit;
+            true
+        }, vec![], Some(parent));
+        // stopped on the commit (with no change: the same id)?
+        let w = self.data.workdir.clone();
+        let ids = id.to_string();
+        let at = git::ok(&w, &["rev-parse", "HEAD"]).is_ok_and(|s| s.trim() == ids);
+        if self.status.op.is_none() || !at {
+            return;
+        }
+        if self.git_logged(&["reset", "-q", "HEAD~"]).is_none() {
+            return;
+        }
+        // files the commit added: tracked again (intent-to-add) so they show as new and get committed
+        let added = git::ok(&w, &["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--diff-filter=A", &ids]).unwrap_or_default();
+        if !added.trim_matches('\0').is_empty() {
+            let mut c = git::command(&w, &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            let out = git::run_with(c, Some(&added));
+            self.log_cmd("git add -N (files the commit added)", &out);
+        }
+        let _ = std::fs::write(self.data.git_dir.join("vegit-split"), &ids);
+        self.splitting = Some(id);
+        self.draft_msg = (String::new(), String::new());
+        self.reload();
+        self.view = View::Changes;
+        self.last_side = Side::Unstaged;
+        self.focus = Focus::Unstaged;
+        self.toast(format!("Splitting {}: stage a part and commit it, as many times as needed — Continue commits the rest with the original message", Self::short(&id)));
+    }
+
+    /// Continue a split: what is left goes into one last commit with the original message,
+    /// author and date. False when that commit failed.
+    fn finish_split(&mut self, id: ObjectId) -> bool {
+        if self.status.entries.iter().all(|e| e.untracked) {
+            return true;
+        }
+        if self.git_logged(&["add", "-u"]).is_none() {
+            return false;
+        }
+        self.git_logged(&["commit", "-C", &id.to_string()]).is_some()
+    }
+
+    /// Absorb: each staged change goes into the commit of this branch that wrote the lines it
+    /// touches (blame), as fixup commits replayed right after their targets. Changes that don't
+    /// clearly belong to one commit stay staged. One undo step puts everything back.
+    pub fn do_absorb(&mut self) {
+        use crate::absorb;
+        if self.status.staged().next().is_none() {
+            return self.toast("Stage the fixes first — absorb moves staged changes into the commits that wrote those lines");
+        }
+        if self.status.op.is_some() {
+            return self.toast("A merge / rebase is in progress — finish or abort it first");
+        }
+        let (Some(branch), Some(head0)) = (self.data.head_branch.clone(), self.data.head_id) else {
+            return self.toast("Check out a branch first (HEAD is detached)");
+        };
+        let w = self.data.workdir.clone();
+        // the branch's own commits, newest first: not on another local branch, a tag or a remote
+        // (its own upstream excepted: those can be pushed again with force-with-lease); stop at a merge
+        let excl_cur = format!("--exclude={branch}");
+        let excl_up = self.data.upstreams.get(&branch).map(|u| format!("--exclude={}", u.short));
+        let mut args = vec!["rev-list", "--parents", "--max-count=50", "HEAD", "--not", &excl_cur, "--branches"];
+        if let Some(e) = &excl_up {
+            args.push(e);
+        }
+        args.extend(["--remotes", "--tags"]);
+        let mut own: Vec<ObjectId> = Vec::new();
+        let mut oldest_parent: Option<String> = None;
+        for l in git::ok(&w, &args).unwrap_or_default().lines() {
+            let ids: Vec<&str> = l.split_whitespace().collect();
+            if ids.len() > 2 {
+                break;
+            }
+            let Some(id) = ids.first().and_then(|s| ObjectId::from_hex(s.as_bytes()).ok()) else { break };
+            own.push(id);
+            oldest_parent = ids.get(1).map(|s| s.to_string());
+        }
+        if own.is_empty() {
+            return self.toast("No commits of this branch to absorb into (its commits are all on another branch or a remote)");
+        }
+        let rank: HashMap<String, usize> = own.iter().enumerate().map(|(i, id)| (id.to_string(), i)).collect();
+
+        let diff = git::ok(&w, &["diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/"]).unwrap_or_default();
+        let (files, mut left) = absorb::parse_diff(&diff);
+        // blame every file at once (one git process each, in parallel), only back to the branch's start
+        let range = match &oldest_parent {
+            Some(p) => format!("{p}..HEAD"),
+            None => "HEAD".into(),
+        };
+        let blames: Vec<Vec<String>> = std::thread::scope(|s| {
+            let hs: Vec<_> = files
+                .iter()
+                .map(|f| {
+                    let (w, range, path) = (&w, &range, &f.path);
+                    s.spawn(move || git::ok(w, &["blame", "--porcelain", range, "--", path]).map(|o| absorb::parse_blame(&o)).unwrap_or_default())
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        });
+        // target rank → (file, hunk) pairs
+        let mut groups: std::collections::BTreeMap<usize, Vec<(usize, usize)>> = Default::default();
+        for (fi, f) in files.iter().enumerate() {
+            for (hi, h) in f.hunks.iter().enumerate() {
+                match absorb::owner(h, &blames[fi], &rank) {
+                    Some(r) => groups.entry(r).or_default().push((fi, hi)),
+                    None => left += 1,
+                }
+            }
+        }
+        if groups.is_empty() {
+            return self.toast("Nothing absorbed: no staged change clearly belongs to one commit of this branch (new lines, or lines from several commits)");
+        }
+
+        // build one fixup commit per target on top of HEAD, in a temporary index: nothing in the
+        // repo changes if a step fails
+        let tmp_index = self.data.git_dir.join("vegit-absorb-index");
+        let tmp = |args: &[&str], input: Option<&str>| {
+            let mut c = git::command(&w, args);
+            c.env("GIT_INDEX_FILE", &tmp_index);
+            git::run_with(c, input)
+        };
+        let mut cur = head0;
+        let mut applied: HashMap<usize, Vec<(usize, isize)>> = HashMap::new();
+        let mut fixups: Vec<(ObjectId, ObjectId)> = Vec::new(); // (fixup, target)
+        let mut failed: Option<String> = None;
+        for (&r, hunks) in groups.iter().rev() {
+            let target = own[r];
+            let mut patch = String::new();
+            let mut by_file: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+            for &(fi, hi) in hunks {
+                by_file.entry(fi).or_default().push(hi);
+            }
+            for (fi, his) in &by_file {
+                patch.push_str(&absorb::file_patch(&files[*fi], his, applied.get(fi).map(Vec::as_slice).unwrap_or(&[])));
+            }
+            let cs = cur.to_string();
+            let out = tmp(&["read-tree", &cs], None);
+            let out = if out.ok { tmp(&["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"], Some(&patch)) } else { out };
+            let tree = if out.ok { tmp(&["write-tree"], None) } else { out };
+            if !tree.ok {
+                failed = Some(tree.error_line());
+                break;
+            }
+            let subject = self.commit_of(&target).map(|c| c.summary).or_else(|| git::ok(&w, &["log", "-1", "--format=%s", &target.to_string()]).ok().map(|s| s.trim().to_string())).unwrap_or_default();
+            let msg = format!("fixup! {subject}");
+            let made = git::ok(&w, &["commit-tree", tree.stdout.trim(), "-p", &cs, "-m", &msg]);
+            let Some(id) = made.ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok()) else {
+                failed = Some("couldn't create the fixup commit".into());
+                break;
+            };
+            fixups.push((id, target));
+            cur = id;
+            for (fi, his) in by_file {
+                let a = applied.entry(fi).or_default();
+                a.extend(his.iter().map(|&hi| (hi, files[fi].hunks[hi].new_len as isize - files[fi].hunks[hi].old_len as isize)));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_index);
+        if let Some(e) = failed {
+            return self.toast(format!("Absorb failed, nothing changed: {e}"));
+        }
+        let oldest_target = own[*groups.keys().next_back().unwrap_or(&0)];
+        let base = self.parent_of(&oldest_target);
+        let pushed = self.data.upstreams.get(&branch).is_some_and(|u| git::run(&w, &["merge-base", "--is-ancestor", &oldest_target.to_string(), &u.short]).ok);
+        if let Some(why) = self.rewrite_blocker(base, None) {
+            return self.toast(why);
+        }
+        // what stays staged afterwards (HEAD with the fixups → the index as it is now)
+        let cs = cur.to_string();
+        let index_tree = git::ok(&w, &["write-tree"]).unwrap_or_default();
+        let rest = git::run(&w, &["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", &cs, index_tree.trim()]).stdout;
+        let mut before = self.snap("absorb");
+        // undo: HEAD back with --mixed (files untouched), then the staged changes on the index again
+        before.restage = Some(git::run(&w, &["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv"]).stdout);
+        before.mode = "--mixed";
+        let h0 = head0.to_string();
+        if self.git_logged(&["update-ref", "-m", "vegit: absorb", "HEAD", &cs, &h0]).is_none() {
+            return;
+        }
+        // replay: each fixup right after the commit it fixes
+        let mut plan: Vec<(RAction, ObjectId)> = Vec::new();
+        for c in self.chain(base) {
+            if fixups.iter().any(|(f, _)| *f == c) {
+                continue;
+            }
+            plan.push((RAction::Pick, c));
+            plan.extend(fixups.iter().filter(|(_, t)| *t == c).map(|(f, _)| (RAction::Fixup, *f)));
+        }
+        let n = self.undo.len();
+        self.rewrite("Absorbed", base, plan, vec![], false);
+        self.undo.truncate(n);
+        self.undo.push(before);
+        self.redo.clear();
+        if self.status.op.is_some() {
+            return self.toast("Stopped on a conflict — resolve and continue, or abort to put everything back");
+        }
+        if git::ok(&w, &["rev-parse", "HEAD"]).is_ok_and(|s| s.trim() == cs) {
+            // the rebase didn't run: take the fixup commits away again
+            self.do_undo();
+            return;
+        }
+        // the rebase's autostash gave the staged changes back unstaged: stage the rest again
+        let same = git::ok(&w, &["rev-parse", "HEAD^{tree}", &format!("{cs}^{{tree}}")]).is_ok_and(|s| {
+            let v: Vec<&str> = s.lines().collect();
+            v.len() == 2 && v[0] == v[1]
+        });
+        if !rest.trim().is_empty() && same {
+            self.git_logged(&["reset", "-q"]);
+            let mut c = git::command(&w, &["apply", "--cached", "--binary", "--whitespace=nowarn", "-"]);
+            c.env("GIT_OPTIONAL_LOCKS", "0");
+            let out = git::run_with(c, Some(&rest));
+            self.log_cmd("git apply --cached (stage the changes absorb left)", &out);
+        }
+        self.reload();
+        let moved = groups.values().map(Vec::len).sum::<usize>();
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut msg = format!("Absorbed {moved} change{} into {} commit{}", s(moved), groups.len(), s(groups.len()));
+        if left > 0 {
+            msg.push_str(&format!(" · {left} left staged (no single commit owns those lines)"));
+        }
+        if pushed {
+            msg.push_str(" · rewrote pushed commits: push with force-with-lease");
+        }
+        self.toast(msg);
+        self.select_head();
+    }
+
     /// Why history from `base` to HEAD can't be rewritten (or None).
     fn rewrite_blocker(&self, base: Option<ObjectId>, target: Option<ObjectId>) -> Option<String> {
         if self.status.op.is_some() {
@@ -706,25 +1001,117 @@ impl App {
         self.spawn_job(vec!["pull".into(), mode.into(), "--autostash".into()], "pulling…", After::Pull { then_push, snap: Box::new(snap) });
     }
 
+    /// `P`: the branch goes to the default remote (`default_remote`). Several remotes and no
+    /// way to tell which one: ask once and remember it (`remote.pushDefault`).
     pub fn push_branch(&mut self, branch: &str, force: bool, tags: bool, open_pr: bool) {
-        let remote = self.remote_for(branch);
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
+        }
+        let Some(remote) = self.default_remote() else {
+            let items = self.remotes.iter().take(9).enumerate().map(|(i, (n, u))| item(&(i + 1).to_string(), format!("{n}   {u}"), Act::SetPushDefault(n.clone(), Some(branch.to_string())))).collect();
+            return self.popups.push(Popup::Menu(Menu::new("Push to which remote by default?", items)));
+        };
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, vec![remote], vec![], force, tags, open_pr, first_push);
+    }
+
+    /// The remote `P` pushes to: `remote.pushDefault` (set from the sidebar), else the only
+    /// remote, else origin. None: several remotes and none of those.
+    pub fn default_remote(&self) -> Option<String> {
+        let has = |n: &str| self.remotes.iter().any(|(r, _)| r == n);
+        if let Some(d) = &self.data.push_default
+            && has(d)
+        {
+            return Some(d.clone());
+        }
+        if self.remotes.len() == 1 {
+            return self.remotes.first().map(|(n, _)| n.clone());
+        }
+        has("origin").then(|| "origin".to_string())
+    }
+
+    /// Make `remote` the one `P` pushes to (git's own `remote.pushDefault`, so a plain
+    /// `git push` agrees), then push `then_push` there.
+    pub fn set_push_default(&mut self, remote: &str, then_push: Option<String>) {
+        if self.git_logged(&["config", "remote.pushDefault", remote]).is_none() {
+            return;
+        }
+        self.data.push_default = Some(remote.to_string());
+        self.rebuild_side();
+        self.toast(format!("P now pushes to {remote}"));
+        if let Some(b) = then_push {
+            self.push_branch(&b, false, false, false);
+        }
+    }
+
+    /// Push `branch` to the first of `remotes`; the job goes on with the rest when it succeeds.
+    /// `set_up`: the first one becomes the branch's upstream (`-u`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_job(&mut self, branch: &str, mut remotes: Vec<String>, done: Vec<String>, force: bool, tags: bool, open_pr: bool, set_up: bool) {
+        if remotes.is_empty() {
+            return;
+        }
+        let remote = remotes.remove(0);
         let mut args: Vec<String> = vec!["push".into()];
         if force {
             args.push("--force-with-lease".into());
         }
-        if !self.has_upstream(branch) {
+        if set_up {
             args.push("-u".into());
         }
         if tags {
             args.push("--tags".into());
         }
-        args.push(remote);
-        // push to the configured upstream branch (it may have another name)
+        args.push(remote.clone());
+        // to the tracked remote: the configured upstream branch (it may have another name)
         match self.data.upstreams.get(branch) {
-            Some(u) if !u.merge.is_empty() => args.push(format!("refs/heads/{branch}:{}", u.merge)),
+            Some(u) if !u.merge.is_empty() && u.remote == remote && !set_up => args.push(format!("refs/heads/{branch}:{}", u.merge)),
             _ => args.push(branch.into()),
         }
-        self.spawn_job(args, &format!("pushing {branch}…"), After::Push { branch: branch.into(), tags, force, open_pr });
+        let several = !remotes.is_empty() || !done.is_empty() || self.remotes.len() > 1;
+        let busy = if several { format!("pushing {branch} → {remote}…") } else { format!("pushing {branch}…") };
+        self.spawn_job(args, &busy, After::Push { branch: branch.into(), remote, rest: remotes, done, tags, force, open_pr });
+    }
+
+    /// "Push to…": tick any of the remotes (the default one is ticked), push once. Doesn't
+    /// change the default.
+    pub fn push_to_form(&mut self, branch: Option<String>) {
+        const KEYS: [&str; 12] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11"];
+        let Some(branch) = branch.or_else(|| self.data.head_branch.clone()) else { return self.toast("Detached HEAD — check out a branch first") };
+        if self.remotes.is_empty() {
+            return self.toast("No remote yet — add one: Remotes in the sidebar → n");
+        }
+        let def = self.default_remote();
+        let remotes: Vec<(String, String)> = self.remotes.iter().take(KEYS.len()).cloned().collect();
+        let mut fields: Vec<Field> = remotes
+            .iter()
+            .zip(KEYS)
+            .map(|((n, u), k)| {
+                let is_def = def.as_deref() == Some(n.as_str());
+                check(k, n, is_def, &if is_def { format!("default · {u}") } else { u.clone() })
+            })
+            .collect();
+        fields.push(check("f", "Force with lease", false, "overwrite, only after rewriting pushed commits"));
+        let mut f = Form::new(format!("Push '{branch}' to"), fields, "Push", FormKind::PushTo { branch, remotes: remotes.into_iter().map(|(n, _)| n).collect() });
+        f.desc = vec!["Once — P keeps pushing to the default remote".into()];
+        f.width = 74;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The remotes ticked in "Push to…" (the default one first: a first push tracks it).
+    pub fn push_to_submit(&mut self, branch: &str, picked: Vec<String>, force: bool) {
+        if picked.is_empty() {
+            return self.toast("Tick at least one remote");
+        }
+        let mut picked = picked;
+        if let Some(d) = self.default_remote()
+            && let Some(i) = picked.iter().position(|n| *n == d)
+        {
+            let n = picked.remove(i);
+            picked.insert(0, n);
+        }
+        let first_push = !self.has_upstream(branch);
+        self.push_job(branch, picked, vec![], force, false, false, first_push);
     }
 
     pub fn open_pr(&mut self, branch: Option<String>) {
@@ -764,6 +1151,395 @@ impl App {
         }
     }
 
+    // ---------------------------------------------------------------- clone / start screen
+
+    /// Rows of the start screen: "Clone a repository…", then the recent repos.
+    pub fn start_items(&self) -> Vec<Option<PathBuf>> {
+        let mut v = vec![None];
+        v.extend(sys::recent_repos().into_iter().take(15).map(Some));
+        v
+    }
+
+    pub fn key_start(&mut self, k: ratatui::crossterm::event::KeyEvent) {
+        use ratatui::crossterm::event::KeyCode;
+        let n = self.start_items().len();
+        match k.code {
+            KeyCode::Up => self.start_sel = self.start_sel.saturating_sub(1),
+            KeyCode::Down => self.start_sel = (self.start_sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Home => self.start_sel = 0,
+            KeyCode::End => self.start_sel = n.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char(' ') => self.start_open(),
+            KeyCode::Char('c' | 'n') => self.clone_form(""),
+            KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('?') => self.exec(Act::Help),
+            KeyCode::Char('x') => {
+                let mut items = Vec::new();
+                if let Some(Some(p)) = self.start_items().get(self.start_sel) {
+                    items.push(item("Enter", format!("Open {}", crate::ui::home_path(p)), Act::Key(KeyCode::Enter)));
+                }
+                items.extend([item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
+                self.popups.push(Popup::Menu(Menu::new("vegit", items)));
+            }
+            _ => {}
+        }
+    }
+
+    /// Enter on a start-screen row: clone, or open that repo.
+    pub fn start_open(&mut self) {
+        match self.start_items().get(self.start_sel).cloned() {
+            Some(None) => self.clone_form(""),
+            Some(Some(p)) => self.switch_repo(p),
+            None => {}
+        }
+    }
+
+    /// Where a clone goes by default: next to the open repo, or into the folder vegit started in.
+    fn clone_parent(&self) -> PathBuf {
+        let w = &self.data.workdir;
+        if self.start { w.clone() } else { w.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| w.clone()) }
+    }
+
+    pub fn clone_form(&mut self, url: &str) {
+        let parent = crate::ui::home_path(&self.clone_parent());
+        let mut f = Form::new(
+            "Clone a repository",
+            vec![
+                text("u", "URL", url, "https://github.com/owner/repo.git  ·  git@github.com:owner/repo.git"),
+                text("p", "Into folder", &parent, ""),
+                text("n", "Folder name (optional)", "", "taken from the URL"),
+            ],
+            "Clone",
+            FormKind::Clone,
+        );
+        f.desc = vec!["The repo goes into <folder>/<name>, then vegit opens it".into()];
+        f.width = 80;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The clone form was sent: check it, then clone (Err: the message, the form stays).
+    pub fn clone_submit(&mut self, url: &str, parent: &str, name: &str) -> Result<(), String> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err("Paste the repository URL".into());
+        }
+        let name = match name.trim() {
+            "" => crate::clone::repo_name(url).ok_or("Can't tell a folder name from this URL — type one")?,
+            n => n.to_string(),
+        };
+        let parent = crate::clone::expand_home(if parent.trim().is_empty() { "." } else { parent });
+        if !parent.is_dir() {
+            return Err(format!("No such folder: {}", parent.display()));
+        }
+        let dest = parent.join(&name);
+        if !crate::clone::free(&dest) {
+            return Err(format!("'{name}' already exists in that folder — type another folder name"));
+        }
+        self.start_clone(url, dest);
+        Ok(())
+    }
+
+    /// `git clone` in the background; the repo opens when it is done.
+    pub fn start_clone(&mut self, url: &str, dest: PathBuf) {
+        let name = dest.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        self.cloning = Some(url.to_string());
+        self.clone_url_swap = None;
+        self.spawn_job(vec!["clone".into(), url.into(), dest.display().to_string()], &format!("cloning {name}…"), After::Clone { dest });
+    }
+
+    // ---------------------------------------------------------------- signing in (HTTPS)
+
+    /// git (or ssh) asks something through askpass. A "Username for 'https://host'" prompt first
+    /// offers ways to sign in; the password prompt after "use your gh sign-in" is answered here.
+    pub fn on_ask(&mut self, a: crate::askpass::Ask) {
+        use crate::auth;
+        let p = auth::parse_prompt(&a.prompt);
+        if let Some(p) = &p
+            && p.password
+            && let Some((host, token)) = self.gh_secret.take()
+            && host == p.host
+        {
+            let _ = a.reply.send(Some(token));
+            return;
+        }
+        let lower = a.prompt.to_lowercase();
+        let mut input = TextInput::new("");
+        input.masked = lower.contains("pass") || lower.contains("token") || lower.contains("pin");
+        let mut note = String::new();
+        let mut choices = Vec::new();
+        if let Some(p) = &p {
+            if p.password {
+                if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+                    note = format!("Paste a token here — {} doesn't take your account password", p.host);
+                }
+            } else {
+                choices = self.sign_in_choices(p);
+            }
+        }
+        self.popups.push(Popup::Ask(AskPass { prompt: a.prompt, input, reply: a.reply, choices, sel: 0, note }));
+    }
+
+    fn sign_in_choices(&self, p: &crate::auth::Prompt) -> Vec<SignIn> {
+        use crate::auth;
+        let mine: Vec<(String, String)> = self.remotes.iter().filter(|(_, u)| auth::https_host(u).as_deref() == Some(p.host.as_str())).cloned().collect();
+        let mut v = Vec::new();
+        let gh = if p.host == "github.com" { gh_login() } else { None };
+        if let Some((login, token)) = &gh {
+            v.push(SignIn::Gh { login: login.clone(), token: token.clone() });
+        }
+        for (n, u) in mine.iter().take(3) {
+            if let Some(url) = auth::ssh_url(u) {
+                v.push(SignIn::Ssh { remote: Some(n.clone()), url });
+            }
+        }
+        let cloning = self.cloning.clone().filter(|u| auth::https_host(u).as_deref() == Some(p.host.as_str()));
+        if let Some(url) = cloning.as_deref().and_then(auth::ssh_url) {
+            v.push(SignIn::Ssh { remote: None, url });
+        }
+        let kind = mine.first().and_then(|(_, u)| forge::detect(u)).map(|f| f.kind);
+        let page = auth::token_page(&p.host, &p.base, kind);
+        if page.is_none() && v.is_empty() {
+            return v; // nothing to offer: just the user name box
+        }
+        let user = gh.map(|(l, _)| l).or_else(|| mine.first().map(|(_, u)| u.clone()).or(cloning).and_then(|u| auth::owner(&u))).unwrap_or_default();
+        // the big hosts only take tokens; a self-hosted server may take the account password
+        let what = if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") { "token" } else { "token or password" };
+        v.push(SignIn::Token { page: None, user: user.clone(), what });
+        if page.is_some() {
+            v.push(SignIn::Token { page, user, what });
+        }
+        v
+    }
+
+    /// One of the ways to sign in was picked in the askpass popup.
+    pub fn sign_in(&mut self, mut a: AskPass, i: usize) {
+        let Some(c) = a.choices.get(i).cloned() else { return };
+        let host = crate::auth::parse_prompt(&a.prompt).map(|p| p.host).unwrap_or_default();
+        match c {
+            SignIn::Gh { login, token } => {
+                self.gh_secret = Some((host, token));
+                let _ = a.reply.send(Some(login));
+            }
+            SignIn::Ssh { remote: None, url } => {
+                // the clone stops (no user name) and runs again with the SSH address
+                let _ = a.reply.send(None);
+                self.auth_retry = true;
+                self.clone_url_swap = Some(url.clone());
+                self.toast(format!("Cloning with {url} instead"));
+            }
+            SignIn::Ssh { remote: Some(remote), url } => {
+                // git stops (no user name); the command runs again with the SSH address
+                let _ = a.reply.send(None);
+                if self.git_logged(&["remote", "set-url", &remote, &url]).is_some() {
+                    self.auth_retry = true;
+                    self.remotes_changed(None);
+                    self.toast(format!("'{remote}' now uses SSH ({url}) — trying again"));
+                }
+            }
+            SignIn::Token { page, user, what } => {
+                a.note = match page {
+                    Some(p) => {
+                        self.open_url(&p);
+                        "Make the token in the browser, Send your user name here, then paste the token as the password".into()
+                    }
+                    None => format!("Send your user name, then paste the {what} as the password"),
+                };
+                a.choices.clear();
+                a.input = TextInput::new(&user);
+                self.popups.push(Popup::Ask(a));
+            }
+        }
+    }
+
+    /// Forget the user name / password / token git's credential helper keeps for a remote's
+    /// host (Keychain, Git Credential Manager…): git asks again next time.
+    pub fn sign_out(&mut self, remote: &str) {
+        let url = self.remote_url(remote).unwrap_or_default();
+        if crate::auth::https_host(&url).is_none() {
+            return self.toast(format!("'{remote}' doesn't use https:// — nothing saved to forget (SSH signs in with your key)"));
+        }
+        let Some(after) = url.split_once("://") else { return };
+        let hostport = after.1.split('/').next().unwrap_or("");
+        let hostport = hostport.rsplit_once('@').map(|(_, h)| h).unwrap_or(hostport);
+        let input = format!("protocol={}\nhost={hostport}\n\n", after.0);
+        let mut c = git::command(&self.data.workdir, &["credential", "reject"]);
+        c.env("GIT_TERMINAL_PROMPT", "0");
+        let out = git::run_with(c, Some(&input));
+        self.log_cmd(&format!("git credential reject (host={hostport})"), &out);
+        self.toast(if out.ok { format!("Signed out of {hostport} — git asks how to sign in next time") } else { out.error_line() });
+    }
+
+    // ---------------------------------------------------------------- remotes
+
+    /// Fetch URL of a configured remote.
+    pub fn remote_url(&self, name: &str) -> Option<String> {
+        self.remotes.iter().find(|(n, _)| n == name).map(|(_, u)| u.clone())
+    }
+
+    /// The web page for a remote / branch / tag, or why there is none.
+    pub fn web_url(&self, w: &Web) -> Result<(String, &'static str), String> {
+        let forge_of = |remote: &str| -> Result<forge::Forge, String> {
+            let url = self.remote_url(remote).ok_or_else(|| format!("No remote named '{remote}'"))?;
+            forge::detect(&url).ok_or_else(|| format!("'{remote}' is not on GitHub / GitLab / Gitea / Bitbucket"))
+        };
+        // `origin/feature/x` → ("origin", "feature/x"); the longest remote name wins
+        let split_remote = |n: &str| -> Option<(String, String)> {
+            self.remotes.iter().filter_map(|(r, _)| n.strip_prefix(&format!("{r}/")).map(|b| (r.clone(), b.to_string()))).min_by_key(|(_, b)| b.len())
+        };
+        let (f, url) = match w {
+            Web::Remote(r) => {
+                let f = forge_of(r)?;
+                let u = f.base.clone();
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Remote) => {
+                let (r, b) = split_remote(n).ok_or_else(|| format!("No remote for {n}"))?;
+                let f = forge_of(&r)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Local) => {
+                let up = self.data.upstreams.get(n).ok_or_else(|| format!("'{n}' isn't on a remote yet — push it first"))?;
+                let b = up.merge.strip_prefix("refs/heads/").unwrap_or(&up.merge).to_string();
+                let f = forge_of(&up.remote)?;
+                let u = f.branch_url(&b);
+                (f, u)
+            }
+            Web::Ref(n, RefKind::Tag) => {
+                let f = self.forge.clone().ok_or_else(|| "No GitHub / GitLab / Gitea / Bitbucket remote".to_string())?;
+                let u = f.tag_url(n);
+                (f, u)
+            }
+        };
+        Ok((url, f.name()))
+    }
+
+    pub fn open_web(&mut self, w: &Web) {
+        match self.web_url(w) {
+            Ok((url, _)) => self.open_url(&url),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Re-read refs + remotes after a remote changed, keep the cursor on `select` (a sidebar key).
+    fn remotes_changed(&mut self, select: Option<String>) {
+        self.reload();
+        self.forge = self.remotes.first().and_then(|(_, u)| forge::detect(u));
+        if let Some(k) = select
+            && let Some(i) = self.side.iter().position(|s| s.key() == k)
+        {
+            self.side_sel = i;
+        }
+    }
+
+    pub fn remote_form(&mut self, edit: Option<String>) {
+        let f = match edit {
+            None => {
+                let name = if self.remotes.iter().any(|(n, _)| n == "origin") { "upstream" } else { "origin" };
+                let mut f = Form::new(
+                    "Add remote",
+                    vec![text("n", "Name", name, "origin"), text("u", "URL", "", "git@github.com:owner/repo.git"), check("f", "Fetch it now", true, "git fetch")],
+                    "Add",
+                    FormKind::RemoteAdd,
+                );
+                f.desc = vec!["Another copy of the repo (GitHub, GitLab, a fork…) to fetch / push.".into()];
+                // the name is filled in: start in the URL field
+                f.fi = 1;
+                f
+            }
+            Some(n) => {
+                let url = self.remote_url(&n).unwrap_or_default();
+                Form::new(
+                    format!("Edit remote {n}"),
+                    vec![text("n", "Name", &n, ""), text("u", "URL", &url, ""), note("Local branches keep tracking it after a rename.")],
+                    "Save",
+                    FormKind::RemoteEdit { old: n },
+                )
+            }
+        };
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// Submit of the add / edit remote form. `Err` = show the form again with this message.
+    pub fn remote_submit(&mut self, kind: &FormKind, name: &str, url: &str, fetch: bool) -> Result<(), (String, Option<FormKind>)> {
+        let (n, u) = (name.trim(), url.trim());
+        if n.is_empty() {
+            return Err(("Enter a name".into(), None));
+        }
+        if u.is_empty() {
+            return Err(("Enter the URL".into(), None));
+        }
+        match kind {
+            FormKind::RemoteAdd => {
+                let out = self.git_out(&["remote", "add", n, u]);
+                if !out.ok {
+                    return Err((out.error_line(), None));
+                }
+                // folded like every remote at start (Fork); its branch count shows on the row
+                self.collapsed.insert(format!("remote:{n}"));
+                self.remotes_changed(Some(format!("remote:{n}")));
+                if fetch {
+                    self.spawn_job(vec!["fetch".into(), "--prune".into(), n.into()], &format!("fetching {n}…"), After::Fetch);
+                } else {
+                    self.toast(format!("Added remote {n}"));
+                }
+            }
+            FormKind::RemoteEdit { old } => {
+                let old_url = self.remote_url(old).unwrap_or_default();
+                if n == old && u == old_url {
+                    self.toast("Nothing changed");
+                    return Ok(());
+                }
+                if n != old {
+                    let out = self.git_out(&["remote", "rename", old, n]);
+                    if !out.ok {
+                        return Err((out.error_line(), None));
+                    }
+                    if self.collapsed.remove(&format!("remote:{old}")) {
+                        self.collapsed.insert(format!("remote:{n}"));
+                    }
+                }
+                if u != old_url {
+                    let out = self.git_out(&["remote", "set-url", n, u]);
+                    if !out.ok {
+                        // the rename went through: the form now edits the new name
+                        self.remotes_changed(Some(format!("remote:{n}")));
+                        return Err((out.error_line(), Some(FormKind::RemoteEdit { old: n.to_string() })));
+                    }
+                }
+                self.remotes_changed(Some(format!("remote:{n}")));
+                self.toast(format!("Saved remote {n}"));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Ask before removing a remote: say what goes away (nothing on the server).
+    pub fn remote_remove_ask(&mut self, n: String) {
+        let tracking = self.data.upstreams.values().filter(|u| u.remote == n).count();
+        let mut lines = vec![
+            format!("git remote remove {n}"),
+            format!("Its branches ({n}/…) disappear from this computer. Nothing changes on the server."),
+        ];
+        if tracking > 0 {
+            lines.push(if tracking == 1 {
+                "1 local branch stops tracking it (its commits stay).".to_string()
+            } else {
+                format!("{tracking} local branches stop tracking it (their commits stay).")
+            });
+        }
+        lines.push("Add it again with the same URL + fetch to get its branches back.".into());
+        self.exec(confirm(format!("Remove remote {n}?"), lines, "Remove", true, Act::RemoteRemoveNow(n)));
+    }
+
+    pub fn remote_remove(&mut self, n: &str) {
+        if self.git_logged(&["remote", "remove", n]).is_some() {
+            self.collapsed.remove(&format!("remote:{n}"));
+            self.toast(format!("Removed remote {n}"));
+        }
+        self.remotes_changed(Some("sec:remotes".into()));
+    }
+
     /// GitHub: open PRs per branch via the `gh` CLI, in the background.
     pub fn load_prs(&mut self) {
         let Some(f) = &self.forge else { return };
@@ -791,11 +1567,19 @@ impl App {
     pub fn checkout(&mut self, name: &str) {
         let is_local = self.data.refs.iter().any(|r| r.kind == RefKind::Local && r.name == name);
         let is_tag = self.data.refs.iter().any(|r| r.kind == RefKind::Tag && r.name == name);
+        // switching to an existing local branch through its remote: it may lag behind that remote
+        let mut behind = 0usize;
         let args: Vec<String> = if is_local {
             vec!["checkout".into(), name.into()]
         } else if let Some(r) = self.data.refs.iter().find(|r| r.kind == RefKind::Remote && r.name == name) {
             let local = r.name.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_else(|| r.name.clone());
             if self.data.refs.iter().any(|x| x.kind == RefKind::Local && x.name == local) {
+                // known already when the local branch tracks that very remote branch (the ↓ in the
+                // sidebar): no git process — only another remote branch needs counting
+                behind = match (self.data.upstreams.get(&local), self.data.ahead_behind(&local)) {
+                    (Some(u), Some((_, b))) if u.short == name => b,
+                    _ => git::run(&self.data.workdir, &["rev-list", "--count", &format!("{local}..{name}")]).stdout.trim().parse().unwrap_or(0),
+                };
                 vec!["checkout".into(), local]
             } else {
                 vec!["checkout".into(), "--track".into(), name.into()]
@@ -811,7 +1595,11 @@ impl App {
         if out.ok {
             self.push_undo(before, &format!("checkout {name}"));
             let shown = args.last().map(|a| a.trim_start_matches("origin/").to_string()).unwrap_or_else(|| name.to_string());
-            self.toast(format!("Switched to {shown}"));
+            if behind > 0 {
+                self.toast(format!("Switched to {shown}, {behind} behind {name}: pull to update"));
+            } else {
+                self.toast(format!("Switched to {shown}"));
+            }
             self.reload();
             self.select_head();
         } else if out.text().contains("would be overwritten") {
@@ -926,6 +1714,16 @@ impl App {
         if what == "--skip" && matches!(op.kind, Merge | SquashMerge) {
             return self.toast("A merge can't skip — abort it instead");
         }
+        let split = self.splitting.is_some();
+        if what == "--skip" && split {
+            return self.toast("Skipping would throw this commit's changes away — Continue, or Abort to cancel the split");
+        }
+        if what == "--continue"
+            && let Some(id) = self.splitting
+            && !self.finish_split(id)
+        {
+            return self.reload();
+        }
         if op.kind == SquashMerge {
             if what == "--continue" {
                 return self.open_commit(false);
@@ -959,7 +1757,7 @@ impl App {
         // aborting the rebase of "amend into commit": also drop the fixup commit it made
         if what == "--abort"
             && out.ok
-            && self.undo.last().is_some_and(|u| u.label == "amend into commit")
+            && self.undo.last().is_some_and(|u| u.label == "amend into commit" || u.label == "absorb")
             && git::ok(&self.data.workdir, &["log", "-1", "--format=%s"]).is_ok_and(|s| s.starts_with("fixup! "))
         {
             self.reload();
@@ -970,8 +1768,10 @@ impl App {
             return;
         }
         let msg = match what {
+            "--abort" if split => "Split aborted — the commit is back as it was".to_string(),
             "--abort" => format!("{verb} aborted — back to before it started"),
             "--skip" => "Skipped that commit".to_string(),
+            _ if split => "Split finished".to_string(),
             _ => format!("{verb} continued"),
         };
         self.after_op(&out, &msg);
@@ -1197,6 +1997,20 @@ let before_head = before.head_id;
 
     // ---------------------------------------------------------------- worktrees / submodules / repos
 
+    /// From a submodule back to the repo it belongs to, with the submodule selected there.
+    pub fn open_parent(&mut self) {
+        let Some(parent) = self.data.superproject.clone() else { return self.toast("This repo isn't a submodule") };
+        let child = self.data.workdir.clone();
+        self.switch_repo(parent);
+        let rel = child.strip_prefix(&self.data.workdir).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        if let Some(i) = self.submodules.iter().position(|s| s.path == rel)
+            && let Some(row) = self.side.iter().position(|it| matches!(it, crate::app::SideItem::Submodule(j) if *j == i))
+        {
+            self.focus = Focus::Refs;
+            self.side_sel = row;
+        }
+    }
+
     pub fn switch_repo(&mut self, path: PathBuf) {
         match crate::repo::open(&path) {
             Ok(data) => {
@@ -1216,8 +2030,15 @@ let before_head = before.head_id;
         }
         if let Some(op) = &self.status.op
             && op.kind == crate::status::OpKind::Rebase
+            && self.splitting.is_none()
         {
             return self.op_cmd("--continue");
+        }
+        if amend
+            && let Some(s) = self.splitting
+            && self.data.head_id == self.parent_of(&s)
+        {
+            return self.toast("Commit a first part before amending — that commit isn't part of the split");
         }
         if self.status.conflicts() > 0 {
             return self.toast("Resolve the conflicted files first");
@@ -1266,6 +2087,10 @@ let before_head = before.head_id;
             FormKind::Commit { amend },
         );
         f.desc = vec![format!("{staged} file(s) staged")];
+        if let Some(s) = self.splitting {
+            let subj = self.commit_of(&s).map(|c| c.summary).unwrap_or_default();
+            f.desc.push(format!("One part of {} “{subj}” — what you leave out stays for the next part", Self::short(&s)));
+        }
         self.popups.push(Popup::Form(f));
     }
 
@@ -1284,8 +2109,11 @@ let before_head = before.head_id;
         let out = self.git_out(&args);
         let _ = std::fs::remove_file(&f);
         if out.ok {
-            // undoing a merge commit goes back to before the merge (not to "changes staged")
-            self.push_undo(before, if amend { "amend" } else if merging { "merge" } else { "commit" });
+            // undoing a merge commit goes back to before the merge (not to "changes staged");
+            // a part of a split is no step of its own (undo takes back the whole split)
+            if self.splitting.is_none() {
+                self.push_undo(before, if amend { "amend" } else if merging { "merge" } else { "commit" });
+            }
             self.draft_msg = (String::new(), String::new());
             let first = out.stdout.lines().next().unwrap_or("").to_string();
             self.toast(if first.is_empty() { "Committed".to_string() } else { first });
@@ -1302,6 +2130,33 @@ let before_head = before.head_id;
             self.reload();
         }
     }
+}
+
+/// A failed network command for a toast: sign-in problems in plain words.
+fn fail(what: &str, out: &Out) -> String {
+    crate::auth::explain(&out.text()).unwrap_or_else(|| format!("{what}: {}", out.error_line()))
+}
+
+/// The GitHub CLI's account and token for github.com, when it is signed in (two quick local
+/// calls, run side by side; no network).
+fn gh_login() -> Option<(String, String)> {
+    let run = |args: &'static [&'static str]| {
+        std::thread::spawn(move || {
+            std::process::Command::new("gh")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+    };
+    let (t, l) = (run(&["auth", "token", "-h", "github.com"]), run(&["config", "get", "user", "-h", "github.com"]));
+    let token = t.join().ok().flatten()?;
+    let login = l.join().ok().flatten()?;
+    Some((login, token))
 }
 
 /// How undo moves HEAD back for an action (see `Snap::mode`).

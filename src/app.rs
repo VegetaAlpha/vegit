@@ -1,6 +1,7 @@
 //! Application state, the event loop, keys and mouse.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use ratatui_image::picker::Picker;
 use ratatui_image::protocol::Protocol;
 
 use crate::askpass::{self, Ask};
-use crate::changes::{CItem, ConflictView, Side, WorkDiff};
+use crate::changes::{CItem, ConflictView, DiffDone, DiffReq, Side, WorkDiff};
 use crate::diff::{self, FileDiff};
 use crate::filetree::FileTree;
 use crate::forge::{self, Forge};
@@ -68,6 +69,8 @@ impl Focus {
 pub enum SideItem {
     /// The repository's name on top (Fork style) — Local Changes / All Commits sit under it.
     Repo,
+    /// "‹ parent": this repo is a submodule — back to the repo it belongs to.
+    Parent,
     /// Thin line between the repository rows and the ref sections (never selected).
     Rule,
     Changes,
@@ -87,6 +90,7 @@ impl SideItem {
     pub fn key(&self) -> String {
         match self {
             SideItem::Repo => "repo".into(),
+            SideItem::Parent => "parent".into(),
             SideItem::Rule => "rule".into(),
             SideItem::Changes => "changes".into(),
             SideItem::AllCommits => "all".into(),
@@ -108,6 +112,8 @@ impl SideItem {
 pub enum Hit {
     Panel(Focus),
     Side(usize),
+    /// A row of the start screen (no repository open).
+    Start(usize),
     Commit(usize),
     File(usize),
     CItem(Side, usize),
@@ -208,6 +214,8 @@ pub struct App {
     /// How many commits one page of history has (more load as you scroll).
     pub limit: usize,
     pub scope_all: bool,
+    /// The remotes the user turned on / off in this repo's graph (see `RepoData::hidden_remotes`).
+    pub remote_shown: HashMap<String, bool>,
     want_sel: Option<ObjectId>,
 
     pub view: View,
@@ -293,6 +301,14 @@ pub struct App {
     pub last_side: Side,
     pub range_f: Option<(Side, String)>,
     pub work_diffs: HashMap<(Side, String), WorkDiff>,
+    /// the diffs from before the last refresh, shown until the new ones are read
+    pub work_diffs_old: HashMap<(Side, String), WorkDiff>,
+    /// asked of the diff worker, not answered yet
+    pub diff_wanted: HashSet<(Side, String)>,
+    pub diff_gen: u64,
+    pub diff_ver: u64,
+    pub diff_req: Option<Sender<DiffReq>>,
+    pub diff_done: Option<Receiver<DiffDone>>,
     pub dcur: usize,
     pub vstart: Option<usize>,
     pub cd_off: usize,
@@ -301,6 +317,26 @@ pub struct App {
     pub draft_msg: (String, String),
     /// Reword messages of a rebase that stopped on a conflict (VEGIT_MSGS for continue).
     pub rebase_msgs: Option<std::path::PathBuf>,
+    /// The commit being split: its rebase is stopped on it and its changes are back in Changes
+    /// (also in `.git/vegit-split`, so a restarted vegit knows).
+    pub splitting: Option<ObjectId>,
+    /// GitHub CLI token to answer the password prompt that follows "use your gh sign-in" (host, token).
+    pub gh_secret: Option<(String, String)>,
+    /// A remote was switched to SSH to sign in: the job that failed meanwhile runs again.
+    pub auth_retry: bool,
+    /// Arguments of each running background job (to run it again).
+    pub job_args: HashMap<u64, Vec<String>>,
+    /// When the current busy job started (a long wait may be a browser sign-in).
+    pub busy_since: Option<Instant>,
+    /// The sidebar folds as last saved for this repo (written again only when they change).
+    pub saved_folds: Option<HashSet<String>>,
+    /// No repository open (vegit started outside one): the start screen (clone / recent repos).
+    pub start: bool,
+    pub start_sel: usize,
+    /// The URL being cloned (sign-in offers its SSH address).
+    pub cloning: Option<String>,
+    /// Picked "clone with the SSH address": the failed clone runs again with it.
+    pub clone_url_swap: Option<String>,
 
     // ---- repo extras
     pub stashes: Vec<StashInfo>,
@@ -325,14 +361,21 @@ pub struct App {
     job_rx: Receiver<git::JobDone>,
     pub job_seq: u64,
     pub job_after: HashMap<u64, After>,
-    ask_rx: Option<Receiver<Ask>>,
+    pub ask_rx: Option<Receiver<Ask>>,
     pub undo: Vec<Snap>,
     pub redo: Vec<Snap>,
     watcher: Option<notify::RecommendedWatcher>,
-    fs_rx: Option<Receiver<bool>>,
+    /// file-system changes: (when, touches refs)
+    fs_rx: Option<Receiver<(Instant, bool)>>,
     fs_dirty: Option<(Instant, bool)>,
     quiet_until: Instant,
     last_status: Instant,
+    /// the newest file-system change seen, also one the quiet window dropped
+    last_change: Option<Instant>,
+    /// when the status / the refs shown were read: a change from before is in them
+    status_read: Instant,
+    refs_read: Instant,
+    counts_rx: Option<Receiver<status::Counts>>,
     last_click: (Instant, u16, u16),
     /// mouse text selection: where a left-button drag started (and the panel inside)
     drag: Option<(u16, u16, Rect)>,
@@ -366,6 +409,7 @@ impl App {
             ab_done: false,
             limit: 50_000,
             scope_all: true,
+            remote_shown: HashMap::new(),
             want_sel: None,
             view: View::Log,
             focus: Focus::Commits,
@@ -430,6 +474,12 @@ impl App {
             last_side: Side::Unstaged,
             range_f: None,
             work_diffs: HashMap::new(),
+            work_diffs_old: HashMap::new(),
+            diff_wanted: HashSet::new(),
+            diff_gen: 0,
+            diff_ver: 0,
+            diff_req: None,
+            diff_done: None,
             dcur: 0,
             vstart: None,
             cd_off: 0,
@@ -437,6 +487,16 @@ impl App {
             conflict: None,
             draft_msg: (String::new(), String::new()),
             rebase_msgs: None,
+            splitting: None,
+            gh_secret: None,
+            auth_retry: false,
+            job_args: HashMap::new(),
+            busy_since: None,
+            saved_folds: None,
+            start: false,
+            start_sel: 0,
+            cloning: None,
+            clone_url_swap: None,
             stashes: Vec::new(),
             worktrees: Vec::new(),
             submodules: Vec::new(),
@@ -464,6 +524,10 @@ impl App {
             fs_dirty: None,
             quiet_until: Instant::now(),
             last_status: Instant::now(),
+            last_change: None,
+            status_read: Instant::now(),
+            refs_read: Instant::now(),
+            counts_rx: None,
             last_click: (Instant::now() - Duration::from_secs(5), 0, 0),
             drag: None,
             text_sel: None,
@@ -475,18 +539,35 @@ impl App {
             info_vis: 20,
             jump_pending: false,
         };
-        app.init_repo_state();
+        // no repository: the start screen, nothing to read
+        app.start = app.data.git_dir.as_os_str().is_empty();
+        if !app.start {
+            app.init_repo_state();
+        }
         app
+    }
+
+    /// The remotes the graph leaves out now.
+    pub fn hidden_remotes(&self) -> Vec<String> {
+        self.data.hidden_remotes(&self.remote_shown)
     }
 
     /// Everything that depends on the repository (also after switching repos).
     fn init_repo_state(&mut self) {
+        self.remote_shown = sys::graph_remotes(&self.data.workdir);
         for c in &self.data.commits {
             self.rows.push(self.layouter.push(c));
         }
         self.sel = self.data.head_id.and_then(|h| self.data.index.get(&h).copied()).unwrap_or(0);
         self.load_extras();
+        // the sidebar opens the way it was left in this repo
         self.collapsed = self.default_collapsed();
+        let (open, closed) = sys::sidebar_folds(&self.data.workdir);
+        self.collapsed.extend(closed);
+        for k in &open {
+            self.collapsed.remove(k);
+        }
+        self.saved_folds = Some(self.collapsed.clone());
         self.refresh_status();
         self.rebuild_side();
         if let Some(i) = self.side.iter().position(|s| matches!(s, SideItem::Ref { .. })) {
@@ -523,6 +604,9 @@ impl App {
             None => None,
         };
         git::init_env(addr);
+        if self.start {
+            return;
+        }
         crate::highlight::warm_up();
         self.watch();
         self.load_prs();
@@ -531,31 +615,14 @@ impl App {
 
     fn watch(&mut self) {
         use notify::Watcher;
-        let (tx, rx) = mpsc::channel::<bool>();
-        let git_dir = self.data.git_dir.clone();
+        let (raw_tx, raw_rx) = mpsc::channel::<(Instant, Vec<PathBuf>)>();
         let res = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             if matches!(ev.kind, notify::EventKind::Access(_)) {
                 return;
             }
-            let mut refs = false;
-            let mut any = false;
-            for p in &ev.paths {
-                let s = p.to_string_lossy();
-                if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
-                    continue;
-                }
-                any = true;
-                if p.starts_with(&git_dir) {
-                    let rel = p.strip_prefix(&git_dir).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
-                    if rel.starts_with("refs") || rel == "HEAD" || rel == "packed-refs" {
-                        refs = true;
-                    }
-                }
-            }
-            if any {
-                let _ = tx.send(refs);
-            }
+            // stamped here: the event loop may be busy and read it late
+            let _ = raw_tx.send((Instant::now(), ev.paths));
         });
         if let Ok(mut w) = res
             && w.watch(&self.data.workdir, notify::RecursiveMode::Recursive).is_ok()
@@ -563,6 +630,9 @@ impl App {
             if !self.data.git_dir.starts_with(&self.data.workdir) {
                 let _ = w.watch(&self.data.git_dir, notify::RecursiveMode::Recursive);
             }
+            let (tx, rx) = mpsc::channel();
+            let (workdir, git_dir) = (self.data.workdir.clone(), self.data.git_dir.clone());
+            std::thread::spawn(move || filter_fs_events(&workdir, &git_dir, raw_rx, tx));
             self.watcher = Some(w);
             self.fs_rx = Some(rx);
         }
@@ -570,7 +640,9 @@ impl App {
 
     /// Switch the app to another repository (worktree, submodule, recent repo).
     pub fn reset_with(&mut self, data: RepoData) {
-        self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all));
+        self.start = false;
+        self.remote_shown = sys::graph_remotes(&data.workdir);
+        self.loader = Some(repo::spawn_history(&data, self.limit, self.scope_all, &data.hidden_remotes(&self.remote_shown)));
         self.data = data;
         self.rows.clear();
         self.layouter = Layouter::default();
@@ -628,6 +700,7 @@ impl App {
                 self.msg.as_ref().map(|(m, _)| m.len()),
                 self.loader.is_some(),
                 self.ab_done,
+                self.diff_ver,
             );
             if input || self.pending || last_sig != Some(sig) {
                 terminal.draw(|f| ui::draw(f, self))?;
@@ -640,7 +713,13 @@ impl App {
                 }
             }
             input = false;
-            let wait = if !self.busy.is_empty() { 90 } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() { 60 } else { 250 };
+            let wait = if !self.busy.is_empty() {
+                90
+            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || !self.diff_wanted.is_empty() {
+                60
+            } else {
+                250
+            };
             if event::poll(Duration::from_millis(wait))? {
                 input = true;
                 // handle everything that is already queued, then draw once
@@ -674,6 +753,7 @@ impl App {
 
     /// Jobs, password prompts, PR info and file-system changes.
     fn drain_background(&mut self) {
+        self.drain_diffs();
         let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
         for d in done {
             self.job_done(d);
@@ -681,22 +761,35 @@ impl App {
         if let Some(rx) = &self.ask_rx {
             let asks: Vec<Ask> = rx.try_iter().collect();
             for a in asks {
-                let mut input = TextInput::new("");
-                let p = a.prompt.to_lowercase();
-                input.masked = p.contains("pass") || p.contains("token") || p.contains("pin");
-                self.popups.push(Popup::Ask(AskPass { prompt: a.prompt, input, reply: a.reply }));
+                self.on_ask(a);
             }
         }
         if let Ok(m) = self.pr_rx.try_recv() {
             self.prs = m;
         }
+        let counted = self.counts_rx.as_ref().map(|rx| rx.try_recv());
+        match counted {
+            Some(Ok(c)) => {
+                self.status.counts_u = c.unstaged;
+                self.status.counts_s = c.staged;
+                self.status_gen += 1;
+                self.counts_rx = None;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => self.counts_rx = None,
+            _ => {}
+        }
         if let Some(rx) = &self.fs_rx {
-            for refs in rx.try_iter() {
+            for (t, refs) in rx.try_iter() {
+                self.last_change = Some(self.last_change.map_or(t, |c| c.max(t)));
+                // already in what was read after it
+                if t < self.status_read && (!refs || t < self.refs_read) {
+                    continue;
+                }
                 if Instant::now() < self.quiet_until {
                     continue;
                 }
                 let r = self.fs_dirty.map(|(_, r)| r).unwrap_or(false) || refs;
-                self.fs_dirty = Some((Instant::now(), r));
+                self.fs_dirty = Some((t, r));
             }
         }
         if let Some((t, refs)) = self.fs_dirty
@@ -828,13 +921,18 @@ impl App {
     /// Re-read refs, history, stashes, worktrees and status after a change.
     pub fn reload(&mut self) {
         let keep = self.data.commits.get(self.sel).map(|c| c.id);
+        let started = Instant::now();
         match repo::open(&self.data.workdir) {
             Ok(mut d) => {
+                self.refs_read = started;
+                if self.fs_dirty.is_some_and(|(t, _)| t < started) {
+                    self.fs_dirty = None;
+                }
                 d.ahead_behind = std::mem::take(&mut self.data.ahead_behind);
                 d.unpushed = std::mem::take(&mut self.data.unpushed);
                 // load at least as much as was there, so the selection is still in it
                 let count = self.limit.max(self.data.commits.len());
-                self.loader = Some(repo::spawn_history(&d, count, self.scope_all));
+                self.loader = Some(repo::spawn_history(&d, count, self.scope_all, &d.hidden_remotes(&self.remote_shown)));
                 self.data = d;
                 self.rows.clear();
                 self.layouter = Layouter::default();
@@ -861,17 +959,47 @@ impl App {
         }
     }
 
-    /// The status is known to be current: the file watcher runs, no change waits to be picked
-    /// up, and it was read after the last quiet window (whose events are dropped). Then opening
-    /// Changes need not run `git status` again — on a big working tree that is most of a second.
+    /// The status is known to be current: the file watcher runs and saw no change since the
+    /// status was read (also none the quiet window dropped). Then opening Changes need not run
+    /// `git status` again. Changes vegit made itself (checkout, commit) come before its reload.
     pub fn status_fresh(&self) -> bool {
-        self.watcher.is_some() && self.fs_dirty.is_none() && self.last_status > self.quiet_until && self.status.error.is_none()
+        self.watcher.is_some() && self.last_change.is_none_or(|t| t < self.status_read) && self.status.error.is_none()
     }
 
     pub fn refresh_status(&mut self) {
-        self.status = status::load(&self.data.workdir, &self.data.git_dir);
+        let started = Instant::now();
+        let mut st = status::load(&self.data.workdir, &self.data.git_dir);
+        let same_repo = self.status.workdir == st.workdir;
+        if st.entries.is_empty() {
+            self.counts_rx = None;
+        } else {
+            // the line counts come a moment later; until then the old ones stay, no flicker
+            if same_repo {
+                st.counts_u = std::mem::take(&mut self.status.counts_u);
+                st.counts_s = std::mem::take(&mut self.status.counts_s);
+            }
+            let untracked = st.entries.iter().filter(|e| e.untracked).map(|e| e.path.clone()).collect();
+            self.counts_rx = Some(status::spawn_counts(&self.data.workdir, untracked));
+        }
+        self.status = st;
+        self.status_read = started;
+        if self.fs_dirty.is_some_and(|(t, refs)| !refs && t < started) {
+            self.fs_dirty = None;
+        }
         self.status_gen += 1;
-        self.work_diffs.clear();
+        // a split lasts as long as its rebase
+        let sf = self.data.git_dir.join("vegit-split");
+        if self.status.op.as_ref().is_some_and(|o| o.kind == status::OpKind::Rebase) {
+            if self.splitting.is_none() {
+                self.splitting = std::fs::read_to_string(&sf).ok().and_then(|s| ObjectId::from_hex(s.trim().as_bytes()).ok());
+            }
+        } else if self.splitting.take().is_some() || sf.exists() {
+            let _ = std::fs::remove_file(&sf);
+        }
+        self.clear_work_diffs();
+        if !same_repo {
+            self.work_diffs_old.clear();
+        }
         self.last_status = Instant::now();
         if let Some(c) = &self.conflict
             && !self.status.get(&c.path).is_some_and(|e| e.conflict)
@@ -890,7 +1018,7 @@ impl App {
         }
         // (git wants a 32-bit count; "-1" means no limit)
         let count = if all { 1_000_000_000 } else { self.limit };
-        self.loader = Some(repo::spawn_more(&self.data, self.data.commits.len(), count, self.scope_all));
+        self.loader = Some(repo::spawn_more(&self.data, self.data.commits.len(), count, self.scope_all, &self.hidden_remotes()));
         self.data.loading = true;
         self.load_done = false;
         // ahead/behind is already known
@@ -950,6 +1078,9 @@ impl App {
         // Fork layout: repo name → Local Changes / All Commits → a line → every section,
         // always listed (even when empty), with no blank rows between them
         let mut items = vec![SideItem::Repo, SideItem::Changes, SideItem::AllCommits, SideItem::Rule];
+        if self.data.superproject.is_some() {
+            items.insert(0, SideItem::Parent);
+        }
         for (key, title, kind) in [("sec:branches", "Branches", RefKind::Local), ("sec:remotes", "Remotes", RefKind::Remote), ("sec:tags", "Tags", RefKind::Tag)] {
             let idx: Vec<usize> = (0..data.refs.len()).filter(|&i| data.refs[i].kind == kind).collect();
             let closed = self.collapsed.contains(key);
@@ -1014,6 +1145,42 @@ impl App {
         {
             self.side_sel = i;
         }
+        self.remember_folds();
+    }
+
+    /// Save the sidebar folds of this repo when they changed: only what differs from the
+    /// defaults, and only groups that still exist (a deleted branch folder is forgotten).
+    fn remember_folds(&mut self) {
+        if self.start || self.saved_folds.as_ref() == Some(&self.collapsed) {
+            return;
+        }
+        let def = self.default_collapsed();
+        let mut open: Vec<String> = def.difference(&self.collapsed).filter(|k| self.fold_alive(k)).cloned().collect();
+        let mut closed: Vec<String> = self.collapsed.difference(&def).filter(|k| self.fold_alive(k)).cloned().collect();
+        open.sort();
+        closed.sort();
+        sys::save_sidebar_folds(&self.data.workdir, &open, &closed);
+        self.saved_folds = Some(self.collapsed.clone());
+    }
+
+    /// The group a fold key names is still there: a section, a remote, a folder of refs.
+    fn fold_alive(&self, key: &str) -> bool {
+        if key.starts_with("sec:") {
+            return true;
+        }
+        if let Some(r) = key.strip_prefix("remote:") {
+            return self.remotes.iter().any(|(n, _)| n == r) || self.data.refs.iter().any(|x| x.kind == RefKind::Remote && x.name.starts_with(&format!("{r}/")));
+        }
+        // dir:sec:branches:feature / dir:sec:remotes:origin/feature / dir:sec:tags:v1
+        let Some((sec, p)) = key.strip_prefix("dir:sec:").and_then(|r| r.split_once(':')) else { return false };
+        let kind = match sec {
+            "branches" => RefKind::Local,
+            "remotes" => RefKind::Remote,
+            "tags" => RefKind::Tag,
+            _ => return false,
+        };
+        let p = format!("{p}/");
+        self.data.refs.iter().any(|x| x.kind == kind && x.name.starts_with(&p))
     }
 
     /// `-` in the sidebar: close the open group the cursor is on, or the group the row is in
@@ -1064,7 +1231,8 @@ impl App {
 
     /// Something is hidden / zoomed / folded differently from the start: the reset button lights up.
     pub fn layout_changed(&self) -> bool {
-        !self.sidebar_visible || self.zoom > 0 || self.show_cmd_log || self.commits_folded || self.staged_fold.is_some_and(|(_, e)| e == self.staged_empty()) || self.collapsed != self.default_collapsed()
+        // (the sidebar's open / closed groups are remembered per repo: not "layout")
+        !self.sidebar_visible || self.zoom > 0 || self.show_cmd_log || self.commits_folded || self.staged_fold.is_some_and(|(_, e)| e == self.staged_empty())
     }
 
     pub fn staged_empty(&self) -> bool {
@@ -1207,11 +1375,14 @@ impl App {
         self.side_follow = true;
         if let SideItem::Ref { idx, .. } = self.side[self.side_sel] {
             let target = self.data.refs[idx].target;
+            let hidden = self.hidden_remotes();
             if let Some(&ci) = self.data.index.get(&target) {
                 if self.view != View::Log {
                     self.view = View::Log;
                 }
                 self.select_commit_idx(ci);
+            } else if let Some(remote) = self.data.remote_of(&self.data.refs[idx]).filter(|r| hidden.iter().any(|h| h == r)) {
+                self.toast(format!("{remote} is hidden from the graph · h on {remote} shows it"));
             } else if self.data.truncated && self.scope_all {
                 // older than what is loaded: load the rest, then select it
                 self.want_sel = Some(target);
@@ -1403,9 +1574,9 @@ impl App {
             }
             return;
         }
-        let wd = self.work_diff(side, &e.path);
-        let n = match wd.as_ref() {
-            Ok(Some(fd)) => Self::picks(fd).len(),
+        // not read yet: scroll, never wait for git on a key
+        let n = match self.work_diffs.get(&(side, e.path.clone())).map(|d| d.as_ref()) {
+            Some(Ok(Some(fd))) => Self::picks(fd).len(),
             _ => 0,
         };
         if n == 0 {
@@ -1848,6 +2019,9 @@ impl App {
         if !self.popups.is_empty() {
             return self.popup_key(k);
         }
+        if self.start {
+            return self.key_start(k);
+        }
         let page = self.page.max(1) as isize;
         if let Some(b) = &mut self.blame {
             let n = b.lines.len();
@@ -2041,6 +2215,10 @@ impl App {
         let code = k.code;
         let act = match (&it, code) {
             // from the sidebar these only switch the screen; the cursor stays in the sidebar
+            (SideItem::Parent, KeyCode::Enter | KeyCode::Char(' ')) => {
+                self.exec(Act::OpenParent);
+                return true;
+            }
             (SideItem::Changes | SideItem::AllCommits, KeyCode::Enter | KeyCode::Char(' ')) => {
                 self.exec(if matches!(it, SideItem::Changes) { Act::ViewChanges } else { Act::ViewLog });
                 self.focus = Focus::Refs;
@@ -2051,6 +2229,23 @@ impl App {
                 return true;
             }
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:worktrees" => Act::WorktreeForm,
+            (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:remotes" => Act::RemoteAddForm,
+            (SideItem::Remote { name, .. }, _) => match code {
+                KeyCode::Char('h') => Act::ToggleRemoteGraph(name.clone()),
+                KeyCode::Char('n') => Act::RemoteAddForm,
+                KeyCode::Char('f') => Act::RemoteFetch(name.clone()),
+                KeyCode::Char('R') => Act::RemoteEditForm(name.clone()),
+                KeyCode::Char('d') => Act::RemoteRemove(name.clone()),
+                KeyCode::Char('o') => Act::OpenWeb(crate::popup::Web::Remote(name.clone())),
+                KeyCode::Char('D') => Act::SetPushDefault(name.clone(), None),
+                KeyCode::Char('P') => Act::PushAllBranches(name.clone()),
+                KeyCode::Char('S') => Act::SignOut(name.clone()),
+                KeyCode::Char('y') => match self.remote_url(name) {
+                    Some(u) => Act::Copy(u),
+                    None => return false,
+                },
+                _ => return false,
+            },
             (SideItem::Header { key, .. }, KeyCode::Char('n')) if key == "sec:subs" => Act::SubAddForm,
             (SideItem::Header { key, .. }, KeyCode::Char('u')) if key == "sec:subs" => Act::SubUpdate(None),
             (SideItem::Ref { idx, .. }, _) => {
@@ -2086,6 +2281,8 @@ impl App {
                         RefKind::Tag => confirm(format!("Delete tag {n}?"), vec!["The local tag will be deleted.".into()], "Delete", true, Act::DeleteTag(n)),
                     },
                     KeyCode::Char('R') if r.kind == RefKind::Local => Act::RenameBranchForm(n),
+                    // a new branch starts at the selected ref (not at HEAD)
+                    KeyCode::Char('b') => Act::NewBranchForm(Some(r.target)),
                     KeyCode::Char('y') => Act::Copy(n),
                     KeyCode::Char('=') if !is_cur => Act::CompareWith(n),
                     KeyCode::Char('o') if r.kind == RefKind::Local => Act::OpenPr(Some(n)),
@@ -2127,6 +2324,8 @@ impl App {
                         return true;
                     }
                     KeyCode::Char('u') => Act::SubUpdate(Some(s.path)),
+                    KeyCode::Char('o') => Act::SubOpen(s.path),
+                    KeyCode::Char('y') => Act::Copy(s.path),
                     KeyCode::Char('n') => Act::SubAddForm,
                     KeyCode::Char('d') => confirm("Remove submodule?", vec![s.path.clone()], "Remove", true, Act::SubRemove(s.path)),
                     _ => return false,
@@ -2204,11 +2403,23 @@ impl App {
             KeyCode::Char('a') => Act::ToggleScope,
             KeyCode::Char('=') => Act::ToggleCompare,
             KeyCode::Char('v') => Act::RangeLog,
-            KeyCode::Char(' ') if Some(h) == self.data.head_id => {
+            KeyCode::Char(' ') => match self.checkout_targets(h).as_slice() {
+                [] if Some(h) == self.data.head_id => {
+                    self.toast("This commit is already checked out");
+                    return true;
+                }
+                [] => crate::menus::detach_confirm(h, &c.short),
+                [one] => Act::Checkout(one.clone()),
+                many => {
+                    self.checkout_menu(h, &c.short, many);
+                    return true;
+                }
+            },
+            KeyCode::Char('u') if Some(h) == self.data.head_id => {
                 self.toast("This commit is already checked out");
                 return true;
             }
-            KeyCode::Char(' ') => confirm(format!("Checkout commit {}?", c.short), vec!["HEAD will be detached.".into(), "To keep working here, create a branch (b).".into()], "Checkout", false, Act::CheckoutCommit(h, c.short.clone())),
+            KeyCode::Char('u') => crate::menus::detach_confirm(h, &c.short),
             KeyCode::Char('b') => Act::NewBranchForm(Some(h)),
             KeyCode::Char('T') => Act::TagForm(h),
             KeyCode::Char('C') => Act::CherryPick(vec![h]),
@@ -2220,6 +2431,7 @@ impl App {
             KeyCode::Char('J') => self.if_pushed(h, "Move", Act::MoveCommit(h, 1)),
             KeyCode::Char('K') => self.if_pushed(h, "Move", Act::MoveCommit(h, -1)),
             KeyCode::Char('A') => Act::AmendInto(h),
+            KeyCode::Char('E') => self.if_pushed(h, "Split", Act::Split(h)),
             KeyCode::Char('B') => Act::BisectStart(h),
             KeyCode::Char('g') if Some(h) == self.data.head_id => {
                 self.toast("This is already HEAD");
@@ -2327,6 +2539,7 @@ impl App {
             KeyCode::Char(' ') => self.toggle_stage(side),
             KeyCode::Char('a') => self.exec(if side.staged() { Act::UnstageAll } else { Act::StageAll }),
             KeyCode::Char('v') => self.exec(Act::ChangesRange),
+            KeyCode::Char('F') => self.exec(Act::Absorb),
             KeyCode::Esc if self.range_f.is_some() => self.range_f = None,
             KeyCode::Char('d') if !side.staged() => {
                 let paths = self.range_paths(side);
@@ -2511,6 +2724,9 @@ impl App {
                             if let Some(Popup::Menu(mm)) = self.popups.last_mut() {
                                 mm.sel = i;
                             }
+                            if let Some(Popup::Ask(a)) = self.popups.last_mut() {
+                                a.sel = i;
+                            }
                             self.popup_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
                         }
                         Some(Hit::Popup) => {}
@@ -2529,6 +2745,10 @@ impl App {
                     self.finish_search();
                 }
                 match hit {
+                    Some(Hit::Start(i)) => {
+                        self.start_sel = i;
+                        self.start_open();
+                    }
                     Some(Hit::Tab(v)) => self.exec(if v == View::Log { Act::ViewLog } else { Act::ViewChanges }),
                     Some(Hit::Key(code, mods)) => {
                         self.on_key(KeyEvent::new(code, mods));
@@ -2562,6 +2782,10 @@ impl App {
                         self.focus = Focus::Refs;
                         if self.side.get(i).is_some_and(SideItem::is_decor) {
                             return;
+                        }
+                        // "‹ parent" is a link: one click goes back
+                        if matches!(self.side.get(i), Some(SideItem::Parent)) && !right {
+                            return self.exec(Act::OpenParent);
                         }
                         if matches!(self.side.get(i), Some(SideItem::Header { .. } | SideItem::Folder { .. } | SideItem::Remote { .. })) && !right {
                             self.toggle_side(i);
@@ -2672,15 +2896,91 @@ impl App {
     }
 
 
+    /// Snapshot testing: the diffs and line counts asked while drawing have arrived (they are
+    /// read on worker threads; a real terminal just draws again when they come).
+    pub fn wait_reads(&mut self, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        let mut waited = false;
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some()) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            self.drain_background();
+            waited = true;
+        }
+        waited
+    }
+
     /// Snapshot testing: wait until background jobs are done (and handle their results).
     pub fn wait_jobs(&mut self, max: Duration) {
         let end = Instant::now() + max;
         while !self.job_after.is_empty() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
             self.drain_background();
+            // git asks something: the next keys answer it
+            if matches!(self.popups.last(), Some(Popup::Ask(_))) {
+                break;
+            }
         }
         self.drain_loader();
     }
+}
+
+/// Pass on the file-system events that can change what vegit shows, as (when, touches refs).
+/// Changes in folders git ignores are dropped: a game editor or a build writing its cache all
+/// the time would otherwise make vegit re-read the status again and again.
+fn filter_fs_events(workdir: &Path, git_dir: &Path, raw: Receiver<(Instant, Vec<PathBuf>)>, tx: Sender<(Instant, bool)>) {
+    let repo = gix::open(workdir).ok();
+    let mut excludes = repo.as_ref().and_then(exclude_stack);
+    for (t, paths) in raw {
+        let mut refs = false;
+        let mut any = false;
+        for p in &paths {
+            let s = p.to_string_lossy();
+            if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(git_dir) {
+                any = true;
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.starts_with("refs") || rel == "HEAD" || rel == "packed-refs" {
+                    refs = true;
+                }
+                if rel == "info/exclude" {
+                    excludes = repo.as_ref().and_then(exclude_stack);
+                }
+                continue;
+            }
+            if p.file_name().is_some_and(|n| n == ".gitignore") {
+                any = true;
+                excludes = repo.as_ref().and_then(exclude_stack);
+                continue;
+            }
+            if let (Some(r), Some(ex), Ok(rel)) = (&repo, excludes.as_mut(), p.strip_prefix(workdir))
+                && ignored(r, ex, rel, p.is_dir())
+            {
+                continue;
+            }
+            any = true;
+        }
+        if any && tx.send((t, refs)).is_err() {
+            break;
+        }
+    }
+}
+
+fn exclude_stack(repo: &gix::Repository) -> Option<gix::AttributeStack<'_>> {
+    let index = repo.index_or_empty().ok()?;
+    repo.excludes(&index, None, Default::default()).ok()
+}
+
+/// Git ignores the path and does not track it (a tracked file still shows its changes).
+fn ignored(repo: &gix::Repository, excludes: &mut gix::AttributeStack<'_>, rel: &Path, is_dir: bool) -> bool {
+    use gix::bstr::ByteSlice;
+    let mode = is_dir.then_some(gix::index::entry::Mode::DIR);
+    if !excludes.at_path(rel, mode).is_ok_and(|p| p.is_excluded()) {
+        return false;
+    }
+    let key = rel.to_string_lossy().replace('\\', "/");
+    !repo.index_or_empty().is_ok_and(|i| i.entry_by_path(key.as_bytes().as_bstr()).is_some())
 }
 
 /// Build the folder tree for ref names (`feature/x` → folder `feature/`).
@@ -2741,6 +3041,58 @@ fn sha_prefix(id: &ObjectId, q: &str) -> bool {
             };
             nib == want
         })
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.file_name().is_some_and(|n| n == ".git") {
+                continue;
+            }
+            // a symlink: git check-ignore stops at a path "beyond a symbolic link"
+            if e.file_type().is_ok_and(|t| t.is_symlink()) {
+                continue;
+            }
+            // a submodule: git check-ignore refuses its paths
+            if p.is_dir() && !p.join(".git").exists() {
+                files(&p, root, out);
+            } else if let Ok(rel) = p.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+
+    /// `VEGIT_CMP_REPO=path cargo test -- --ignored ignored_matches_git`: every file on disk,
+    /// ignored by gix vs `git check-ignore` (which also leaves tracked files out).
+    #[test]
+    #[ignore]
+    fn ignored_matches_git() {
+        let dir = PathBuf::from(std::env::var("VEGIT_CMP_REPO").unwrap_or_else(|_| ".".into()));
+        let repo = gix::open(&dir).unwrap();
+        let root = repo.workdir().unwrap().to_path_buf();
+        let mut ex = exclude_stack(&repo).unwrap();
+        let mut all = Vec::new();
+        files(&root, &root, &mut all);
+        let slash = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        let mine: HashSet<String> = all.iter().filter(|p| ignored(&repo, &mut ex, p, false)).map(|p| slash(p)).collect();
+        // through a file: a big list written to a pipe while git answers on another would block
+        let list = std::env::temp_dir().join(format!("vegit-ignore-test-{}", std::process::id()));
+        std::fs::write(&list, all.iter().map(|p| slash(p) + "\n").collect::<String>()).unwrap();
+        let mut c = git::command(&root, &["check-ignore", "--stdin"]);
+        c.stdin(std::fs::File::open(&list).unwrap());
+        let out = c.output().unwrap();
+        let _ = std::fs::remove_file(&list);
+        let git: HashSet<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+        let only_mine: Vec<_> = mine.difference(&git).take(10).collect();
+        let only_git: Vec<_> = git.difference(&mine).take(10).collect();
+        assert!(only_mine.is_empty() && only_git.is_empty(), "only gix: {only_mine:?}\nonly git: {only_git:?}");
+        eprintln!("{} files, {} ignored, identical", all.len(), git.len());
+    }
 }
 
 #[cfg(test)]

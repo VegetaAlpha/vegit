@@ -54,8 +54,28 @@ pub enum Act {
     PullForm,
     Push { branch: Option<String>, force: bool, tags: bool },
     PushForm(Option<String>),
+    /// Pick the remote(s) a branch goes to, and maybe make it the default for `P`.
+    PushToForm(Option<String>),
+    /// Push a branch to these remotes once (force: with lease).
+    PushTo { branch: String, remotes: Vec<String>, force: bool },
+    /// Make a remote the one `P` pushes to (then push this branch there).
+    SetPushDefault(String, Option<String>),
+    /// Forget the saved sign-in for this remote's host (`git credential reject`).
+    SignOut(String),
+    /// Push every local branch to a remote (a new, empty repo).
+    PushAllBranches(String),
     OpenPr(Option<String>),
     OpenCommitWeb(ObjectId),
+    /// Open a remote / branch / tag page in the browser ("View on GitHub").
+    OpenWeb(Web),
+    RemoteAddForm,
+    RemoteEditForm(String),
+    /// Ask first (what goes away), then `RemoteRemoveNow`.
+    RemoteRemove(String),
+    RemoteRemoveNow(String),
+    RemoteFetch(String),
+    /// Draw / leave out a remote's branches in the graph.
+    ToggleRemoteGraph(String),
     // ---- refs
     Checkout(String),
     CheckoutCommit(ObjectId, String),
@@ -83,6 +103,10 @@ pub enum Act {
     Drop(ObjectId),
     MoveCommit(ObjectId, isize),
     AmendInto(ObjectId),
+    /// Split a commit into several: stop on it with its changes back in Changes.
+    Split(ObjectId),
+    /// Staged changes into the commits that wrote those lines.
+    Absorb,
     CherryPick(Vec<ObjectId>),
     Revert(Vec<ObjectId>),
     ResetForm(ObjectId),
@@ -129,6 +153,12 @@ pub enum Act {
     /// Full details and message of a commit
     CommitInfo(ObjectId),
     RecentRepos,
+    /// The menu of what works from anywhere (end of every `x` menu).
+    MoreMenu,
+    /// This repo is a submodule: open the repo it belongs to.
+    OpenParent,
+    /// The clone form (URL prefilled).
+    CloneForm(String),
     OpenRepo(std::path::PathBuf),
     WorktreeForm,
     WorktreeOpen(std::path::PathBuf),
@@ -141,6 +171,15 @@ pub enum Act {
     Confirm(Box<Confirm>),
     /// Behave as if this key was pressed (menu items that mirror a key).
     Key(KeyCode),
+}
+
+/// What "View on GitHub / GitLab / …" opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Web {
+    /// The repo page of a remote (by remote name).
+    Remote(String),
+    /// A local branch (through its upstream), a remote branch (`origin/x`) or a tag.
+    Ref(String, crate::repo::RefKind),
 }
 
 // ---------------------------------------------------------------- text input
@@ -424,10 +463,15 @@ pub enum FormKind {
     StashRename { index: usize },
     Pull,
     Push,
+    /// "Push to…": the remotes behind the check boxes r0, r1…
+    PushTo { branch: String, remotes: Vec<String> },
     WorktreeNew,
     SubmoduleAdd,
+    RemoteAdd,
+    RemoteEdit { old: String },
     /// Message for an interactive-rebase line.
     IRebaseReword { index: usize },
+    Clone,
 }
 
 #[derive(Clone, Debug)]
@@ -471,6 +515,8 @@ impl Form {
 pub enum RAction {
     Pick,
     Reword,
+    /// Stop on the commit (split commit).
+    Edit,
     Squash,
     Fixup,
     Drop,
@@ -481,6 +527,7 @@ impl RAction {
         match self {
             RAction::Pick => "pick",
             RAction::Reword => "reword",
+            RAction::Edit => "edit",
             RAction::Squash => "squash",
             RAction::Fixup => "fixup",
             RAction::Drop => "drop",
@@ -509,6 +556,36 @@ pub struct AskPass {
     pub prompt: String,
     pub input: TextInput,
     pub reply: Sender<Option<String>>,
+    /// A "Username for 'https://…'" prompt first offers ways to sign in (empty: just the box).
+    pub choices: Vec<SignIn>,
+    pub sel: usize,
+    /// A line under the box (what to type there).
+    pub note: String,
+}
+
+/// Ways to answer git's "Username for 'https://host'" prompt.
+#[derive(Clone, Debug)]
+pub enum SignIn {
+    /// The GitHub CLI is signed in: answer with its account and token.
+    Gh { login: String, token: String },
+    /// Point the remote at its SSH address (the SSH key signs in), then run the command again.
+    /// No remote: the repo being cloned — clone from its SSH address instead.
+    Ssh { remote: Option<String>, url: String },
+    /// Paste a token (or a password, where the host takes one): the user name box is filled in.
+    /// `page`: open the page that makes a token first.
+    Token { page: Option<String>, user: String, what: &'static str },
+}
+
+impl SignIn {
+    pub fn label(&self) -> String {
+        match self {
+            SignIn::Gh { login, .. } => format!("Use your GitHub CLI sign-in ({login}) — nothing to type"),
+            SignIn::Ssh { remote: Some(remote), .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
+            SignIn::Ssh { remote: None, .. } => "Clone with the SSH address instead — your SSH key signs in".into(),
+            SignIn::Token { page: None, what, .. } => format!("Paste a {what} — user name filled in"),
+            SignIn::Token { page: Some(_), .. } => "Make a new token in the browser, then paste it".into(),
+        }
+    }
 }
 
 pub enum Popup {

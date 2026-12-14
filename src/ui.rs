@@ -6,6 +6,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line as TLine, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use ratatui::Frame;
+use ratatui_image::protocol::{Protocol, iterm2::Iterm2};
 use ratatui_image::{Image, Resize};
 use unicode_width::UnicodeWidthStr;
 
@@ -24,6 +25,8 @@ use crate::ui2;
 
 // ---- palette (fixed, no settings — see CLAUDE.md) ----
 pub(crate) const BORDER: Color = Color::Rgb(0x5f, 0x66, 0x73);
+/// Tree guide lines in the sidebar (a remote / folder down to its last row): barely there.
+pub(crate) const GUIDE: Color = Color::Rgb(0x3e, 0x42, 0x4b);
 pub(crate) const FOCUS: Color = Color::Rgb(0x7e, 0xc6, 0x99);
 pub(crate) const TITLE: Color = Color::Rgb(0xae, 0xb3, 0xbd);
 pub(crate) const DIM: Color = Color::Rgb(0x8f, 0x95, 0xa1);
@@ -312,12 +315,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ui2::draw_cmd_log(f, app, Rect { y: body.bottom() - h, height: h, ..body });
         body.height -= h;
     }
-    if !app.panels().contains(&app.focus) {
-        app.focus = *app.panels().last().unwrap_or(&Focus::Diff);
-    }
-    match app.view {
-        View::Log => draw_log_view(f, app, body),
-        View::Changes => ui2::draw_changes(f, app, body),
+    if app.start {
+        ui2::draw_start(f, app, body);
+    } else {
+        if !app.panels().contains(&app.focus) {
+            app.focus = *app.panels().last().unwrap_or(&Focus::Diff);
+        }
+        match app.view {
+            View::Log => draw_log_view(f, app, body),
+            View::Changes => ui2::draw_changes(f, app, body),
+        }
     }
     if app.blame.is_some() {
         draw_blame(f, app, area);
@@ -354,8 +361,8 @@ fn draw_log_view(f: &mut Frame, app: &mut App, body: Rect) {
             let main = draw_sidebar(f, app, body);
             let log_h = if app.commits_folded {
                 // folded: only the frame with its title (and the tabs) stays
-                let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
-                panel(f, app, Rect { height: 2, ..main }, Focus::Commits, title, "");
+                let title = commits_title(app);
+                panel(f, app, Rect { height: 2, ..main }, Focus::Commits, &title, "");
                 2
             } else {
                 let h = ((main.height as f32 * 0.56).round() as u16).max(6).min(main.height.saturating_sub(4));
@@ -437,6 +444,12 @@ fn draw_search_field(f: &mut Frame, app: &mut App, r: Rect) {
 
 pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     f.buffer_mut().set_style(r, Style::default().bg(BAR_BG));
+    if app.start {
+        let v = concat!(" ", env!("CARGO_PKG_VERSION"), " ");
+        let x = put(f, r.x, r.y, r.width, &[(" vegit ", bold(BRIGHT)), (v, st(FAINT))]);
+        put(f, x + 1, r.y, r.width.saturating_sub(x + 1), &[("no repository open", st(DIM))]);
+        return;
+    }
     // long paths are shortened from the left so the branch and badges stay visible
     let full = home_path(&app.data.workdir);
     let budget = (r.width as usize / 3).max(16);
@@ -513,7 +526,14 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
         tx += w + 1;
     }
     let lim = right_x.saturating_sub(1);
-    let mut x = put(f, r.x, r.y, lim, &[(" vegit ", bold(INK).bg(BLUE)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))]);
+    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " ");
+    let mut x = put(
+        f,
+        r.x,
+        r.y,
+        lim,
+        &[(" vegit ", bold(INK).bg(BLUE)), (version, st(FAINT)), (&path, st(DIM)), ("→ ", st(DIM)), (&head, bold(if detached { RED } else { GREEN }))],
+    );
     if let Some(b) = &app.data.head_branch {
         if let Some((a, be)) = app.data.ahead_behind(b) {
             let (s1, s2) = (format!("  ↑{a}"), format!(" ↓{be}"));
@@ -556,7 +576,10 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     if let Some(b) = app.busy.first() {
         const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let s = format!("  {} {b}", SPIN[app.spin % 10]);
-        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
+        // Git Credential Manager signs in in a browser window, and git just waits meanwhile
+        let slow = app.busy_since.is_some_and(|t| t.elapsed().as_secs() >= 5);
+        let hint = if slow && app.data.cred_manager && app.remotes.iter().any(|(_, u)| crate::auth::https_host(u).is_some()) { "  · sign-in waiting in your browser?" } else { "" };
+        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN)), (hint, st(YELLOW))]);
     } else if app.data.loading {
         let s = format!("  ⟳ loading history… {}", app.data.commits.len());
         put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
@@ -582,6 +605,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
             },
             Popup::Confirm(_) => h(&[("y", "confirm"), ("n", "cancel")]),
             Popup::Info(_) => h(&[("↑↓", "scroll"), ("Esc", "close")]),
+            Popup::Ask(a) if !a.choices.is_empty() => h(&[("↑↓", "select"), ("Enter", "choose"), ("1-9", "shortcut"), ("Esc", "cancel")]),
             Popup::Ask(_) => h(&[("Enter", "send"), ("Esc", "cancel")]),
             Popup::IRebase(_) => h(&[("↑↓", "select"), ("p", "pick"), ("r", "reword"), ("s", "squash"), ("f", "fixup"), ("d", "drop"), ("J/K", "reorder"), ("Enter", "start"), ("Esc", "cancel")]),
         };
@@ -589,16 +613,21 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
     if app.blame.is_some() {
         return h(&[("↑↓", "scroll"), ("Esc", "close")]);
     }
+    if app.start {
+        return h(&[("↑↓", "select"), ("Enter", "open"), ("c", "clone a repository"), ("q", "quit")]);
+    }
     if app.search.as_ref().is_some_and(|s| s.typing) {
         return h(&[("Enter", "search"), ("Tab", "message ↔ code content"), ("Esc", "cancel")]);
     }
     let mut v: Vec<(&'static str, String)> = match app.focus {
         Focus::Refs => match app.side.get(app.side_sel).cloned() {
             Some(SideItem::Header { key, .. }) if key == "sec:worktrees" => h(&[("Enter", "open / close"), ("n", "new worktree")]),
+            Some(SideItem::Header { key, .. }) if key == "sec:remotes" => h(&[("Enter", "open / close"), ("n", "add remote")]),
             Some(SideItem::Header { key, .. }) if key == "sec:subs" => h(&[("Enter", "open / close"), ("n", "add submodule"), ("u", "update all")]),
             Some(SideItem::Header { .. } | SideItem::Folder { .. }) => h(&[("Enter", "open / close"), ("^r", "recent repos"), ("\\", "hide sidebar")]),
-            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("-", "close group")]),
+            Some(SideItem::Remote { .. }) => h(&[("Enter", "open / close"), ("h", "show / hide in graph"), ("f", "fetch"), ("o", "open on web"), ("R", "edit"), ("d", "remove"), ("n", "add remote")]),
             Some(SideItem::Repo | SideItem::Rule) => vec![],
+            Some(SideItem::Parent) => h(&[("Enter", "back to the parent repo")]),
             Some(SideItem::Changes) => h(&[("Enter", "stage & commit")]),
             Some(SideItem::AllCommits) => h(&[("Enter", "graph of all branches")]),
             Some(SideItem::Stash(_)) => h(&[("Space", "apply"), ("g", "pop"), ("Enter", "view"), ("d", "drop"), ("R", "rename")]),
@@ -664,6 +693,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
                         }
                         x
                     }
+                    _ if app.splitting.is_some() => h(&[("Space", if un { "stage" } else { "unstage" }), ("c", "commit part"), ("Enter", "open diff"), ("M", "finish / abort split")]),
                     _ => {
                         let mut x = h(&[("Space", if un { "stage" } else { "unstage" }), ("c", "commit"), ("a", if un { "stage all" } else { "unstage all" }), ("Enter", "open diff")]);
                         if un {
@@ -808,12 +838,25 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
     let x0 = inner.x + 1;
     let indent = |depth: u16| x0 + depth * 2;
     let arrow = |closed: bool| if closed { "▸ " } else { "▾ " };
+    // a row at depth d hangs under the open remote / folders above it: a faint │ under each of
+    // their arrows (depth 1 = right under a section title: no line)
+    let guides = |f: &mut Frame, depth: u16, y: u16| {
+        for k in 1..depth {
+            put(f, indent(k), y, 1, &[("│", st(GUIDE))]);
+        }
+    };
     // calm by default: only the current branch and the screen being shown stand out (green);
     // section titles share one look, names are plain text, counts are faint
     for (row, i) in (app.side_off..app.side.len()).take(list_h).enumerate() {
         let y = inner.y + row as u16;
         let mut right: Vec<(String, Style)> = Vec::new();
         match app.side[i].clone() {
+            SideItem::Parent => {
+                let p = app.data.superproject.clone().unwrap_or_default();
+                let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                put(f, x0, y, w - 1, &[("‹ ", st(DIM)), (&fit(&name, w.saturating_sub(12) as usize), st(DIM))]);
+                right.push(("parent repo".into(), st(FAINT)));
+            }
             SideItem::Repo => {
                 let name = app.data.workdir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 put(f, x0, y, w - 1, &[(&fit(&name, w.saturating_sub(2) as usize), bold(BRIGHT))]);
@@ -844,12 +887,31 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             SideItem::Remote { name, count, closed, .. } => {
-                put(f, indent(1), y, w.saturating_sub(indent(1) - inner.x), &[(arrow(closed), st(FAINT)), (&name, st(FG))]);
+                // room for "▸ name" before the right-hand text (the name is cut, never overdrawn)
+                let room = w.saturating_sub(indent(1) - inner.x + 2 + 1) as usize;
                 if count == 0 {
-                    right.push(("not fetched".into(), st(DIM)));
+                    // "not fetched" only when it fits next to the whole name
+                    if name.width() + 1 + "not fetched".len() <= room {
+                        right.push(("not fetched".into(), st(DIM)));
+                    }
                 } else if closed {
                     right.push((count.to_string(), st(DIM)));
                 }
+                let hidden = app.hidden_remotes().contains(&name);
+                if hidden {
+                    right.insert(0, ("hidden".into(), st(FAINT)));
+                }
+                let rw = right.iter().map(|(t, _)| t.width() + 1).sum::<usize>();
+                // ● = the remote P pushes to (only marked when there is a choice)
+                let def = app.remotes.len() > 1 && app.default_remote().as_deref() == Some(name.as_str());
+                let dot = if def { "● " } else { "" };
+                put(
+                    f,
+                    indent(1),
+                    y,
+                    w.saturating_sub(indent(1) - inner.x),
+                    &[(arrow(closed), st(FAINT)), (dot, st(GREEN)), (&fit(&name, room.saturating_sub(rw + dot.width())), if hidden { st(FAINT) } else { bold(BRIGHT) })],
+                );
             }
             SideItem::Folder { label, depth, closed, key } => {
                 // how many branches are inside (shown while it's closed)
@@ -860,6 +922,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     0
                 };
+                guides(f, depth, y);
                 put(f, indent(depth), y, w.saturating_sub(indent(depth) - inner.x), &[(arrow(closed), st(DIM)), (&label, st(TITLE))]);
                 if n > 0 {
                     right.push((n.to_string(), st(DIM)));
@@ -934,6 +997,7 @@ pub(crate) fn draw_refs(f: &mut Frame, app: &mut App, area: Rect) {
                     RefKind::Tag => ("  ", st(FG), st(TITLE)),
                 };
                 let x = indent(depth);
+                guides(f, depth, y);
                 let rw: u16 = right.iter().map(|(t, _)| t.width() as u16 + 1).sum();
                 let avail = w.saturating_sub(x - inner.x + 2 + rw + 1) as usize;
                 put(f, x, y, w.saturating_sub(x - inner.x), &[(icon, icon_style), (&fit(&label, avail), name_style)]);
@@ -993,12 +1057,24 @@ pub(crate) fn wrap(t: &str, w: usize) -> Vec<String> {
 
 // ------------------------------------------------------------------ Commits
 
+/// "Commits · All branches", and the remotes the graph leaves out.
+fn commits_title(app: &App) -> String {
+    if !app.scope_all {
+        return "Commits · Current branch".into();
+    }
+    match app.hidden_remotes().as_slice() {
+        [] => "Commits · All branches".into(),
+        [one] => format!("Commits · All branches · {one} hidden"),
+        many => format!("Commits · All branches · {} remotes hidden", many.len()),
+    }
+}
+
 pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     let n = app.data.commits.len();
     // "1/3000+" while older pages are not loaded yet
     let footer = if n == 0 { String::new() } else { format!("{}/{}{}", app.sel + 1, n, if app.data.truncated { "+" } else { "" }) };
-    let title = if app.scope_all { "Commits · All branches" } else { "Commits · Current branch" };
-    let inner = panel(f, app, area, Focus::Commits, title, &footer);
+    let title = commits_title(app);
+    let inner = panel(f, app, area, Focus::Commits, &title, &footer);
     if n == 0 {
         put(f, inner.x + 2, inner.y, inner.width.saturating_sub(2), &[(if app.data.loading { "Loading…" } else { "No commits yet" }, st(DIM))]);
         return;
@@ -1019,24 +1095,41 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
     app.off = app.off.min(n.saturating_sub(ih.max(1)));
     let (off, end) = (app.off, (app.off + ih).min(n));
     let focused = app.focus == Focus::Commits;
+    // the branch / tag picked in the sidebar: its row is lit as if the graph had the focus
+    let picked: Option<String> = match (app.focus, app.side.get(app.side_sel)) {
+        (Focus::Refs, Some(SideItem::Ref { idx, .. })) => app.data.refs.get(*idx).filter(|r| app.data.commits.get(app.sel).is_some_and(|c| c.id == r.target)).map(|r| r.name.clone()),
+        _ => None,
+    };
+    let lit = focused || picked.is_some();
+    let hidden = app.hidden_remotes();
     let lanes = app.rows[off..end].iter().map(|r| r.width()).max().unwrap_or(1).min(64);
     let gw = graph::cells_for_lanes(lanes).min(inner.width / 2);
 
     // ---- graph (image) ----
-    let key = GraphKey { off, rows: end - off, sel: (app.sel >= off && app.sel < end).then(|| app.sel - off), cells_w: gw, focused, loaded: end };
+    let key = GraphKey { off, rows: end - off, sel: (app.sel >= off && app.sel < end).then(|| app.sel - off), cells_w: gw, focused: lit, loaded: end };
     if !app.text_graph && app.graph_cache.as_ref().map(|(k, _)| *k) != Some(key) {
         let fs = app.picker.font_size();
         let head = app.data.head_id.and_then(|h| app.data.index.get(&h).copied()).filter(|&i| i >= off && i < end).map(|i| i - off);
+        // 2× for the iTerm2 protocol (sharp on Retina), see termimg
+        let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
         let img = graph::render(
             &app.rows[off..end],
             gw,
-            &RenderOpts { cell_w: fs.width as f32, cell_h: fs.height as f32, selected: key.sel, selected_rgb: if focused { SEL } else { SEL_DIM }, head },
+            &RenderOpts {
+                cell_w: fs.width as f32 * scale,
+                cell_h: fs.height as f32 * scale,
+                selected: key.sel,
+                selected_rgb: if lit { SEL } else { SEL_DIM },
+                head,
+            },
         );
-        app.graph_cache = app
-            .picker
-            .new_protocol(DynamicImage::ImageRgba8(img), Size::new(gw, (end - off) as u16), Resize::Fit(None))
-            .ok()
-            .map(|p| (key, p));
+        let size = Size::new(gw, (end - off) as u16);
+        let proto = if scale > 1.0 {
+            crate::termimg::iterm2_in_cells(&DynamicImage::ImageRgba8(img), size).map(|data| Protocol::ITerm2(Iterm2 { data, size, is_tmux: false }))
+        } else {
+            app.picker.new_protocol(DynamicImage::ImageRgba8(img), size, Resize::Fit(None)).ok()
+        };
+        app.graph_cache = proto.map(|p| (key, p));
     }
     let r = Rect { x: inner.x, y: inner.y, width: gw, height: (end - off) as u16 };
     if app.text_graph {
@@ -1077,7 +1170,7 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
         // the image paints the selection in its own column; text cells need it here
         let hx = if app.text_graph { 0 } else { gw };
         if i == app.sel {
-            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(focused));
+            f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(lit));
         } else if in_range {
             f.buffer_mut().set_style(Rect { x: inner.x + hx, y, width: inner.width - hx, height: 1 }, sel_bg(false));
         }
@@ -1116,24 +1209,28 @@ pub(crate) fn draw_commits(f: &mut Frame, app: &mut App, area: Rect) {
             let (text, style) = match r.kind {
                 RefKind::Local if is_head => (format!("● {}", r.name), bold(BRANCH)),
                 RefKind::Local => (r.name.clone(), bold(BRANCH)),
-                RefKind::Remote if tracked.contains(&r.name) => continue,
+                RefKind::Remote if tracked.contains(&r.name) || app.data.in_remote(r, &hidden) => continue,
                 RefKind::Remote => (r.name.clone(), st(BRANCH_DIM)),
                 RefKind::Tag => (r.name.clone(), bold(TAG)),
             };
             // [ ] in the label's colour frame it, so it never reads as part of the subject
             let fg = style.fg.unwrap_or(FG);
-            segs.push(("[".into(), st(fg)));
-            segs.push((text, style));
             // pushed and in step with its remote branch (which is then not shown on its own):
             // the remote's name, faint, inside the same label — `[develop · origin]`
-            if r.kind == RefKind::Local
-                && let Some(u) = app.data.upstreams.get(&r.name)
-                && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short)
-            {
+            let folded = app
+                .data
+                .upstreams
+                .get(&r.name)
+                .filter(|u| r.kind == RefKind::Local && app.data.refs_at(&c.id).any(|o| o.kind == RefKind::Remote && o.name == u.short));
+            // labels are coloured text, never filled (the row of the ref picked in the sidebar is lit)
+            let (frame, faint) = (st(fg), st(BRANCH_DIM));
+            segs.push(("[".into(), frame));
+            segs.push((text, style));
+            if let Some(u) = folded {
                 let remote = u.short.split_once('/').map_or(u.short.as_str(), |(rm, _)| rm);
-                segs.push((format!(" · {remote}"), st(BRANCH_DIM)));
+                segs.push((format!(" · {remote}"), faint));
             }
-            segs.push(("]".into(), st(fg)));
+            segs.push(("]".into(), frame));
             segs.push((" ".into(), Style::default()));
         }
         let total: usize = segs.iter().map(|(s, _)| s.width()).sum();
@@ -1727,7 +1824,14 @@ pub(crate) fn text_parts(t: &str, w: usize) -> usize {
     t.width().div_ceil(w.max(1)).max(1)
 }
 
-/// Screen rows of a diff row when long lines wrap (split view and notes never wrap).
+/// The two columns of the split view: (left x offset, left width), (right x offset, right width).
+fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
+    let half = w.saturating_sub(1) / 2;
+    ((0, half), (half + 1, w.saturating_sub(half + 1)))
+}
+
+/// Screen rows of a diff row when long lines wrap (notes never wrap). In the split view each
+/// side wraps in its own column and the row is as tall as the taller side.
 pub(crate) fn row_parts(row: &DRow, w: u16, wrap: bool) -> usize {
     if !wrap {
         return 1;
@@ -1735,6 +1839,13 @@ pub(crate) fn row_parts(row: &DRow, w: u16, wrap: bool) -> usize {
     match row {
         DRow::Uni(l, _, _) => text_parts(&l.text, (w as usize).saturating_sub(line_gutter(true))),
         DRow::Text(_, t, _) => text_parts(t, (w as usize).saturating_sub(7)),
+        DRow::Split(a, b) => {
+            let ((_, lw), (_, rw)) = split_cols(w);
+            let side = |s: &Option<(&Line, Option<&str>, Hl)>, sw: u16| {
+                s.as_ref().map_or(1, |(l, _, _)| text_parts(&l.text, (sw as usize).saturating_sub(line_gutter(false))))
+            };
+            side(a, lw).max(side(b, rw))
+        }
         _ => 1,
     }
 }
@@ -1768,14 +1879,21 @@ pub(crate) fn draw_drow_part(f: &mut Frame, x: u16, y: u16, w: u16, row: &DRow, 
         }
         DRow::Uni(l, p, h) => draw_line(f, x, y, w, l, *p, true, h, part),
         DRow::Split(a, b) => {
-            let half = (w.saturating_sub(1)) / 2;
-            for (side, xx, ww) in [(a, x, half), (b, x + half + 1, w - half - 1)] {
+            let ((lx, lw), (rx, rw)) = split_cols(w);
+            for (side, xx, ww) in [(a, x + lx, lw), (b, x + rx, rw)] {
+                let fill = |f: &mut Frame, bg: Color| f.buffer_mut().set_style(Rect { x: xx, y, width: ww, height: 1 }, Style::default().bg(bg));
                 match side {
-                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h, 0),
-                    None => f.buffer_mut().set_style(Rect { x: xx, y, width: ww, height: 1 }, Style::default().bg(VOID)),
+                    // this side already ended on an earlier screen row: keep its colour, no text
+                    Some((l, _, _)) if part >= text_parts(&l.text, (ww as usize).saturating_sub(line_gutter(false))) => match l.kind {
+                        LineKind::Add => fill(f, ADD_BG),
+                        LineKind::Del => fill(f, DEL_BG),
+                        LineKind::Context => {}
+                    },
+                    Some((l, p, h)) => draw_line(f, xx, y, ww, l, *p, false, h, part),
+                    None => fill(f, VOID),
                 }
             }
-            put(f, x + half, y, 1, &[("│", st(BORDER))]);
+            put(f, x + lx + lw, y, 1, &[("│", st(BORDER))]);
         }
         DRow::Text(n, t, h) => {
             let gut = if part == 0 { format!("{n:>5}  ") } else { "    ↪  ".to_string() };
@@ -1855,7 +1973,7 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
     if app.focus == Focus::Diff {
         app.page = ih;
     }
-    let vr = visual_rows(&rows, inner.width, app.wrap && !app.split);
+    let vr = visual_rows(&rows, inner.width, app.wrap);
     app.diff_off = app.diff_off.min(vr.len().saturating_sub(ih));
     for (k, &(ri, part)) in vr.iter().skip(app.diff_off).take(ih).enumerate() {
         draw_drow_part(f, inner.x, inner.y + k as u16, inner.width, &rows[ri], part);
@@ -1889,7 +2007,7 @@ pub(crate) fn draw_review(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let ih = area.height.saturating_sub(3) as usize;
     // long lines wrap: work in screen rows from here on
-    let vr = visual_rows(&rows, area.width.saturating_sub(2), app.wrap && !app.split);
+    let vr = visual_rows(&rows, area.width.saturating_sub(2), app.wrap);
     let heads: Vec<usize> = heads.iter().map(|&h| vr.iter().position(|&(r, _)| r == h).unwrap_or(0)).collect();
     // the last file may start near the end: let it scroll to the top anyway
     let max_off = vr.len().saturating_sub(ih).max(heads.last().copied().unwrap_or(0));

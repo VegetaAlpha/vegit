@@ -27,6 +27,74 @@ fn write_list(name: &str, items: &[String]) {
     }
 }
 
+/// The sidebar groups the user opened / closed in a repo, compared with the defaults
+/// (`sidebar.json` in the config folder: `{ "<repo path>": { "open": [...], "closed": [...] } }`).
+pub fn sidebar_folds(repo: &Path) -> (Vec<String>, Vec<String>) {
+    let all = read_folds();
+    let get = |k: &str| -> Vec<String> {
+        all.get(repo.display().to_string())
+            .and_then(|r| r.get(k))
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    };
+    (get("open"), get("closed"))
+}
+
+pub fn save_sidebar_folds(repo: &Path, open: &[String], closed: &[String]) {
+    let Some(d) = config_dir() else { return };
+    let mut all = read_folds();
+    let Some(map) = all.as_object_mut() else { return };
+    let key = repo.display().to_string();
+    if open.is_empty() && closed.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, serde_json::json!({ "open": open, "closed": closed }));
+    }
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join("sidebar.json"), serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+/// The remotes the user turned on / off in this repo's graph (only what differs from the
+/// default, see `RepoData::hidden_remotes`).
+pub fn graph_remotes(repo: &Path) -> std::collections::HashMap<String, bool> {
+    read_json("graph-remotes.json")
+        .get(repo.display().to_string())
+        .and_then(|v| v.as_object())
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_bool()?))).collect())
+        .unwrap_or_default()
+}
+
+pub fn save_graph_remotes(repo: &Path, shown: &std::collections::HashMap<String, bool>) {
+    let Some(d) = config_dir() else { return };
+    let mut all = read_json("graph-remotes.json");
+    let Some(map) = all.as_object_mut() else { return };
+    let key = repo.display().to_string();
+    if shown.is_empty() {
+        map.remove(&key);
+    } else {
+        map.insert(key, serde_json::json!(shown));
+    }
+    let _ = std::fs::create_dir_all(&d);
+    let _ = std::fs::write(d.join("graph-remotes.json"), serde_json::to_string_pretty(&all).unwrap_or_default());
+}
+
+fn read_json(file: &str) -> serde_json::Value {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(file)).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn read_folds() -> serde_json::Value {
+    config_dir()
+        .and_then(|d| std::fs::read_to_string(d.join("sidebar.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
 pub fn recent_repos() -> Vec<PathBuf> {
     read_list("recent-repos").into_iter().map(PathBuf::from).filter(|p| p.exists()).collect()
 }
@@ -61,7 +129,7 @@ pub fn copy(text: &str) -> bool {
     write!(out, "\x1b]52;c;{b64}\x07").is_ok() && out.flush().is_ok()
 }
 
-fn base64(data: &[u8]) -> String {
+pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::new();
     for ch in data.chunks(3) {
