@@ -188,6 +188,30 @@ pub fn fit(w: u32, h: u32, cols: u16, rows: u16, cell: (f32, f32)) -> (u16, u16)
     (c, r)
 }
 
+/// Columns between Before and After when side by side.
+pub const GAP: u16 = 2;
+
+/// Before above After (else side by side) in a panel of `cols × rows` cells: whichever shows
+/// the pictures larger — wide pictures in a tall panel stack, tall ones in a wide panel don't.
+/// Each layout keeps a caption row under every picture (and a blank row above it).
+pub fn stacked(sizes: &[(u32, u32)], cols: u16, rows: u16, cell: (f32, f32)) -> bool {
+    if sizes.is_empty() {
+        return false;
+    }
+    let shown = |c: u16, r: u16| -> f32 {
+        sizes
+            .iter()
+            .map(|&(w, h)| {
+                let (a, b) = fit(w, h, c, r, cell);
+                a as f32 * b as f32
+            })
+            .sum()
+    };
+    let side = shown(cols.saturating_sub(2 + GAP) / 2, rows.saturating_sub(2));
+    let stack = shown(cols.saturating_sub(2), (rows / 2).saturating_sub(2));
+    stack > side
+}
+
 /// The picture drawn into `cols × rows` cells of `cell` pixels: as large as fits, centred, a
 /// checkerboard behind it (see-through parts show it), transparent around it (the terminal's
 /// own background shows there, as around the graph).
@@ -267,6 +291,20 @@ mod tests {
         assert_eq!(img.get_pixel(27, 19)[3], 255, "checkerboard behind it");
         let solid = decode(&png(10, 10, [200, 10, 10, 255])).unwrap();
         assert_eq!(canvas(&solid, 6, 2, (9.0, 19.0)).get_pixel(27, 19), &Rgba([200, 10, 10, 255]));
+    }
+
+    #[test]
+    fn stacks_wide_pictures_in_a_tall_panel() {
+        let cell = (9.0, 19.0);
+        let wide = [(2880, 1520), (2880, 1520)];
+        let tall = [(600, 1200), (600, 1200)];
+        // a tall panel (the user's review zoom): wide screenshots go one above the other
+        assert!(stacked(&wide, 110, 70, cell));
+        // a wide, short panel: side by side
+        assert!(!stacked(&wide, 150, 14, cell));
+        assert!(!stacked(&tall, 110, 70, cell));
+        // nothing known yet: side by side
+        assert!(!stacked(&[], 110, 70, cell));
     }
 
     #[test]

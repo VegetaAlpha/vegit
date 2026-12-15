@@ -436,26 +436,39 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
         (None, Some(n)) => vec![("Added", ADD_FG, n)],
         (None, None) => return,
     };
-    const GAP: u16 = 2;
-    let col_w = if both { inner.width.saturating_sub(2 + GAP) / 2 } else { inner.width.saturating_sub(2) };
-    // the pictures, a blank row, then the captions
-    let rows = inner.height.saturating_sub(2);
-    let caption_y = inner.bottom() - 1;
     let font = app.picker.font_size();
     let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
     // the iTerm2 protocol gets a 2× picture (sharp on Retina), like the graph
     let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
     let wd = app.data.workdir.clone();
     let hidden = overlay_open(app);
-    for (k, (label, color, src)) in sides.into_iter().enumerate() {
-        let x0 = inner.x + 1 + k as u16 * (col_w + GAP);
-        let area = Rect { x: x0, y: inner.y, width: col_w, height: rows };
+    let loaded: Vec<Option<imgdiff::Loaded>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
+    // side by side, or one above the other when that shows them larger (wide pictures, tall panel)
+    let sizes: Vec<(u32, u32)> = loaded.iter().flatten().flatten().map(|p| (p.width, p.height)).collect();
+    let stack = both && imgdiff::stacked(&sizes, inner.width, inner.height, cell);
+    // each slot: the picture's area and the row of its caption under it
+    let slots: Vec<(Rect, u16)> = if !both {
+        vec![(Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height.saturating_sub(2) }, inner.bottom() - 1)]
+    } else if stack {
+        let top = inner.height / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: top.saturating_sub(2) };
+        // picture, its caption, a blank row; then the other picture and its caption
+        let b = Rect { y: inner.y + top, height: (inner.height - top).saturating_sub(1), ..a };
+        vec![(a, a.bottom()), (b, b.bottom())]
+    } else {
+        let col_w = inner.width.saturating_sub(2 + imgdiff::GAP) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: col_w, height: inner.height.saturating_sub(2) };
+        let b = Rect { x: a.x + col_w + imgdiff::GAP, ..a };
+        vec![(a, inner.bottom() - 1), (b, inner.bottom() - 1)]
+    };
+    for (((label, color, src), loaded), (area, caption_y)) in sides.into_iter().zip(loaded).zip(slots) {
+        let (x0, col_w) = (area.x, area.width);
         let centre = |f: &mut Frame, y: u16, segs: &[(&str, Style)]| {
             let w: usize = segs.iter().map(|(s, _)| s.width()).sum();
             let x = x0 + col_w.saturating_sub(w as u16) / 2;
             put(f, x, y, col_w.saturating_sub(x - x0), segs);
         };
-        let info = match app.imgs.get(&wd, &src) {
+        let info = match loaded {
             None => {
                 centre(f, area.y + area.height / 2, &[("loading…", st(FAINT))]);
                 String::new()
