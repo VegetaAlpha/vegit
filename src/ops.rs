@@ -1,6 +1,6 @@
 //! Executing actions: every git write operation, background network jobs, undo / redo.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
@@ -31,11 +31,14 @@ pub enum After {
     Local { ok_msg: Option<String> },
     /// `git stash push`: git says so when there was nothing to stash.
     StashPush,
-    /// `git stash pop/apply stash@{i}`; `index`: with --index (a plain apply when git can't).
-    StashApply { i: usize, pop: bool, index: bool, conflicts_before: usize },
+    /// `git stash pop/apply stash@{i}`; `index`: with --index (a plain apply when git can't);
+    /// `note`: said instead of "Stash popped" when it worked.
+    StashApply { i: usize, pop: bool, index: bool, conflicts_before: usize, note: Option<String> },
     /// The quick way back for a stash with staged changes (see `stash_apply`): `step` 0 puts the
-    /// files back, 1 the staged part, 2 drops the stash (pop).
-    StashQuick { i: usize, id: String, pop: bool, step: u8 },
+    /// files back, 1 the staged part, 2 drops the stash (pop). `only`: a file listing the paths
+    /// to restage (NUL-separated) when something else was staged; `kept`: paths the stash
+    /// staged that keep the user's staged version.
+    StashQuick { i: usize, id: String, pop: bool, step: u8, only: Option<PathBuf>, kept: Vec<String> },
 }
 
 impl After {
@@ -309,39 +312,59 @@ impl App {
                 }
                 self.next_local();
             }
-            After::StashQuick { i, id, pop, step } => {
+            After::StashQuick { i, id, pop, step, only, kept } => {
                 self.local_running = false;
                 if out.ok {
-                    let next: Option<Vec<String>> = match step {
-                        0 => Some(vec!["reset".into(), "-q".into(), format!("{id}^2"), "--".into(), ".".into()]),
-                        1 if pop => Some(vec!["stash".into(), "drop".into(), "-q".into(), format!("stash@{{{i}}}")]),
+                    let next: Option<Vec<String>> = match (step, &only) {
+                        (0, None) => Some(vec!["reset".into(), "-q".into(), format!("{id}^2"), "--".into(), ".".into()]),
+                        // only the paths nothing else was staged for (names read from a file:
+                        // a long list would pass Windows' command-line limit)
+                        (0, Some(f)) => Some(vec![
+                            "--literal-pathspecs".into(),
+                            "reset".into(),
+                            "-q".into(),
+                            format!("--pathspec-from-file={}", f.display()),
+                            "--pathspec-file-nul".into(),
+                            format!("{id}^2"),
+                        ]),
+                        (1, _) if pop => Some(vec!["stash".into(), "drop".into(), "-q".into(), format!("stash@{{{i}}}")]),
                         _ => None,
                     };
                     if let Some(args) = next {
-                        self.local_q.push_front((args, "applying stash…".into(), After::StashQuick { i, id, pop, step: step + 1 }));
+                        self.local_q.push_front((args, "applying stash…".into(), After::StashQuick { i, id, pop, step: step + 1, only, kept }));
                         return self.next_local();
                     }
+                }
+                if let Some(f) = &only {
+                    let _ = std::fs::remove_file(f);
                 }
                 if self.local_q.is_empty() {
                     self.local_status = false;
                     self.local_reload = false;
                 }
                 self.reload();
-                self.toast(match (out.ok, step) {
-                    (true, _) if pop => "Stash popped".to_string(),
-                    (true, _) => "Stash applied (kept in Stashes)".to_string(),
+                let done = if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" };
+                let msg = match (out.ok, step) {
+                    (true, _) if kept.is_empty() => done.to_string(),
+                    (true, _) => format!("{done} — {} keep{} what you had staged; the stash's staged part is in the file, unstaged", list_names(&kept), if kept.len() == 1 { "s" } else { "" }),
+                    (false, 0) if self.status.conflicts() > 0 => {
+                        self.goto_conflicts();
+                        "The stash conflicts with your changes — resolve, then mark resolved".to_string()
+                    }
                     (false, 0) => out.error_line(),
                     (false, 1) => format!("Files are back, the staged part isn't: {}", out.error_line()),
                     (false, _) => format!("Stash applied, but not dropped: {}", out.error_line()),
-                });
+                };
+                self.toast(msg);
                 self.next_local();
             }
-            After::StashApply { i, pop, index, conflicts_before } => {
+            After::StashApply { i, pop, index, conflicts_before, note } => {
                 self.local_running = false;
                 // --index brings staged changes back staged; if git can't, fall back to a plain apply
                 if !out.ok && index && conflicts_before == 0 && !out.text().contains("CONFLICT") {
                     let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), format!("stash@{{{i}}}")];
-                    self.local_q.push_front((args, "applying stash…".into(), After::StashApply { i, pop, index: false, conflicts_before }));
+                    let note = Some(format!("{} — its staged part came back unstaged", if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }));
+                    self.local_q.push_front((args, "applying stash…".into(), After::StashApply { i, pop, index: false, conflicts_before, note }));
                     return self.next_local();
                 }
                 // the message depends on the new status (conflicts?)
@@ -351,7 +374,7 @@ impl App {
                 }
                 self.reload();
                 if out.ok {
-                    self.toast(if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" });
+                    self.toast(note.unwrap_or_else(|| if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }.to_string()));
                 } else if self.status.conflicts() > 0 {
                     self.toast("The stash conflicts with your changes — resolve, then mark resolved");
                     self.goto_conflicts();
@@ -2133,15 +2156,37 @@ let before_head = before.head_id;
             return self.toast("No stash");
         };
         // `--index` builds a binary patch of every staged file (minutes for a folder of images).
-        // Made on this commit with nothing staged now, the index simply becomes the stash's.
+        // Made on this commit, the index simply takes the stash's staged files: a plain apply,
+        // then `reset <stash>^2` for them.
         self.refresh_status();
-        if self.status.staged().next().is_none() && self.status.conflicts() == 0 && self.status.op.is_none() && quick_stash_fits(&self.data.workdir, id, self.data.head_id) {
-            let args = vec!["stash".into(), "apply".into(), format!("stash@{{{i}}}")];
-            return self.queue_local(args, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0 }, None);
+        let apply = vec!["stash".into(), "apply".into(), format!("stash@{{{i}}}")];
+        let staged: HashSet<String> = self.status.staged().flat_map(|e| std::iter::once(e.path.clone()).chain(e.orig.clone())).collect();
+        let clean = self.status.conflicts() == 0 && self.status.op.is_none();
+        if clean && quick_stash_fits(&self.data.workdir, id, self.data.head_id) {
+            if staged.is_empty() {
+                return self.queue_local(apply, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0, only: None, kept: vec![] }, None);
+            }
+            // something else is staged: git's --index refuses and unstages it. Restage only the
+            // files nothing else was staged for; the others keep what the user staged.
+            let (restage, kept): (Vec<String>, Vec<String>) = stash_staged_paths(&self.data.workdir, id).into_iter().partition(|p| !staged.contains(p));
+            if !restage.is_empty() {
+                let file = self.data.git_dir.join("vegit-restage");
+                let list: String = restage.iter().map(|p| format!("{p}\0")).collect();
+                if std::fs::write(&file, list).is_ok() {
+                    return self.queue_local(apply, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0, only: Some(file), kept }, None);
+                }
+            }
+        }
+        let conflicts_before = self.status.conflicts();
+        if clean && !staged.is_empty() {
+            // a plain apply: it keeps what is staged (--index would unstage it and give up)
+            let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), format!("stash@{{{i}}}")];
+            let note = stash_has_staged_part(&self.data.workdir, id)
+                .then(|| format!("{} — its staged part came back unstaged (you had staged other changes)", if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }));
+            return self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: false, conflicts_before, note }, None);
         }
         let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), "--index".into(), format!("stash@{{{i}}}")];
-        let conflicts_before = self.status.conflicts();
-        self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: true, conflicts_before }, None);
+        self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: true, conflicts_before, note: None }, None);
     }
 
     /// git has no "rename stash": drop stash@{0..=i} and store them back in the same order, the
@@ -2381,6 +2426,31 @@ pub fn parse_prs(json: &str) -> HashMap<String, PrInfo> {
 
 /// The stash `id` was made on `head` and has staged changes: then `stash@{i}^2` is exactly
 /// what the index must hold afterwards.
+/// The stash holds staged changes: its index commit's tree differs from its base's.
+fn stash_has_staged_part(workdir: &Path, id: ObjectId) -> bool {
+    let Ok(repo) = gix::open(workdir) else { return false };
+    let tree = |id: ObjectId| repo.find_commit(id).ok().and_then(|c| c.tree_id().ok()).map(|t| t.detach());
+    let Ok(stash) = repo.find_commit(id) else { return false };
+    let parents: Vec<ObjectId> = stash.parent_ids().map(|p| p.detach()).collect();
+    matches!((parents.first(), parents.get(1)), (Some(&b), Some(&i)) if tree(b) != tree(i))
+}
+
+/// Paths the stash staged (its base → index commit, renames as their two paths).
+fn stash_staged_paths(workdir: &Path, id: ObjectId) -> Vec<String> {
+    let out = git::ok(workdir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &format!("{id}^1"), &format!("{id}^2")]).unwrap_or_default();
+    out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+}
+
+/// "a.txt", "a.txt and b.txt", "a.txt and 3 more".
+fn list_names(paths: &[String]) -> String {
+    match paths {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, rest @ ..] => format!("{a} and {} more", rest.len()),
+    }
+}
+
 fn quick_stash_fits(workdir: &Path, id: ObjectId, head: Option<ObjectId>) -> bool {
     let Ok(repo) = gix::open(workdir) else { return false };
     let tree = |id: ObjectId| repo.find_commit(id).ok().and_then(|c| c.tree_id().ok()).map(|t| t.detach());
@@ -2493,18 +2563,64 @@ mod tests {
         }
     }
 
+    /// Something else staged before the pop: git's --index gives up and unstages it. vegit
+    /// keeps it staged and brings the stash's staged part back staged — the same as popping
+    /// on a clean index and staging that file afterwards.
     #[test]
-    fn stash_pop_keeps_gits_way_when_something_is_staged() {
+    fn stash_pop_with_something_else_staged_keeps_both() {
         crate::git::init_env(None);
-        let dir = stashed_repo("staged", false);
+        for (untracked, pop) in [(false, true), (true, false)] {
+            let tag = format!("{}{}", u8::from(untracked), u8::from(pop));
+            let by_git = stashed_repo(&format!("sgit{tag}"), untracked);
+            let by_vegit = stashed_repo(&format!("svegit{tag}"), untracked);
+            git_in(&by_git, &["stash", if pop { "pop" } else { "apply" }, "--index", "-q"]);
+            for d in [&by_git, &by_vegit] {
+                std::fs::write(d.join("keep.txt"), "staged after the stash\n").unwrap();
+                std::fs::write(d.join("later.txt"), "a new file staged after the stash\n").unwrap();
+                git_in(d, &["add", "keep.txt", "later.txt"]);
+            }
+            let data = crate::repo::load(&by_vegit, 100).unwrap();
+            let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+            app.stash_apply(0, pop);
+            assert!(app.job_after.values().any(|a| matches!(a, super::After::StashQuick { only: Some(_), .. })), "restages only the stash's files");
+            app.wait_jobs(std::time::Duration::from_secs(30));
+            let (want, got) = (repo_state(&by_git), repo_state(&by_vegit));
+            let has = |xy: &str, path: &str| got.1.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+            let staged_kept = has("M.", "keep.txt") && has("A.", "later.txt");
+            let _ = std::fs::remove_dir_all(&by_git);
+            let _ = std::fs::remove_dir_all(&by_vegit);
+            assert!(staged_kept, "what was staged stays staged: {}", got.1);
+            assert_eq!(got.0, want.0, "index ({tag})");
+            assert_eq!(got.1, want.1, "status ({tag})");
+            assert_eq!(got.2.lines().count(), want.2.lines().count(), "stashes ({tag})");
+            assert_eq!(got.3, want.3, "files ({tag})");
+            assert!(!by_vegit.join(".git/vegit-restage").exists());
+        }
+    }
+
+    /// A stash made on another commit, something staged now: a plain apply (never --index,
+    /// which would unstage it); the stash's changes come back unstaged.
+    #[test]
+    fn stash_pop_on_another_commit_keeps_what_is_staged() {
+        crate::git::init_env(None);
+        let dir = stashed_repo("moved", false);
+        std::fs::write(dir.join("other.txt"), "x\n").unwrap();
+        git_in(&dir, &["add", "other.txt"]);
+        git_in(&dir, &["commit", "-qm", "moved on"]);
         std::fs::write(dir.join("keep.txt"), "staged after the stash\n").unwrap();
         git_in(&dir, &["add", "keep.txt"]);
         let data = crate::repo::load(&dir, 100).unwrap();
         let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
         app.stash_apply(0, true);
-        assert!(app.job_after.values().any(|a| matches!(a, super::After::StashApply { index: true, .. })));
+        assert!(app.job_after.values().any(|a| matches!(a, super::After::StashApply { index: false, .. })));
         app.wait_jobs(std::time::Duration::from_secs(30));
+        let st = git_in(&dir, &["status", "--porcelain=v2"]);
+        let stashes = git_in(&dir, &["stash", "list"]);
         let _ = std::fs::remove_dir_all(&dir);
+        let has = |xy: &str, path: &str| st.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+        assert!(has("M.", "keep.txt"), "{st}");
+        assert!(has(".M", "a.txt") && has(".M", "u.txt") && has("A.", "n.txt"), "{st}");
+        assert!(stashes.is_empty(), "popped");
     }
 
     #[test]
