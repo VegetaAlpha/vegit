@@ -68,6 +68,10 @@ jobs:
 
               brew install VegetaAlpha/tap/vegit
 
+          **macOS / Linux (without Homebrew)**
+
+              curl -fsSL https://raw.githubusercontent.com/VegetaAlpha/vegit/main/install.sh | sh
+
           **Windows (winget)**
 
               winget install vegit

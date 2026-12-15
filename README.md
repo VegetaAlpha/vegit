@@ -102,6 +102,17 @@ The sidebar remembers which groups you opened or closed, per repository.
 brew install VegetaAlpha/tap/vegit
 ```
 
+**macOS / Linux — without Homebrew** (no sudo needed; run it again to update)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/VegetaAlpha/vegit/main/install.sh | sh
+```
+
+It downloads the newest release for your system (macOS Apple Silicon / Intel, Linux x86_64),
+checks its checksum, puts `vegit` in `~/.local/bin` and adds that folder to your `PATH`
+(`~/.zshrc`, `~/.bashrc` / `~/.bash_profile` or fish). Open a new terminal and type `vegit`.
+`VEGIT_VERSION=v0.1.2` picks a version, `VEGIT_INSTALL_DIR=…` another folder.
+
 **Windows — PowerShell** (no admin needed; run it again to update)
 
 ```powershell
