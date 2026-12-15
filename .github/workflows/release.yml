@@ -82,3 +82,30 @@ jobs:
           SHA-256 checksums are in `SHA256SUMS.txt`.
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "vegit $GITHUB_REF_NAME" --notes-file notes.md
+
+  # Homebrew tap: Formula/vegit.rb → this release. The secret HOMEBREW_TAP_KEY is the private
+  # half of a deploy key that can write to VegetaAlpha/homebrew-tap only. Without it the job
+  # just says so: run scripts/publish.sh by hand.
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update the Homebrew tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_KEY: ${{ secrets.HOMEBREW_TAP_KEY }}
+        run: |
+          if [ -z "$TAP_KEY" ]; then
+            echo "::warning::No HOMEBREW_TAP_KEY secret — run scripts/publish.sh $GITHUB_REF_NAME by hand"
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$TAP_KEY" > ~/.ssh/tap_key
+          chmod 600 ~/.ssh/tap_key
+          # GitHub's own host key (gh api meta), not whatever answers on the network
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/tap_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAP_URL=git@github.com:VegetaAlpha/homebrew-tap.git scripts/publish.sh "$GITHUB_REF_NAME" --homebrew-only
