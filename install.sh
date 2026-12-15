@@ -6,7 +6,7 @@
 # Downloads the archive for this system from GitHub Releases, checks it against
 # SHA256SUMS.txt, puts vegit in ~/.local/bin and adds that folder to your shell's PATH.
 # Run it again to update. Pick a version / folder:
-#   curl -fsSL …/install.sh | VEGIT_VERSION=v0.1.2 VEGIT_INSTALL_DIR=/somewhere/bin sh
+#   curl -fsSL …/install.sh | VEGIT_VERSION=v0.1.3 VEGIT_INSTALL_DIR=/somewhere/bin sh
 
 { # the whole script is read before anything runs (safe with `curl | sh`)
 set -eu
