@@ -323,7 +323,7 @@ impl App {
                             "--literal-pathspecs".into(),
                             "reset".into(),
                             "-q".into(),
-                            format!("--pathspec-from-file={}", f.display()),
+                            format!("--pathspec-from-file={}", git::arg_path(f).display()),
                             "--pathspec-file-nul".into(),
                             format!("{id}^2"),
                         ]),
@@ -978,7 +978,7 @@ impl App {
         let tmp_index = self.data.git_dir.join("vegit-absorb-index");
         let tmp = |args: &[&str], input: Option<&str>| {
             let mut c = git::command(&w, args);
-            c.env("GIT_INDEX_FILE", &tmp_index);
+            c.env("GIT_INDEX_FILE", git::arg_path(&tmp_index));
             git::run_with(c, input)
         };
         let mut cur = head0;

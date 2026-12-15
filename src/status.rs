@@ -442,7 +442,8 @@ fn head_dirs(repo: &gix::Repository) -> anyhow::Result<HashSet<String>> {
     }
     let mut rec = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut rec)?;
-    let dirs: HashSet<String> = rec.records.iter().filter(|r| r.mode.is_tree()).map(|r| r.filepath.to_str_lossy().into_owned()).collect();
+    // a submodule is listed too, as `git ls-tree -r -d` does
+    let dirs: HashSet<String> = rec.records.iter().filter(|r| r.mode.is_tree() || r.mode.is_commit()).map(|r| r.filepath.to_str_lossy().into_owned()).collect();
     if let Ok(mut c) = CACHE.lock() {
         *c = Some((key.0, key.1, dirs.clone()));
     }
@@ -555,6 +556,9 @@ mod tests {
             write(f, &format!("{f}\n{body}"));
         }
         git(&["add", "."]);
+        // a submodule that was never checked out: an empty folder, its commit in the tree
+        std::fs::create_dir_all(dir.join("libs/sub")).unwrap();
+        git(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,libs/sub"]);
         git(&["commit", "-qm", "init"]);
         git(&["checkout", "-q", "-b", "other"]);
         write("conf.txt", "theirs\n");
