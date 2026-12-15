@@ -354,6 +354,13 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
                     return;
                 }
             };
+            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
+            // a changed picture: Before | After instead of "binary file" (Space stages it whole)
+            if fd.binary && crate::imgdiff::is_image(&e.path) {
+                let inner = panel(f, app, area, Focus::CDiff, &title, "picture");
+                let (old, new) = app.change_pictures(side, &e);
+                return draw_pictures(f, app, inner, old, new);
+            }
             let picks = App::picks(fd);
             app.dcur = app.dcur.min(picks.len().saturating_sub(1));
             // row index of every pick: each hunk is a separator + its lines
@@ -377,7 +384,6 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             let footer = if app.vstart.is_some() { format!("{} lines selected", b - a + 1) } else if fd.binary { "binary".into() } else { String::new() };
             let mut rows: Vec<DRow> = Vec::new();
             file_rows(fd, false, &mut app.hl, &mut rows);
-            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
             let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
             let ih = inner.height as usize;
             // long lines wrap: scrolling and the cursor work in screen rows
@@ -411,6 +417,87 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             if matches!(fd.hunks.first().and_then(|h| h.lines.first()).map(|l| l.kind), Some(LineKind::Context)) || fd.hunks.is_empty() {
                 // nothing extra
             }
+        }
+    }
+}
+
+/// A changed picture in a diff panel: Before | After side by side (one copy when the file is
+/// added / deleted), each fitted to its half, its size and weight under it.
+pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Option<crate::imgdiff::Src>, new: Option<crate::imgdiff::Src>) {
+    use crate::imgdiff;
+    if inner.width < 16 || inner.height < 4 {
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("picture — make the panel bigger to see it", st(FAINT))]);
+        return;
+    }
+    let both = old.is_some() && new.is_some();
+    let sides: Vec<(&str, Color, imgdiff::Src)> = match (old, new) {
+        (Some(o), Some(n)) => vec![("Before", RED, o), ("After", ADD_FG, n)],
+        (Some(o), None) => vec![("Deleted", RED, o)],
+        (None, Some(n)) => vec![("Added", ADD_FG, n)],
+        (None, None) => return,
+    };
+    const GAP: u16 = 2;
+    let col_w = if both { inner.width.saturating_sub(2 + GAP) / 2 } else { inner.width.saturating_sub(2) };
+    // the pictures, a blank row, then the captions
+    let rows = inner.height.saturating_sub(2);
+    let caption_y = inner.bottom() - 1;
+    let font = app.picker.font_size();
+    let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
+    // the iTerm2 protocol gets a 2× picture (sharp on Retina), like the graph
+    let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
+    let wd = app.data.workdir.clone();
+    let hidden = overlay_open(app);
+    for (k, (label, color, src)) in sides.into_iter().enumerate() {
+        let x0 = inner.x + 1 + k as u16 * (col_w + GAP);
+        let area = Rect { x: x0, y: inner.y, width: col_w, height: rows };
+        let centre = |f: &mut Frame, y: u16, segs: &[(&str, Style)]| {
+            let w: usize = segs.iter().map(|(s, _)| s.width()).sum();
+            let x = x0 + col_w.saturating_sub(w as u16) / 2;
+            put(f, x, y, col_w.saturating_sub(x - x0), segs);
+        };
+        let info = match app.imgs.get(&wd, &src) {
+            None => {
+                centre(f, area.y + area.height / 2, &[("loading…", st(FAINT))]);
+                String::new()
+            }
+            Some(Err(e)) => {
+                centre(f, area.y + area.height / 2, &[(&format!("can't show it: {e}"), st(FAINT))]);
+                String::new()
+            }
+            Some(Ok(pic)) => {
+                let (c, r) = imgdiff::fit(pic.width, pic.height, area.width, area.height, cell);
+                let rect = Rect { x: area.x + (area.width - c) / 2, y: area.y + (area.height - r) / 2, width: c, height: r };
+                let key = (src.clone(), c, r);
+                let at = match app.img_protos.iter().position(|(k, _)| *k == key) {
+                    Some(i) => Some(i),
+                    None => {
+                        let img = imgdiff::picture(&pic, c, r, (cell.0 * scale, cell.1 * scale));
+                        let size = ratatui::layout::Size::new(c, r);
+                        let proto = if scale > 1.0 {
+                            crate::termimg::iterm2_in_cells(&img, size).map(|data| ratatui_image::protocol::Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data, size, is_tmux: false }))
+                        } else {
+                            app.picker.new_protocol(img, size, ratatui_image::Resize::Fit(None)).ok()
+                        };
+                        proto.map(|p| {
+                            if app.img_protos.len() >= 4 {
+                                app.img_protos.remove(0);
+                            }
+                            app.img_protos.push((key, p));
+                            app.img_protos.len() - 1
+                        })
+                    }
+                };
+                // a popup / the command bar on top: the picture would stay above it
+                if !hidden && let Some(i) = at {
+                    f.render_widget(ratatui_image::Image::new(&app.img_protos[i].1), rect);
+                }
+                format!("{}×{} · {}", pic.width, pic.height, imgdiff::size_text(pic.bytes))
+            }
+        };
+        if info.is_empty() {
+            centre(f, caption_y, &[(label, bold(color))]);
+        } else {
+            centre(f, caption_y, &[(label, bold(color)), ("  ", st(DIM)), (&info, st(DIM))]);
         }
     }
 }

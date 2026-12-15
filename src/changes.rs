@@ -443,6 +443,25 @@ impl App {
         out
     }
 
+    /// The two copies of a changed picture: staged = last commit → index, unstaged = index →
+    /// disk, a new file = the disk only (`None`: that side has no copy).
+    pub fn change_pictures(&self, side: Side, e: &Entry) -> (Option<crate::imgdiff::Src>, Option<crate::imgdiff::Src>) {
+        use crate::imgdiff::Src;
+        let wd = &self.data.workdir;
+        if side.staged() {
+            let old = if e.x == 'A' { None } else { self.data.head_id.map(|h| Src::Rev(h, e.orig.clone().unwrap_or_else(|| e.path.clone()))) };
+            let new = (e.x != 'D').then(|| Src::Index(e.path.clone(), self.status_gen));
+            (old, new)
+        } else if e.untracked {
+            (None, Some(Src::work(wd, &e.path)))
+        } else {
+            // intent-to-add (`add -N`): the index holds an empty file, nothing to show
+            let old = (e.y != 'A').then(|| Src::Index(e.path.clone(), self.status_gen));
+            let new = (e.y != 'D').then(|| Src::work(wd, &e.path));
+            (old, new)
+        }
+    }
+
     pub fn work_diff(&mut self, side: Side, path: &str) -> WorkDiff {
         let key = (side, path.to_string());
         if let Some(d) = self.work_diffs.get(&key) {

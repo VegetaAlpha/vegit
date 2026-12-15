@@ -1964,8 +1964,19 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         _ => None,
     };
     let title = file.map(|fd| format!("Diff · {}", fd.path)).unwrap_or_else(|| "Diff".into());
-    let footer = if file.is_some() { format!("{}{}", if app.split { "split" } else { "unified" }, if app.ignore_ws { " · ignoring whitespace" } else { "" }) } else { String::new() };
+    // a changed picture: Before | After instead of "binary file"
+    let pictures = file.filter(|fd| fd.binary && crate::imgdiff::is_image(&fd.path)).and_then(|fd| app.commit_pictures(fd));
+    let footer = if pictures.is_some() {
+        "picture".to_string()
+    } else if file.is_some() {
+        format!("{}{}", if app.split { "split" } else { "unified" }, if app.ignore_ws { " · ignoring whitespace" } else { "" })
+    } else {
+        String::new()
+    };
     let inner = panel(f, app, area, Focus::Diff, &title, &footer);
+    if let Some((old, new)) = pictures {
+        return crate::ui2::draw_pictures(f, app, inner, old, new);
+    }
     let Some(fd) = file else { return };
     let mut rows = Vec::new();
     file_rows(fd, app.split, &mut app.hl, &mut rows);
