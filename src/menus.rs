@@ -76,8 +76,8 @@ impl App {
             }
             Act::ViewChanges => {
                 self.view = View::Changes;
-                if !self.status_fresh() {
-                    self.refresh_status();
+                if !self.status_fresh() && !self.status_reading() && !self.local_busy() {
+                    self.refresh_status_bg();
                 }
                 self.focus = if self.status.conflicts() > 0 { Focus::CDiff } else { Focus::Unstaged };
                 if self.status.conflicts() > 0 {
@@ -339,35 +339,23 @@ impl App {
             Act::Stage(p) => self.stage_paths(&p),
             Act::Unstage(p) => self.unstage_paths(&p),
             Act::StageAll => {
-                if self.git_logged(&["add", "-A"]).is_some() {
-                    self.toast("Staged everything");
-                }
-                self.refresh_status();
+                self.queue_git(&["add", "-A"], "staging…", Some("Staged everything"));
+                let all: Vec<String> = self.status.entries.iter().map(|e| e.path.clone()).collect();
+                self.show_staged_now(&all, true);
             }
             Act::UnstageAll => {
-                let ok = if self.data.head_id.is_some() { self.git_logged(&["reset", "-q"]) } else { self.git_logged(&["rm", "--cached", "-r", "-q", "."]) };
-                if ok.is_some() {
-                    self.toast("Unstaged everything");
-                }
-                self.refresh_status();
+                let args: &[&str] = if self.data.head_id.is_some() { &["reset", "-q"] } else { &["rm", "--cached", "-r", "-q", "."] };
+                self.queue_git(args, "unstaging…", Some("Unstaged everything"));
+                let all: Vec<String> = self.status.entries.iter().map(|e| e.path.clone()).collect();
+                self.show_staged_now(&all, false);
             }
             Act::Discard(p) => self.discard_paths(&p),
             Act::DiscardMenu => self.discard_menu(),
-            Act::DiscardAllUnstaged => {
-                self.git_logged(&["checkout", "--", "."]);
-                self.toast("Discarded all unstaged changes to tracked files");
-                self.refresh_status();
-            }
-            Act::DiscardUntracked => {
-                self.git_logged(&["clean", "-f", "-d", "-q"]);
-                self.toast("Deleted untracked files");
-                self.refresh_status();
-            }
+            Act::DiscardAllUnstaged => self.queue_git(&["checkout", "--", "."], "discarding…", Some("Discarded all unstaged changes to tracked files")),
+            Act::DiscardUntracked => self.queue_git(&["clean", "-f", "-d", "-q"], "deleting…", Some("Deleted untracked files")),
             Act::DiscardEverything => {
-                self.git_logged(&["reset", "--hard", "-q"]);
-                self.git_logged(&["clean", "-f", "-d", "-q"]);
-                self.toast("Working tree is clean");
-                self.refresh_status();
+                self.queue_git(&["reset", "--hard", "-q"], "discarding…", None);
+                self.queue_git(&["clean", "-f", "-d", "-q"], "discarding…", Some("Working tree is clean"));
             }
             Act::Ignore(p) => self.ignore_path(&p),
             Act::CommitForm(amend) => self.open_commit(amend),
@@ -377,7 +365,11 @@ impl App {
                 self.open_commit(amend);
             }
             Act::QuickCommit(m) => {
-                self.refresh_status();
+                if self.local_busy() {
+                    self.finish_local();
+                } else {
+                    self.refresh_status();
+                }
                 if self.status.staged().next().is_none() && self.status.op.is_none() {
                     if self.status.entries.is_empty() {
                         return self.toast("Nothing to commit");
