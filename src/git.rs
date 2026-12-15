@@ -16,6 +16,19 @@ use anyhow::{Result, bail};
 
 static ENV: OnceLock<Vec<(String, String)>> = OnceLock::new();
 
+/// A path to hand to git (an argument or a variable such as `GIT_INDEX_FILE`). On Windows
+/// `canonicalize` gives `\\?\C:\…`, a form Git for Windows can't open.
+pub fn arg_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => p.to_path_buf(),
+    }
+}
+
 /// Path of our own executable, quoted for git's `sh -c` (Git for Windows ships a sh too).
 pub fn self_cmd() -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vegit"));
@@ -253,6 +266,33 @@ pub fn rewrite_todo(todo: &str, plan: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paths_handed_to_git_can_be_opened() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(super::arg_path(Path::new(r"\\?\C:\repo\.git\x")), PathBuf::from(r"C:\repo\.git\x"));
+        assert_eq!(super::arg_path(Path::new(r"\\?\UNC\server\share\x")), PathBuf::from(r"\\server\share\x"));
+        assert_eq!(super::arg_path(Path::new("/private/var/repo/.git/x")), PathBuf::from("/private/var/repo/.git/x"));
+
+        // the git dir as vegit holds it (canonicalized), used the two ways vegit does
+        let dir = std::env::temp_dir().join(format!("vegit-argpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str], index: &Path| std::process::Command::new("git").current_dir(&dir).env("GIT_INDEX_FILE", index).args(args).output().unwrap();
+        let git_dir_raw = dir.join(".git");
+        assert!(git(&["init", "-q"], &git_dir_raw.join("index")).status.success());
+        let git_dir = std::fs::canonicalize(&git_dir_raw).unwrap();
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        let list = git_dir.join("vegit-test-list");
+        std::fs::write(&list, "a.txt\0").unwrap();
+        let index = super::arg_path(&git_dir.join("vegit-test-index"));
+        let from_file = format!("--pathspec-from-file={}", super::arg_path(&list).display());
+        let added = git(&["add", &from_file, "--pathspec-file-nul"], &index);
+        let listed = git(&["ls-files"], &index);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(added.status.success(), "{}", String::from_utf8_lossy(&added.stderr));
+        assert_eq!(String::from_utf8_lossy(&listed.stdout), "a.txt\n");
+    }
+
     use super::*;
 
     #[test]

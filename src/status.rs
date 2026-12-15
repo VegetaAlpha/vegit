@@ -354,9 +354,10 @@ fn load_in_process(workdir: &Path) -> anyhow::Result<Status> {
         let e = tracked.entry(path.clone()).or_insert_with(|| blank(path));
         (e.x, e.y, e.orig, e.conflict) = (x, y, None, true);
     }
-    // intent-to-add files are "not staged" for git, though the index holds them
+    // intent-to-add files are "not staged" for git, though the index holds them (a "both added"
+    // conflict is `AA` too: it stays)
     for e in tracked.values_mut() {
-        if e.y == 'A' && e.x == 'A' {
+        if e.y == 'A' && e.x == 'A' && !e.conflict {
             e.x = '.';
         }
     }
@@ -398,7 +399,8 @@ fn conflict_letters(c: gix::status::plumbing::index_as_worktree::Conflict) -> (c
 }
 
 /// Folders that are new as a whole (`git status --untracked-files=normal` lists them as
-/// `dir/`): the outermost folder of an untracked file that holds no tracked file.
+/// `dir/`): the outermost folder of an untracked file that holds no tracked file; an untracked
+/// entry that is itself a folder (a repository inside this one: `inner/`) counts too.
 fn untracked_dirs(repo: &gix::Repository, entries: &[Entry]) -> anyhow::Result<HashSet<String>> {
     let index = repo.index_or_empty()?;
     let mut tracked_dirs: HashSet<&str> = HashSet::new();
@@ -415,14 +417,13 @@ fn untracked_dirs(repo: &gix::Repository, entries: &[Entry]) -> anyhow::Result<H
     let mut out = HashSet::new();
     for e in entries.iter().filter(|e| e.untracked) {
         let path = e.path.trim_end_matches('/');
-        let mut end = 0;
-        while let Some(i) = path[end..].find('/') {
-            let dir = &path[..end + i];
-            if !tracked_dirs.contains(dir) {
-                out.insert(dir.to_string());
-                break;
-            }
-            end += i + 1;
+        // the folders above it, outermost first, then the entry itself when it is a folder
+        let mut dirs: Vec<&str> = path.match_indices('/').map(|(i, _)| &path[..i]).collect();
+        if e.path.ends_with('/') {
+            dirs.push(path);
+        }
+        if let Some(d) = dirs.into_iter().find(|d| !tracked_dirs.contains(d)) {
+            out.insert(d.to_string());
         }
     }
     Ok(out)
@@ -441,7 +442,8 @@ fn head_dirs(repo: &gix::Repository) -> anyhow::Result<HashSet<String>> {
     }
     let mut rec = gix::traverse::tree::Recorder::default();
     tree.traverse().breadthfirst(&mut rec)?;
-    let dirs: HashSet<String> = rec.records.iter().filter(|r| r.mode.is_tree()).map(|r| r.filepath.to_str_lossy().into_owned()).collect();
+    // a submodule is listed too, as `git ls-tree -r -d` does
+    let dirs: HashSet<String> = rec.records.iter().filter(|r| r.mode.is_tree() || r.mode.is_commit()).map(|r| r.filepath.to_str_lossy().into_owned()).collect();
     if let Ok(mut c) = CACHE.lock() {
         *c = Some((key.0, key.1, dirs.clone()));
     }
@@ -554,6 +556,9 @@ mod tests {
             write(f, &format!("{f}\n{body}"));
         }
         git(&["add", "."]);
+        // a submodule that was never checked out: an empty folder, its commit in the tree
+        std::fs::create_dir_all(dir.join("libs/sub")).unwrap();
+        git(&["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,libs/sub"]);
         git(&["commit", "-qm", "init"]);
         git(&["checkout", "-q", "-b", "other"]);
         write("conf.txt", "theirs\n");
@@ -561,6 +566,15 @@ mod tests {
         git(&["checkout", "-q", "main"]);
         write("conf.txt", "ours\n");
         git(&["commit", "-qam", "ours"]);
+        // both branches add the same new file: a "both added" (AA) conflict
+        git(&["checkout", "-q", "other"]);
+        write("added-both.txt", "theirs\n");
+        git(&["add", "added-both.txt"]);
+        git(&["commit", "-qm", "theirs adds"]);
+        git(&["checkout", "-q", "main"]);
+        write("added-both.txt", "ours\n");
+        git(&["add", "added-both.txt"]);
+        git(&["commit", "-qm", "ours adds"]);
         let _ = std::process::Command::new("git").current_dir(&dir).args(["merge", "-q", "other"]).output();
         write("mod.txt", "changed\n");
         write("staged.txt", "staged\n");
@@ -578,9 +592,14 @@ mod tests {
         write("untracked.txt", "u\n");
         write("fresh/dir/x.txt", "x\n");
         write("old/y.txt", "y\n");
+        // an untracked repository inside: `? inner/`, a new folder
+        std::fs::create_dir_all(dir.join("inner")).unwrap();
+        let o = std::process::Command::new("git").current_dir(dir.join("inner")).args(["init", "-q"]).output().unwrap();
+        assert!(o.status.success());
         let got = view(&load_cli(&dir, &dir.join(".git"))).0;
         let has = |p: &str, x: char, y: char| got.iter().any(|e| e.0 == p && e.2 == x && e.3 == y);
         assert!(has("conf.txt", 'U', 'U') && has("moved.txt", 'R', '.') && has("ita.txt", '.', 'A') && has("both.txt", 'M', 'M'), "{got:#?}");
+        assert!(has("added-both.txt", 'A', 'A') && has("inner/", '?', '?'), "{got:#?}");
         assert!(has("gone.txt", '.', 'D') && has("rm-staged.txt", 'D', '.') && has("fresh/dir/x.txt", '?', '?'), "{got:#?}");
         assert_same(&dir);
         let _ = std::fs::remove_dir_all(&dir);
