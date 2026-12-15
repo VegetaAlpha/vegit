@@ -33,6 +33,20 @@ pub fn expand_home(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// A path typed or pasted into a form: quotes around it dropped (Windows Terminal adds them to a
+/// dragged folder), `\ ` → ` ` (iTerm2 / Terminal.app escape spaces in a dragged path; not on
+/// Windows, where `\` separates folders), `~` expanded.
+pub fn typed_path(p: &str) -> PathBuf {
+    let mut p = p.trim();
+    for q in ['"', '\''] {
+        if p.len() >= 2 && p.starts_with(q) && p.ends_with(q) {
+            p = &p[1..p.len() - 1];
+        }
+    }
+    let p = if cfg!(windows) { p.to_string() } else { p.replace("\\ ", " ") };
+    expand_home(&p)
+}
+
 /// A folder git can clone into: missing, or empty.
 pub fn free(dest: &Path) -> bool {
     match std::fs::read_dir(dest) {
@@ -44,6 +58,16 @@ pub fn free(dest: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_paths() {
+        assert_eq!(typed_path("  '/tmp/a b'  "), PathBuf::from("/tmp/a b"));
+        assert_eq!(typed_path("\"/tmp/a b\""), PathBuf::from("/tmp/a b"));
+        if !cfg!(windows) {
+            assert_eq!(typed_path("/Users/me/My\\ Repo"), PathBuf::from("/Users/me/My Repo"));
+        }
+        assert_eq!(typed_path("/x/y"), PathBuf::from("/x/y"));
+    }
 
     #[test]
     fn names_from_urls() {

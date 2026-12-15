@@ -614,7 +614,7 @@ pub(crate) fn hints(app: &mut App) -> Vec<(&'static str, String)> {
         return h(&[("↑↓", "scroll"), ("Esc", "close")]);
     }
     if app.start {
-        return h(&[("↑↓", "select"), ("Enter", "open"), ("c", "clone a repository"), ("q", "quit")]);
+        return h(&[("↑↓", "select"), ("Enter", "open"), ("o", "open a folder"), ("c", "clone"), ("q", "quit")]);
     }
     if app.search.as_ref().is_some_and(|s| s.typing) {
         return h(&[("Enter", "search"), ("Tab", "message ↔ code content"), ("Esc", "cancel")]);

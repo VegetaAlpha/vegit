@@ -1,6 +1,6 @@
 //! Application state, the event loop, keys and mouse.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -298,6 +298,8 @@ pub struct App {
     pub sel_s: String,
     pub idx_s: usize,
     pub off_s: usize,
+    /// the Unstaged / Staged lists keep the selected row in view (off after a mouse scroll)
+    pub ch_follow: bool,
     pub last_side: Side,
     pub range_f: Option<(Side, String)>,
     pub work_diffs: HashMap<(Side, String), WorkDiff>,
@@ -366,7 +368,7 @@ pub struct App {
     pub redo: Vec<Snap>,
     watcher: Option<notify::RecommendedWatcher>,
     /// file-system changes: (when, touches refs)
-    fs_rx: Option<Receiver<(Instant, bool)>>,
+    fs_rx: Option<Receiver<FsEvent>>,
     fs_dirty: Option<(Instant, bool)>,
     quiet_until: Instant,
     last_status: Instant,
@@ -376,6 +378,18 @@ pub struct App {
     status_read: Instant,
     refs_read: Instant,
     counts_rx: Option<Receiver<status::Counts>>,
+    /// a status read on a thread: when it started, the paths it is about (see `local_scope`),
+    /// and the result
+    status_rx: Option<(Instant, Option<HashSet<String>>, Receiver<Status>)>,
+    /// the only paths the queued commands (and the watcher meanwhile) changed: after them only
+    /// these need new line counts and diffs; `None` when that is not known
+    pub local_scope: Option<HashSet<String>>,
+    /// stage / unstage / discard / stash commands: run in the background one at a time, in order
+    pub local_q: VecDeque<(Vec<String>, String, After)>,
+    pub local_running: bool,
+    /// read the status again / reload (a stash moved refs) when the queue is done
+    pub local_status: bool,
+    pub local_reload: bool,
     last_click: (Instant, u16, u16),
     /// mouse text selection: where a left-button drag started (and the panel inside)
     drag: Option<(u16, u16, Rect)>,
@@ -471,6 +485,7 @@ impl App {
             sel_s: String::new(),
             idx_s: 0,
             off_s: 0,
+            ch_follow: true,
             last_side: Side::Unstaged,
             range_f: None,
             work_diffs: HashMap::new(),
@@ -528,6 +543,12 @@ impl App {
             status_read: Instant::now(),
             refs_read: Instant::now(),
             counts_rx: None,
+            status_rx: None,
+            local_scope: None,
+            local_q: VecDeque::new(),
+            local_running: false,
+            local_status: false,
+            local_reload: false,
             last_click: (Instant::now() - Duration::from_secs(5), 0, 0),
             drag: None,
             text_sel: None,
@@ -713,9 +734,12 @@ impl App {
                 }
             }
             input = false;
-            let wait = if !self.busy.is_empty() {
+            // a queued stage / a status read finishes in a moment: show it as soon as it is there
+            let wait = if self.local_busy() || self.status_rx.is_some() {
+                16
+            } else if !self.busy.is_empty() {
                 90
-            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || !self.diff_wanted.is_empty() {
+            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || self.status_rx.is_some() || !self.diff_wanted.is_empty() {
                 60
             } else {
                 250
@@ -738,7 +762,8 @@ impl App {
                 }
             }
             if !self.busy.is_empty() {
-                self.spin = self.spin.wrapping_add(1);
+                // one frame per 90 ms, however often the loop runs
+                self.spin = self.busy_since.map_or(self.spin.wrapping_add(1), |t| (t.elapsed().as_millis() / 90) as usize);
             }
             if let Some((path, line)) = self.open_editor.take() {
                 self.run_editor(terminal, &path, line)?;
@@ -753,6 +778,9 @@ impl App {
 
     /// Jobs, password prompts, PR info and file-system changes.
     fn drain_background(&mut self) {
+        // file changes first: a queued command finishing below must know what else changed
+        self.drain_fs_events();
+        self.drain_status();
         self.drain_diffs();
         let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
         for d in done {
@@ -770,39 +798,63 @@ impl App {
         let counted = self.counts_rx.as_ref().map(|rx| rx.try_recv());
         match counted {
             Some(Ok(c)) => {
-                self.status.counts_u = c.unstaged;
-                self.status.counts_s = c.staged;
+                match &c.only {
+                    Some(paths) => {
+                        for p in paths {
+                            self.status.counts_u.remove(p);
+                            self.status.counts_s.remove(p);
+                        }
+                        self.status.counts_u.extend(c.unstaged);
+                        self.status.counts_s.extend(c.staged);
+                    }
+                    None => {
+                        self.status.counts_u = c.unstaged;
+                        self.status.counts_s = c.staged;
+                    }
+                }
                 self.status_gen += 1;
                 self.counts_rx = None;
             }
             Some(Err(mpsc::TryRecvError::Disconnected)) => self.counts_rx = None,
             _ => {}
         }
-        if let Some(rx) = &self.fs_rx {
-            for (t, refs) in rx.try_iter() {
-                self.last_change = Some(self.last_change.map_or(t, |c| c.max(t)));
-                // already in what was read after it
-                if t < self.status_read && (!refs || t < self.refs_read) {
-                    continue;
-                }
-                if Instant::now() < self.quiet_until {
-                    continue;
-                }
-                let r = self.fs_dirty.map(|(_, r)| r).unwrap_or(false) || refs;
-                self.fs_dirty = Some((t, r));
-            }
-        }
         if let Some((t, refs)) = self.fs_dirty
             && t.elapsed() > Duration::from_millis(350)
             && self.last_status.elapsed() > Duration::from_millis(800)
             && self.busy.is_empty()
+            && self.status_rx.is_none()
         {
+            // another program changes the repo (an editor, a script): never freeze for it
             self.fs_dirty = None;
             if refs {
-                self.reload();
+                self.reload_with(true);
             } else {
-                self.refresh_status();
+                self.refresh_status_bg();
             }
+        }
+    }
+
+    fn drain_fs_events(&mut self) {
+        let Some(rx) = &self.fs_rx else { return };
+        let events: Vec<FsEvent> = rx.try_iter().collect();
+        for (t, refs, touched) in events {
+            // a change while the queue runs that is not one of its paths: count everything again
+            if self.local_busy()
+                && let Some(scope) = &self.local_scope
+                && !touched.as_ref().is_some_and(|ps| ps.iter().all(|p| in_scope(scope, p)))
+            {
+                self.local_scope = None;
+            }
+            self.last_change = Some(self.last_change.map_or(t, |c| c.max(t)));
+            // already in what was read after it
+            if t < self.status_read && (!refs || t < self.refs_read) {
+                continue;
+            }
+            if Instant::now() < self.quiet_until {
+                continue;
+            }
+            let r = self.fs_dirty.map(|(_, r)| r).unwrap_or(false) || refs;
+            self.fs_dirty = Some((t, r));
         }
     }
 
@@ -920,6 +972,11 @@ impl App {
 
     /// Re-read refs, history, stashes, worktrees and status after a change.
     pub fn reload(&mut self) {
+        self.reload_with(false);
+    }
+
+    /// `bg_status`: read the status on a thread (the old list stays until then).
+    pub fn reload_with(&mut self, bg_status: bool) {
         let keep = self.data.commits.get(self.sel).map(|c| c.id);
         let started = Instant::now();
         match repo::open(&self.data.workdir) {
@@ -949,7 +1006,11 @@ impl App {
                 self.drain_first_batch();
                 self.load_extras();
                 self.rebuild_side();
-                self.refresh_status();
+                if bg_status {
+                    self.refresh_status_bg();
+                } else {
+                    self.refresh_status();
+                }
                 self.quiet_until = Instant::now() + Duration::from_millis(700);
                 if self.stash_commit.as_ref().is_some_and(|s| !self.stashes.iter().any(|x| x.id == s.id)) {
                     self.stash_commit = None;
@@ -968,8 +1029,61 @@ impl App {
 
     pub fn refresh_status(&mut self) {
         let started = Instant::now();
-        let mut st = status::load(&self.data.workdir, &self.data.git_dir);
+        let st = status::load(&self.data.workdir, &self.data.git_dir);
+        self.status_rx = None;
+        self.apply_status(st, started, None);
+    }
+
+    /// Read the status on a thread: the old list stays until the new one comes.
+    pub fn refresh_status_bg(&mut self) {
+        self.refresh_status_bg_for(None);
+    }
+
+    /// `scope`: only these paths changed since the last read (see `local_scope`).
+    pub fn refresh_status_bg_for(&mut self, scope: Option<HashSet<String>>) {
+        let (tx, rx) = mpsc::channel();
+        let (workdir, git_dir) = (self.data.workdir.clone(), self.data.git_dir.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(status::load(&workdir, &git_dir));
+        });
+        self.status_rx = Some((Instant::now(), scope, rx));
+    }
+
+    /// A first command goes into the queue: from now on note which paths change. A read still
+    /// running for an earlier batch is replaced at the end, so its paths carry over.
+    pub fn begin_local_scope(&mut self) {
+        self.local_scope = match &self.status_rx {
+            Some((_, scope, _)) => scope.clone(),
+            None => Some(HashSet::new()),
+        };
+    }
+
+    pub fn status_reading(&self) -> bool {
+        self.status_rx.is_some()
+    }
+
+    fn drain_status(&mut self) {
+        let Some((started, _, rx)) = &self.status_rx else { return };
+        let started = *started;
+        match rx.try_recv() {
+            Ok(st) => {
+                let scope = self.status_rx.take().and_then(|(_, s, _)| s);
+                // read before a queued command ran: the queue reads again when it is done
+                if st.workdir == self.data.workdir && !self.local_busy() {
+                    self.apply_status(st, started, scope);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.status_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// `scope`: only these paths changed, so the other line counts and diffs are still right.
+    fn apply_status(&mut self, mut st: Status, started: Instant, scope: Option<HashSet<String>>) {
         let same_repo = self.status.workdir == st.workdir;
+        // a rename pairs two paths (its counts come from both); a full count still running
+        // would be lost; too many paths make too long a command line
+        let scope = scope.filter(|s| same_repo && self.counts_rx.is_none() && s.len() <= 100 && !touches_rename(&self.status, &st, s));
         if st.entries.is_empty() {
             self.counts_rx = None;
         } else {
@@ -978,8 +1092,10 @@ impl App {
                 st.counts_u = std::mem::take(&mut self.status.counts_u);
                 st.counts_s = std::mem::take(&mut self.status.counts_s);
             }
-            let untracked = st.entries.iter().filter(|e| e.untracked).map(|e| e.path.clone()).collect();
-            self.counts_rx = Some(status::spawn_counts(&self.data.workdir, untracked));
+            let wanted = |p: &String| scope.as_ref().is_none_or(|s| s.contains(p));
+            let untracked = st.entries.iter().filter(|e| e.untracked && wanted(&e.path)).map(|e| e.path.clone()).collect();
+            let only = scope.as_ref().map(|s| s.iter().cloned().collect());
+            self.counts_rx = Some(status::spawn_counts(&self.data.workdir, untracked, only));
         }
         self.status = st;
         self.status_read = started;
@@ -996,7 +1112,10 @@ impl App {
         } else if self.splitting.take().is_some() || sf.exists() {
             let _ = std::fs::remove_file(&sf);
         }
-        self.clear_work_diffs();
+        match &scope {
+            Some(paths) => self.forget_diffs(paths),
+            None => self.clear_work_diffs(),
+        }
         if !same_repo {
             self.work_diffs_old.clear();
         }
@@ -1621,8 +1740,14 @@ impl App {
                 }
             }
             Focus::Diff => self.move_in(Focus::Diff, d),
-            Focus::Unstaged => self.off_u = add(self.off_u),
-            Focus::Staged => self.off_s = add(self.off_s),
+            Focus::Unstaged => {
+                self.ch_follow = false;
+                self.off_u = add(self.off_u);
+            }
+            Focus::Staged => {
+                self.ch_follow = false;
+                self.off_s = add(self.off_s);
+            }
             Focus::CDiff => {
                 if let Some(cv) = &mut self.conflict {
                     cv.off = (cv.off as isize + d).max(0) as usize;
@@ -2901,7 +3026,7 @@ impl App {
     pub fn wait_reads(&mut self, max: Duration) -> bool {
         let end = Instant::now() + max;
         let mut waited = false;
-        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some()) && Instant::now() < end {
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some() || self.status_rx.is_some()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
             self.drain_background();
             waited = true;
@@ -2909,10 +3034,25 @@ impl App {
         waited
     }
 
+    /// Wait for the queued stage / unstage / stash commands, then read the status they left.
+    pub fn finish_local(&mut self) {
+        if !self.local_busy() {
+            return;
+        }
+        while self.local_busy() {
+            match self.job_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(d) => self.job_done(d),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        self.refresh_status();
+    }
+
     /// Snapshot testing: wait until background jobs are done (and handle their results).
     pub fn wait_jobs(&mut self, max: Duration) {
         let end = Instant::now() + max;
-        while !self.job_after.is_empty() && Instant::now() < end {
+        while (!self.job_after.is_empty() || self.status_rx.is_some()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(20));
             self.drain_background();
             // git asks something: the next keys answer it
@@ -2927,12 +3067,13 @@ impl App {
 /// Pass on the file-system events that can change what vegit shows, as (when, touches refs).
 /// Changes in folders git ignores are dropped: a game editor or a build writing its cache all
 /// the time would otherwise make vegit re-read the status again and again.
-fn filter_fs_events(workdir: &Path, git_dir: &Path, raw: Receiver<(Instant, Vec<PathBuf>)>, tx: Sender<(Instant, bool)>) {
+fn filter_fs_events(workdir: &Path, git_dir: &Path, raw: Receiver<(Instant, Vec<PathBuf>)>, tx: Sender<FsEvent>) {
     let repo = gix::open(workdir).ok();
     let mut excludes = repo.as_ref().and_then(exclude_stack);
     for (t, paths) in raw {
         let mut refs = false;
         let mut any = false;
+        let mut touched = Some(Vec::new());
         for p in &paths {
             let s = p.to_string_lossy();
             if s.contains("/.git/objects") || s.contains("\\.git\\objects") || s.ends_with(".lock") || s.contains("vegit-") {
@@ -2947,24 +3088,47 @@ fn filter_fs_events(workdir: &Path, git_dir: &Path, raw: Receiver<(Instant, Vec<
                 if rel == "info/exclude" {
                     excludes = repo.as_ref().and_then(exclude_stack);
                 }
+                // a stage only rewrites the index; anything else in the git dir has no path
+                if !rel.is_empty() && rel != "index" {
+                    touched = None;
+                }
                 continue;
             }
             if p.file_name().is_some_and(|n| n == ".gitignore") {
                 any = true;
+                touched = None;
                 excludes = repo.as_ref().and_then(exclude_stack);
                 continue;
             }
-            if let (Some(r), Some(ex), Ok(rel)) = (&repo, excludes.as_mut(), p.strip_prefix(workdir))
+            let Ok(rel) = p.strip_prefix(workdir) else { continue };
+            if let (Some(r), Some(ex)) = (&repo, excludes.as_mut())
                 && ignored(r, ex, rel, p.is_dir())
             {
                 continue;
             }
             any = true;
+            if let Some(t) = touched.as_mut() {
+                t.push(rel.to_string_lossy().replace('\\', "/"));
+            }
         }
-        if any && tx.send((t, refs)).is_err() {
+        if any && tx.send((t, refs, touched)).is_err() {
             break;
         }
     }
+}
+
+/// A file-system change: when, whether refs moved, and the worktree paths it touched (`None`
+/// when it touched something no path stands for: the git dir besides the index, a .gitignore).
+type FsEvent = (Instant, bool, Option<Vec<String>>);
+
+/// The path is one of `scope`, a folder holding one of them, or inside one (a submodule).
+fn in_scope(scope: &HashSet<String>, path: &str) -> bool {
+    scope.contains(path) || scope.iter().any(|s| s.strip_prefix(path).is_some_and(|r| r.starts_with('/')) || path.strip_prefix(s.as_str()).is_some_and(|r| r.starts_with('/')))
+}
+
+/// A rename pairs two paths: its counts and diff depend on both, so a path scope can't cover it.
+fn touches_rename(old: &Status, new: &Status, scope: &HashSet<String>) -> bool {
+    old.entries.iter().chain(&new.entries).any(|e| e.orig.as_ref().is_some_and(|o| scope.contains(o) || scope.contains(&e.path)))
 }
 
 fn exclude_stack(repo: &gix::Repository) -> Option<gix::AttributeStack<'_>> {
@@ -3045,6 +3209,16 @@ fn sha_prefix(id: &ObjectId, q: &str) -> bool {
 
 #[cfg(test)]
 mod watch_tests {
+    #[test]
+    fn path_scope_covers_folders_and_submodules() {
+        let scope: std::collections::HashSet<String> = ["a/b.txt".to_string(), "assets/kit".to_string()].into();
+        assert!(super::in_scope(&scope, "a/b.txt"));
+        assert!(super::in_scope(&scope, "a"));
+        assert!(super::in_scope(&scope, "assets/kit/x.ts"));
+        assert!(!super::in_scope(&scope, "a/bc.txt"));
+        assert!(!super::in_scope(&scope, "c.txt"));
+    }
+
     use super::*;
 
     fn files(dir: &Path, root: &Path, out: &mut Vec<PathBuf>) {

@@ -4,7 +4,7 @@
 #
 # Downloads the x64 zip from GitHub Releases, checks it against SHA256SUMS.txt, puts
 # vegit.exe in %LOCALAPPDATA%\Programs\vegit and adds that folder to the user's PATH.
-# Run it again to update. Set $env:VEGIT_VERSION = 'v0.1.2' first to pick a version.
+# Run it again to update. Set $env:VEGIT_VERSION = 'v0.1.3' first to pick a version.
 
 & {
     $ErrorActionPreference = 'Stop'

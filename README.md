@@ -59,10 +59,13 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
   address, or a token (the user name is filled in). vegit never stores a password —
   git's own credential helper does.
 
-### Clone
+### Open and clone
 
-- `vegit clone URL [FOLDER]`, or start vegit outside a repository: a start screen to
-  clone one or open a recent one. The new repo opens when the clone is done.
+- Start vegit outside a repository for the start screen: open a repository already on
+  your computer (type its folder, or drag the folder onto the terminal), clone one, or
+  pick a recent one. Inside a repo the same is under `Ctrl+R` (`o` open · `n` clone) and
+  `:open <folder>`.
+- `vegit clone URL [FOLDER]` clones, then opens the new repo when the clone is done.
 
 ![Start screen: clone a repository or open a recent one](images/start.png)
 
@@ -98,6 +101,17 @@ The sidebar remembers which groups you opened or closed, per repository.
 ```sh
 brew install VegetaAlpha/tap/vegit
 ```
+
+**macOS / Linux — without Homebrew** (no sudo needed; run it again to update)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/VegetaAlpha/vegit/main/install.sh | sh
+```
+
+It downloads the newest release for your system (macOS Apple Silicon / Intel, Linux x86_64),
+checks its checksum, puts `vegit` in `~/.local/bin` and adds that folder to your `PATH`
+(`~/.zshrc`, `~/.bashrc` / `~/.bash_profile` or fish). Open a new terminal and type `vegit`.
+`VEGIT_VERSION=v0.1.3` picks a version, `VEGIT_INSTALL_DIR=…` another folder.
 
 **Windows — PowerShell** (no admin needed; run it again to update)
 

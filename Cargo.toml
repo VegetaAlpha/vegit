@@ -1,6 +1,6 @@
 [package]
 name = "vegit"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "A fast git client in the terminal: commit graph, staging, history editing"
 license = "MIT"

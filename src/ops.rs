@@ -1,7 +1,7 @@
 //! Executing actions: every git write operation, background network jobs, undo / redo.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 
@@ -27,6 +27,24 @@ pub enum After {
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
     /// big repo `-S` takes many seconds and used to freeze the screen).
     Search { q: String, mode: crate::app::SearchMode },
+    /// A queued command that changes files or the index (stage, unstage, discard, stash).
+    Local { ok_msg: Option<String> },
+    /// `git stash push`: git says so when there was nothing to stash.
+    StashPush,
+    /// `git stash pop/apply stash@{i}`; `index`: with --index (a plain apply when git can't);
+    /// `note`: said instead of "Stash popped" when it worked.
+    StashApply { i: usize, pop: bool, index: bool, conflicts_before: usize, note: Option<String> },
+    /// The quick way back for a stash with staged changes (see `stash_apply`): `step` 0 puts the
+    /// files back, 1 the staged part, 2 drops the stash (pop). `only`: a file listing the paths
+    /// to restage (NUL-separated) when something else was staged; `kept`: paths the stash
+    /// staged that keep the user's staged version.
+    StashQuick { i: usize, id: String, pop: bool, step: u8, only: Option<PathBuf>, kept: Vec<String> },
+}
+
+impl After {
+    fn is_local(&self) -> bool {
+        matches!(self, After::Local { .. } | After::StashPush | After::StashApply { .. } | After::StashQuick { .. })
+    }
 }
 
 /// Branch positions, for undo / redo.
@@ -52,6 +70,15 @@ pub struct PrInfo {
     pub draft: bool,
     /// 'ok' / 'fail' / 'run' / ''
     pub ci: &'static str,
+}
+
+/// A row of the start screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StartItem {
+    /// Open a repository already on this computer (type / drag its folder).
+    Open,
+    Clone,
+    Recent(PathBuf),
 }
 
 impl App {
@@ -96,6 +123,57 @@ impl App {
         git::spawn(&self.data.workdir, args, id, self.job_tx.clone());
     }
 
+    /// Run a command that changes files or the index in the background (git can take a long
+    /// while on a folder of big images). Queued ones run one after another, in order; the
+    /// status is read again when the queue is empty.
+    /// `paths`: the only paths the command changes (`None`: can't tell, e.g. a stash).
+    pub fn queue_local(&mut self, args: Vec<String>, busy: &str, after: After, paths: Option<&[String]>) {
+        if !self.local_busy() {
+            self.begin_local_scope();
+        }
+        match (paths, self.local_scope.as_mut()) {
+            (Some(p), Some(scope)) => scope.extend(p.iter().cloned()),
+            _ => self.local_scope = None,
+        }
+        self.local_status = true;
+        self.local_q.push_back((args, busy.to_string(), after));
+        self.next_local();
+    }
+
+    pub fn queue_git(&mut self, args: &[&str], busy: &str, ok_msg: Option<&str>) {
+        let args = args.iter().map(|a| a.to_string()).collect();
+        self.queue_local(args, busy, After::Local { ok_msg: ok_msg.map(str::to_string) }, None);
+    }
+
+    pub fn local_busy(&self) -> bool {
+        self.local_running || !self.local_q.is_empty()
+    }
+
+    /// Edits that depend on what is on screen wait until the queued commands are done.
+    pub fn still_writing(&mut self) -> bool {
+        if self.local_busy() {
+            self.toast("Still applying the last change — try again in a moment");
+        }
+        self.local_busy()
+    }
+
+    fn next_local(&mut self) {
+        if self.local_running {
+            return;
+        }
+        if let Some((args, busy, after)) = self.local_q.pop_front() {
+            self.local_running = true;
+            return self.spawn_job(args, &busy, after);
+        }
+        let scope = self.local_scope.take();
+        if std::mem::take(&mut self.local_reload) {
+            self.local_status = false;
+            self.reload_with(true);
+        } else if std::mem::take(&mut self.local_status) {
+            self.refresh_status_bg_for(scope);
+        }
+    }
+
     pub fn job_done(&mut self, done: git::JobDone) {
         self.log_cmd(&done.cmdline, &done.out);
         if !self.busy.is_empty() {
@@ -108,6 +186,7 @@ impl App {
         // the remote was just switched to SSH to sign in: run the command again
         if !out.ok
             && self.auth_retry
+            && !after.is_local()
             && let Some(mut a) = args
         {
             self.auth_retry = false;
@@ -213,6 +292,97 @@ impl App {
                 self.reload();
             }
             After::Search { q, mode } => self.search_hits(&q, mode, &out),
+            After::Local { ok_msg } => {
+                self.local_running = false;
+                if !out.ok {
+                    self.toast(out.error_line());
+                } else if let Some(m) = ok_msg {
+                    self.toast(m);
+                }
+                self.next_local();
+            }
+            After::StashPush => {
+                self.local_running = false;
+                if !out.ok {
+                    self.toast(out.error_line());
+                } else if out.stdout.contains("No local changes to save") {
+                    self.toast("Nothing to stash with these options");
+                } else {
+                    self.toast("Stashed — see Stashes in the sidebar");
+                }
+                self.next_local();
+            }
+            After::StashQuick { i, id, pop, step, only, kept } => {
+                self.local_running = false;
+                if out.ok {
+                    let next: Option<Vec<String>> = match (step, &only) {
+                        (0, None) => Some(vec!["reset".into(), "-q".into(), format!("{id}^2"), "--".into(), ".".into()]),
+                        // only the paths nothing else was staged for (names read from a file:
+                        // a long list would pass Windows' command-line limit)
+                        (0, Some(f)) => Some(vec![
+                            "--literal-pathspecs".into(),
+                            "reset".into(),
+                            "-q".into(),
+                            format!("--pathspec-from-file={}", git::arg_path(f).display()),
+                            "--pathspec-file-nul".into(),
+                            format!("{id}^2"),
+                        ]),
+                        (1, _) if pop => Some(vec!["stash".into(), "drop".into(), "-q".into(), format!("stash@{{{i}}}")]),
+                        _ => None,
+                    };
+                    if let Some(args) = next {
+                        self.local_q.push_front((args, "applying stash…".into(), After::StashQuick { i, id, pop, step: step + 1, only, kept }));
+                        return self.next_local();
+                    }
+                }
+                if let Some(f) = &only {
+                    let _ = std::fs::remove_file(f);
+                }
+                if self.local_q.is_empty() {
+                    self.local_status = false;
+                    self.local_reload = false;
+                }
+                self.reload();
+                let done = if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" };
+                let msg = match (out.ok, step) {
+                    (true, _) if kept.is_empty() => done.to_string(),
+                    (true, _) => format!("{done} — {} keep{} what you had staged; the stash's staged part is in the file, unstaged", list_names(&kept), if kept.len() == 1 { "s" } else { "" }),
+                    (false, 0) if self.status.conflicts() > 0 => {
+                        self.goto_conflicts();
+                        "The stash conflicts with your changes — resolve, then mark resolved".to_string()
+                    }
+                    (false, 0) => out.error_line(),
+                    (false, 1) => format!("Files are back, the staged part isn't: {}", out.error_line()),
+                    (false, _) => format!("Stash applied, but not dropped: {}", out.error_line()),
+                };
+                self.toast(msg);
+                self.next_local();
+            }
+            After::StashApply { i, pop, index, conflicts_before, note } => {
+                self.local_running = false;
+                // --index brings staged changes back staged; if git can't, fall back to a plain apply
+                if !out.ok && index && conflicts_before == 0 && !out.text().contains("CONFLICT") {
+                    let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), format!("stash@{{{i}}}")];
+                    let note = Some(format!("{} — its staged part came back unstaged", if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }));
+                    self.local_q.push_front((args, "applying stash…".into(), After::StashApply { i, pop, index: false, conflicts_before, note }));
+                    return self.next_local();
+                }
+                // the message depends on the new status (conflicts?)
+                if self.local_q.is_empty() {
+                    self.local_status = false;
+                    self.local_reload = false;
+                }
+                self.reload();
+                if out.ok {
+                    self.toast(note.unwrap_or_else(|| if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }.to_string()));
+                } else if self.status.conflicts() > 0 {
+                    self.toast("The stash conflicts with your changes — resolve, then mark resolved");
+                    self.goto_conflicts();
+                } else {
+                    self.toast(out.error_line());
+                }
+                self.next_local();
+            }
         }
     }
 
@@ -428,6 +598,7 @@ impl App {
         self.last_side = Side::Unstaged;
         if let Some(e) = self.status.entries.iter().find(|e| e.conflict) {
             self.sel_u = e.path.clone();
+            self.ch_follow = true;
             self.focus = Focus::CDiff;
         } else {
             self.focus = Focus::Unstaged;
@@ -807,7 +978,7 @@ impl App {
         let tmp_index = self.data.git_dir.join("vegit-absorb-index");
         let tmp = |args: &[&str], input: Option<&str>| {
             let mut c = git::command(&w, args);
-            c.env("GIT_INDEX_FILE", &tmp_index);
+            c.env("GIT_INDEX_FILE", git::arg_path(&tmp_index));
             git::run_with(c, input)
         };
         let mut cur = head0;
@@ -1153,10 +1324,11 @@ impl App {
 
     // ---------------------------------------------------------------- clone / start screen
 
-    /// Rows of the start screen: "Clone a repository…", then the recent repos.
-    pub fn start_items(&self) -> Vec<Option<PathBuf>> {
-        let mut v = vec![None];
-        v.extend(sys::recent_repos().into_iter().take(15).map(Some));
+    /// Rows of the start screen: "Open a repository on this computer…", "Clone a repository…",
+    /// then the recent repos.
+    pub fn start_items(&self) -> Vec<StartItem> {
+        let mut v = vec![StartItem::Open, StartItem::Clone];
+        v.extend(sys::recent_repos().into_iter().take(15).map(StartItem::Recent));
         v
     }
 
@@ -1170,26 +1342,62 @@ impl App {
             KeyCode::End => self.start_sel = n.saturating_sub(1),
             KeyCode::Enter | KeyCode::Char(' ') => self.start_open(),
             KeyCode::Char('c' | 'n') => self.clone_form(""),
+            KeyCode::Char('o') => self.open_form(""),
             KeyCode::Char('q' | 'Q') | KeyCode::Esc => self.quit = true,
             KeyCode::Char('?') => self.exec(Act::Help),
             KeyCode::Char('x') => {
                 let mut items = Vec::new();
-                if let Some(Some(p)) = self.start_items().get(self.start_sel) {
+                if let Some(StartItem::Recent(p)) = self.start_items().get(self.start_sel) {
                     items.push(item("Enter", format!("Open {}", crate::ui::home_path(p)), Act::Key(KeyCode::Enter)));
                 }
-                items.extend([item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
+                items.extend([item("o", "Open a repository on this computer…", Act::OpenForm(String::new())), item("c", "Clone a repository…", Act::CloneForm(String::new())), SEP, item("?", "Every key", Act::Help), item("q", "Quit vegit", Act::Quit)]);
                 self.popups.push(Popup::Menu(Menu::new("vegit", items)));
             }
             _ => {}
         }
     }
 
-    /// Enter on a start-screen row: clone, or open that repo.
+    /// Enter on a start-screen row: the open / clone form, or that recent repo.
     pub fn start_open(&mut self) {
         match self.start_items().get(self.start_sel).cloned() {
-            Some(None) => self.clone_form(""),
-            Some(Some(p)) => self.switch_repo(p),
+            Some(StartItem::Open) => self.open_form(""),
+            Some(StartItem::Clone) => self.clone_form(""),
+            Some(StartItem::Recent(p)) => self.switch_repo(p),
             None => {}
+        }
+    }
+
+    /// The "open a repository on this computer" form: one folder field (a folder dragged onto the
+    /// terminal pastes its path).
+    pub fn open_form(&mut self, path: &str) {
+        let base = crate::ui::home_path(&self.clone_parent());
+        let mut f = Form::new(
+            "Open a local repository",
+            vec![text("p", "Folder", path, "~/path/to/repo  ·  or drag the folder here")],
+            "Open",
+            FormKind::Open,
+        );
+        f.desc = vec!["Any folder inside a git repository works".into(), format!("A relative path starts from {base}")];
+        f.width = 80;
+        self.popups.push(Popup::Form(f));
+    }
+
+    /// The open form was sent (or `:open <path>`): open that repo (Err: the message, the form stays).
+    pub fn open_submit(&mut self, path: &str) -> Result<(), String> {
+        if path.trim().is_empty() {
+            return Err("Type the folder of a repository".into());
+        }
+        let p = crate::clone::typed_path(path);
+        let p = if p.is_relative() { self.clone_parent().join(p) } else { p };
+        if !p.is_dir() {
+            return Err(format!("No such folder: {}", crate::ui::home_path(&p)));
+        }
+        match crate::repo::open(&p) {
+            Ok(data) => {
+                self.open_data(data);
+                Ok(())
+            }
+            Err(_) => Err(format!("Not a git repository (nor a folder inside one): {}", crate::ui::home_path(&p))),
         }
     }
 
@@ -1923,12 +2131,8 @@ let before_head = before.head_id;
         if let Some(m) = &m {
             args.extend(["-m", m]);
         }
-        match self.git_logged(&args) {
-            Some(out) if out.contains("No local changes to save") => self.toast("Nothing to stash with these options"),
-            Some(_) => self.toast("Stashed — see Stashes in the sidebar"),
-            None => {}
-        }
-        self.reload();
+        self.local_reload = true;
+        self.queue_local(args.iter().map(|a| a.to_string()).collect(), "stashing…", After::StashPush, None);
     }
 
     pub fn stash_files(&mut self, paths: &[String]) {
@@ -1937,32 +2141,52 @@ let before_head = before.head_id;
         args.push(&msg);
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
-        if self.git_logged(&args).is_some() {
-            self.toast(format!("Stashed {}", if paths.len() == 1 { paths[0].clone() } else { msg.clone() }));
-        }
+        let ok_msg = format!("Stashed {}", if paths.len() == 1 { paths[0].clone() } else { msg.clone() });
+        self.local_reload = true;
+        self.queue_local(args.iter().map(|a| a.to_string()).collect(), "stashing…", After::Local { ok_msg: Some(ok_msg) }, None);
         self.range_f = None;
-        self.reload();
     }
 
     pub fn stash_apply(&mut self, i: usize, pop: bool) {
-        if self.stashes.get(i).is_none() {
+        // the stash numbers on screen change when a queued stash is done
+        if self.still_writing() {
+            return;
+        }
+        let Some(id) = self.stashes.get(i).map(|s| s.id) else {
             return self.toast("No stash");
+        };
+        // `--index` builds a binary patch of every staged file (minutes for a folder of images).
+        // Made on this commit, the index simply takes the stash's staged files: a plain apply,
+        // then `reset <stash>^2` for them.
+        self.refresh_status();
+        let apply = vec!["stash".into(), "apply".into(), format!("stash@{{{i}}}")];
+        let staged: HashSet<String> = self.status.staged().flat_map(|e| std::iter::once(e.path.clone()).chain(e.orig.clone())).collect();
+        let clean = self.status.conflicts() == 0 && self.status.op.is_none();
+        if clean && quick_stash_fits(&self.data.workdir, id, self.data.head_id) {
+            if staged.is_empty() {
+                return self.queue_local(apply, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0, only: None, kept: vec![] }, None);
+            }
+            // something else is staged: git's --index refuses and unstages it. Restage only the
+            // files nothing else was staged for; the others keep what the user staged.
+            let (restage, kept): (Vec<String>, Vec<String>) = stash_staged_paths(&self.data.workdir, id).into_iter().partition(|p| !staged.contains(p));
+            if !restage.is_empty() {
+                let file = self.data.git_dir.join("vegit-restage");
+                let list: String = restage.iter().map(|p| format!("{p}\0")).collect();
+                if std::fs::write(&file, list).is_ok() {
+                    return self.queue_local(apply, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0, only: Some(file), kept }, None);
+                }
+            }
         }
-        let r = format!("stash@{{{i}}}");
-        // --index brings staged changes back staged; if git can't, fall back to a plain apply
-        let mut out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, "--index", &r]);
-        if !out.ok && self.status.conflicts() == 0 && !out.text().contains("CONFLICT") {
-            out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, &r]);
+        let conflicts_before = self.status.conflicts();
+        if clean && !staged.is_empty() {
+            // a plain apply: it keeps what is staged (--index would unstage it and give up)
+            let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), format!("stash@{{{i}}}")];
+            let note = stash_has_staged_part(&self.data.workdir, id)
+                .then(|| format!("{} — its staged part came back unstaged (you had staged other changes)", if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" }));
+            return self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: false, conflicts_before, note }, None);
         }
-        self.reload();
-        if out.ok {
-            self.toast(if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" });
-        } else if self.status.conflicts() > 0 {
-            self.toast("The stash conflicts with your changes — resolve, then mark resolved");
-            self.goto_conflicts();
-        } else {
-            self.toast(out.error_line());
-        }
+        let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), "--index".into(), format!("stash@{{{i}}}")];
+        self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: true, conflicts_before, note: None }, None);
     }
 
     /// git has no "rename stash": drop stash@{0..=i} and store them back in the same order, the
@@ -2013,18 +2237,24 @@ let before_head = before.head_id;
 
     pub fn switch_repo(&mut self, path: PathBuf) {
         match crate::repo::open(&path) {
-            Ok(data) => {
-                sys::remember_repo(&data.workdir);
-                self.reset_with(data);
-                self.toast(format!("Opened {}", path.display()));
-            }
+            Ok(data) => self.open_data(data),
             Err(e) => self.toast(format!("Couldn't open: {e}")),
         }
+    }
+
+    /// Show a freshly opened repo (it joins the recent repos).
+    fn open_data(&mut self, data: crate::repo::RepoData) {
+        sys::remember_repo(&data.workdir);
+        let shown = crate::ui::home_path(&data.workdir);
+        self.reset_with(data);
+        self.toast(format!("Opened {shown}"));
     }
 
     // ---------------------------------------------------------------- commit
 
     pub fn open_commit(&mut self, amend: bool) {
+        // what is staged decides the form: wait for queued stage / unstage commands
+        self.finish_local();
         if amend && self.data.head_id.is_none() {
             return self.toast("Nothing to amend yet — make the first commit");
         }
@@ -2095,6 +2325,8 @@ let before_head = before.head_id;
     }
 
     pub fn commit(&mut self, subject: &str, body: &str, amend: bool, push: bool) {
+        // commit what the queued stage / unstage commands leave staged
+        self.finish_local();
         // keep the description's own indentation (only blank lines around it go)
         let body = body.trim_end().trim_start_matches(['\n', '\r']);
         let msg = if body.trim().is_empty() { subject.trim().to_string() } else { format!("{}\n\n{body}", subject.trim()) };
@@ -2192,6 +2424,42 @@ pub fn parse_prs(json: &str) -> HashMap<String, PrInfo> {
     m
 }
 
+/// The stash `id` was made on `head` and has staged changes: then `stash@{i}^2` is exactly
+/// what the index must hold afterwards.
+/// The stash holds staged changes: its index commit's tree differs from its base's.
+fn stash_has_staged_part(workdir: &Path, id: ObjectId) -> bool {
+    let Ok(repo) = gix::open(workdir) else { return false };
+    let tree = |id: ObjectId| repo.find_commit(id).ok().and_then(|c| c.tree_id().ok()).map(|t| t.detach());
+    let Ok(stash) = repo.find_commit(id) else { return false };
+    let parents: Vec<ObjectId> = stash.parent_ids().map(|p| p.detach()).collect();
+    matches!((parents.first(), parents.get(1)), (Some(&b), Some(&i)) if tree(b) != tree(i))
+}
+
+/// Paths the stash staged (its base → index commit, renames as their two paths).
+fn stash_staged_paths(workdir: &Path, id: ObjectId) -> Vec<String> {
+    let out = git::ok(workdir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", &format!("{id}^1"), &format!("{id}^2")]).unwrap_or_default();
+    out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+}
+
+/// "a.txt", "a.txt and b.txt", "a.txt and 3 more".
+fn list_names(paths: &[String]) -> String {
+    match paths {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [a, rest @ ..] => format!("{a} and {} more", rest.len()),
+    }
+}
+
+fn quick_stash_fits(workdir: &Path, id: ObjectId, head: Option<ObjectId>) -> bool {
+    let Ok(repo) = gix::open(workdir) else { return false };
+    let tree = |id: ObjectId| repo.find_commit(id).ok().and_then(|c| c.tree_id().ok()).map(|t| t.detach());
+    let Ok(stash) = repo.find_commit(id) else { return false };
+    let parents: Vec<ObjectId> = stash.parent_ids().map(|p| p.detach()).collect();
+    let (Some(&base), Some(&index)) = (parents.first(), parents.get(1)) else { return false };
+    Some(base) == head && tree(base).is_some_and(|b| tree(index).is_some_and(|i| i != b))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2203,5 +2471,199 @@ mod tests {
         assert_eq!((m["feature/x"].number, m["feature/x"].ci), (12, "ok"));
         assert!(m["wip"].draft && m["wip"].ci == "run");
         assert_eq!(m["bad"].ci, "fail");
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// A repo with every kind of change stashed: staged edit / add / delete / rename, a file
+    /// staged and then changed again, an unstaged edit and (with `untracked`) new files.
+    fn stashed_repo(name: &str, untracked: bool) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vegit-stash-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |p: &str, s: &str| {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false")] {
+            git_in(&dir, &["config", k, v]);
+        }
+        let body: String = (0..40).map(|i| format!("line {i} of a file long enough to be renamed\n")).collect();
+        for f in ["a.txt", "d.txt", "r.txt", "p.txt", "u.txt", "keep.txt"] {
+            write(f, &format!("{f}\n{body}"));
+        }
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "base"]);
+        write("a.txt", "staged edit\n");
+        write("n.txt", "staged new\n");
+        write("p.txt", "staged first\n");
+        git_in(&dir, &["add", "a.txt", "n.txt", "p.txt"]);
+        git_in(&dir, &["rm", "-q", "d.txt"]);
+        git_in(&dir, &["mv", "r.txt", "r2.txt"]);
+        write("p.txt", "then changed again\n");
+        write("u.txt", "unstaged edit\n");
+        if untracked {
+            write("x.txt", "new\n");
+            write("dir/y.txt", "new too\n");
+        }
+        git_in(&dir, &if untracked { vec!["stash", "push", "-u", "-q"] } else { vec!["stash", "push", "-q"] });
+        dir
+    }
+
+    /// Index, status, stash list and every file of the working tree.
+    fn repo_state(dir: &std::path::Path) -> (String, String, String, Vec<(String, Vec<u8>)>) {
+        fn walk(root: &std::path::Path, d: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.file_name().is_some_and(|n| n == ".git") {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push((p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files);
+        files.sort();
+        let stashes = git_in(dir, &["stash", "list", "--format=%s"]);
+        (git_in(dir, &["write-tree"]), git_in(dir, &["status", "--porcelain=v2", "--untracked-files=all"]), stashes, files)
+    }
+
+    #[test]
+    fn quick_stash_pop_leaves_what_git_does() {
+        crate::git::init_env(None);
+        for (untracked, pop) in [(false, true), (true, false), (true, true)] {
+            let tag = format!("{}{}", u8::from(untracked), u8::from(pop));
+            let by_git = stashed_repo(&format!("git{tag}"), untracked);
+            let by_vegit = stashed_repo(&format!("vegit{tag}"), untracked);
+            git_in(&by_git, &["stash", if pop { "pop" } else { "apply" }, "--index", "-q"]);
+            let data = crate::repo::load(&by_vegit, 100).unwrap();
+            let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+            app.stash_apply(0, pop);
+            assert!(app.job_after.values().any(|a| matches!(a, super::After::StashQuick { .. })), "took the quick way");
+            app.wait_jobs(std::time::Duration::from_secs(30));
+            let (want, got) = (repo_state(&by_git), repo_state(&by_vegit));
+            let has = |xy: &str, path: &str| want.1.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+            assert!(has("M.", "a.txt") && has("A.", "n.txt") && has("D.", "d.txt") && has("R.", "r.txt") && has("MM", "p.txt") && has(".M", "u.txt"), "{}", want.1);
+            let _ = std::fs::remove_dir_all(&by_git);
+            let _ = std::fs::remove_dir_all(&by_vegit);
+            assert_eq!(got.0, want.0, "index ({tag})");
+            assert_eq!(got.1, want.1, "status ({tag})");
+            assert_eq!(got.2.lines().count(), want.2.lines().count(), "stashes ({tag})");
+            assert_eq!(got.3, want.3, "files ({tag})");
+        }
+    }
+
+    /// Something else staged before the pop: git's --index gives up and unstages it. vegit
+    /// keeps it staged and brings the stash's staged part back staged — the same as popping
+    /// on a clean index and staging that file afterwards.
+    #[test]
+    fn stash_pop_with_something_else_staged_keeps_both() {
+        crate::git::init_env(None);
+        for (untracked, pop) in [(false, true), (true, false)] {
+            let tag = format!("{}{}", u8::from(untracked), u8::from(pop));
+            let by_git = stashed_repo(&format!("sgit{tag}"), untracked);
+            let by_vegit = stashed_repo(&format!("svegit{tag}"), untracked);
+            git_in(&by_git, &["stash", if pop { "pop" } else { "apply" }, "--index", "-q"]);
+            for d in [&by_git, &by_vegit] {
+                std::fs::write(d.join("keep.txt"), "staged after the stash\n").unwrap();
+                std::fs::write(d.join("later.txt"), "a new file staged after the stash\n").unwrap();
+                git_in(d, &["add", "keep.txt", "later.txt"]);
+            }
+            let data = crate::repo::load(&by_vegit, 100).unwrap();
+            let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+            app.stash_apply(0, pop);
+            assert!(app.job_after.values().any(|a| matches!(a, super::After::StashQuick { only: Some(_), .. })), "restages only the stash's files");
+            app.wait_jobs(std::time::Duration::from_secs(30));
+            let (want, got) = (repo_state(&by_git), repo_state(&by_vegit));
+            let has = |xy: &str, path: &str| got.1.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+            let staged_kept = has("M.", "keep.txt") && has("A.", "later.txt");
+            let _ = std::fs::remove_dir_all(&by_git);
+            let _ = std::fs::remove_dir_all(&by_vegit);
+            assert!(staged_kept, "what was staged stays staged: {}", got.1);
+            assert_eq!(got.0, want.0, "index ({tag})");
+            assert_eq!(got.1, want.1, "status ({tag})");
+            assert_eq!(got.2.lines().count(), want.2.lines().count(), "stashes ({tag})");
+            assert_eq!(got.3, want.3, "files ({tag})");
+            assert!(!by_vegit.join(".git/vegit-restage").exists());
+        }
+    }
+
+    /// A stash made on another commit, something staged now: a plain apply (never --index,
+    /// which would unstage it); the stash's changes come back unstaged.
+    #[test]
+    fn stash_pop_on_another_commit_keeps_what_is_staged() {
+        crate::git::init_env(None);
+        let dir = stashed_repo("moved", false);
+        std::fs::write(dir.join("other.txt"), "x\n").unwrap();
+        git_in(&dir, &["add", "other.txt"]);
+        git_in(&dir, &["commit", "-qm", "moved on"]);
+        std::fs::write(dir.join("keep.txt"), "staged after the stash\n").unwrap();
+        git_in(&dir, &["add", "keep.txt"]);
+        let data = crate::repo::load(&dir, 100).unwrap();
+        let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+        app.stash_apply(0, true);
+        assert!(app.job_after.values().any(|a| matches!(a, super::After::StashApply { index: false, .. })));
+        app.wait_jobs(std::time::Duration::from_secs(30));
+        let st = git_in(&dir, &["status", "--porcelain=v2"]);
+        let stashes = git_in(&dir, &["stash", "list"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let has = |xy: &str, path: &str| st.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+        assert!(has("M.", "keep.txt"), "{st}");
+        assert!(has(".M", "a.txt") && has(".M", "u.txt") && has("A.", "n.txt"), "{st}");
+        assert!(stashes.is_empty(), "popped");
+    }
+
+    #[test]
+    fn queued_commands_run_in_order_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("vegit-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(f), "one\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(f), "two\n").unwrap();
+        }
+        std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+        crate::git::init_env(None);
+        let data = crate::repo::load(&dir, 100).unwrap();
+        let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+        app.refresh_status();
+        app.wait_reads(std::time::Duration::from_secs(30));
+        assert_eq!(app.status.counts_u.get("d.txt"), Some(&(1, 1)));
+        app.stage_paths(&["a.txt".into()]);
+        app.stage_paths(&["b.txt".into()]);
+        app.discard_paths(&["c.txt".into(), "new.txt".into()]);
+        // nothing waited for git, yet the staged rows moved at once
+        assert!(app.local_busy());
+        let staged: Vec<&str> = app.status.staged().map(|e| e.path.as_str()).collect();
+        assert_eq!(staged, ["a.txt", "b.txt"]);
+        app.wait_jobs(std::time::Duration::from_secs(30));
+        app.wait_reads(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!app.local_busy() && !app.status_reading());
+        // counted again for the staged files; the untouched one keeps its numbers
+        assert_eq!(app.status.counts_s.get("a.txt"), Some(&(1, 1)));
+        assert_eq!(app.status.counts_u.get("a.txt"), None);
+        assert_eq!(app.status.counts_u.get("d.txt"), Some(&(1, 1)));
+        assert_eq!(app.status.counts_u.get("c.txt"), None);
+        assert_eq!(app.status.counts_u.get("new.txt"), None);
+        let staged: Vec<&str> = app.status.staged().map(|e| e.path.as_str()).collect();
+        assert_eq!(staged, ["a.txt", "b.txt"]);
+        assert!(app.status.get("c.txt").is_none() && app.status.get("new.txt").is_none());
     }
 }

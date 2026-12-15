@@ -76,8 +76,8 @@ impl App {
             }
             Act::ViewChanges => {
                 self.view = View::Changes;
-                if !self.status_fresh() {
-                    self.refresh_status();
+                if !self.status_fresh() && !self.status_reading() && !self.local_busy() {
+                    self.refresh_status_bg();
                 }
                 self.focus = if self.status.conflicts() > 0 { Focus::CDiff } else { Focus::Unstaged };
                 if self.status.conflicts() > 0 {
@@ -179,6 +179,13 @@ impl App {
             Act::PushTo { branch, remotes, force } => self.push_job(&branch, remotes, vec![], force, false, false, false),
             Act::SignOut(url) => self.sign_out(&url),
             Act::CloneForm(u) => self.clone_form(&u),
+            Act::OpenForm(p) if p.trim().is_empty() => self.open_form(""),
+            Act::OpenForm(p) => {
+                if let Err(msg) = self.open_submit(&p) {
+                    self.open_form(&p);
+                    self.toast(msg);
+                }
+            }
             Act::OpenParent => self.open_parent(),
             Act::MoreMenu => self.more_menu(),
             Act::SetPushDefault(r, then) => self.set_push_default(&r, then),
@@ -332,35 +339,23 @@ impl App {
             Act::Stage(p) => self.stage_paths(&p),
             Act::Unstage(p) => self.unstage_paths(&p),
             Act::StageAll => {
-                if self.git_logged(&["add", "-A"]).is_some() {
-                    self.toast("Staged everything");
-                }
-                self.refresh_status();
+                self.queue_git(&["add", "-A"], "staging…", Some("Staged everything"));
+                let all: Vec<String> = self.status.entries.iter().map(|e| e.path.clone()).collect();
+                self.show_staged_now(&all, true);
             }
             Act::UnstageAll => {
-                let ok = if self.data.head_id.is_some() { self.git_logged(&["reset", "-q"]) } else { self.git_logged(&["rm", "--cached", "-r", "-q", "."]) };
-                if ok.is_some() {
-                    self.toast("Unstaged everything");
-                }
-                self.refresh_status();
+                let args: &[&str] = if self.data.head_id.is_some() { &["reset", "-q"] } else { &["rm", "--cached", "-r", "-q", "."] };
+                self.queue_git(args, "unstaging…", Some("Unstaged everything"));
+                let all: Vec<String> = self.status.entries.iter().map(|e| e.path.clone()).collect();
+                self.show_staged_now(&all, false);
             }
             Act::Discard(p) => self.discard_paths(&p),
             Act::DiscardMenu => self.discard_menu(),
-            Act::DiscardAllUnstaged => {
-                self.git_logged(&["checkout", "--", "."]);
-                self.toast("Discarded all unstaged changes to tracked files");
-                self.refresh_status();
-            }
-            Act::DiscardUntracked => {
-                self.git_logged(&["clean", "-f", "-d", "-q"]);
-                self.toast("Deleted untracked files");
-                self.refresh_status();
-            }
+            Act::DiscardAllUnstaged => self.queue_git(&["checkout", "--", "."], "discarding…", Some("Discarded all unstaged changes to tracked files")),
+            Act::DiscardUntracked => self.queue_git(&["clean", "-f", "-d", "-q"], "deleting…", Some("Deleted untracked files")),
             Act::DiscardEverything => {
-                self.git_logged(&["reset", "--hard", "-q"]);
-                self.git_logged(&["clean", "-f", "-d", "-q"]);
-                self.toast("Working tree is clean");
-                self.refresh_status();
+                self.queue_git(&["reset", "--hard", "-q"], "discarding…", None);
+                self.queue_git(&["clean", "-f", "-d", "-q"], "discarding…", Some("Working tree is clean"));
             }
             Act::Ignore(p) => self.ignore_path(&p),
             Act::CommitForm(amend) => self.open_commit(amend),
@@ -370,7 +365,11 @@ impl App {
                 self.open_commit(amend);
             }
             Act::QuickCommit(m) => {
-                self.refresh_status();
+                if self.local_busy() {
+                    self.finish_local();
+                } else {
+                    self.refresh_status();
+                }
                 if self.status.staged().next().is_none() && self.status.op.is_none() {
                     if self.status.entries.is_empty() {
                         return self.toast("Nothing to commit");
@@ -822,6 +821,11 @@ impl App {
                     reopen(self, f, &msg);
                 }
             }
+            FormKind::Open => {
+                if let Err(msg) = self.open_submit(&f.get("p")) {
+                    reopen(self, f, &msg);
+                }
+            }
             FormKind::SubmoduleAdd => {
                 let (u, p) = (f.get("u").trim().to_string(), f.get("p").trim().to_string());
                 if u.is_empty() {
@@ -1085,6 +1089,8 @@ impl App {
                 }
             }
             Some(Popup::Ask(a)) => a.input.insert_str(s),
+            // a folder dragged onto the start screen: the open form, with its path
+            None if self.start => self.open_form(s.trim()),
             _ => {
                 if let Some(sr) = &mut self.search
                     && sr.typing
@@ -1537,6 +1543,7 @@ impl App {
             Cmd::act("scope", "a", "All branches / current branch only", Act::ToggleScope),
             Cmd::act("repo", "^R", "Switch to a recent repo", Act::RecentRepos),
             Cmd::act("parent", "", "Back to the repo this submodule belongs to", Act::OpenParent).dis(self.data.superproject.is_none().then(|| "This repo isn't a submodule".to_string())),
+            Cmd::new("open", "^R o", "Open a repository on this computer", |_, t| Act::OpenForm(t.to_string())).text(true, "<folder>  (optional — the form opens)"),
             Cmd::new("clone", "^R n", "Clone a repository into a folder, then open it", |_, t| Act::CloneForm(t.to_string())).text(true, "<url>  (optional — the form opens)"),
             Cmd::act("sidebar", "\\", "Show / hide the sidebar", Act::ToggleSidebar),
             Cmd::act("fold", "", "Fold / unfold [3] Commits (Log) or [2] Staged (Changes) to its title row", Act::Fold),
@@ -1606,7 +1613,7 @@ impl App {
             item("@", if self.show_cmd_log { "Hide the git command log" } else { "Show the git command log" }, Act::ToggleCmdLog),
             item("^l", "Reset layout", Act::ResetLayout),
             SEP,
-            item("^r", "Recent repos · clone a repository…", Act::RecentRepos),
+            item("^r", "Recent repos · open / clone a repository…", Act::RecentRepos),
             item(":", "Command bar — every command by name", Act::Palette),
             item("?", "Every key", Act::Help),
             item("q", "Quit vegit", Act::Quit),
@@ -2212,13 +2219,13 @@ impl App {
         let repos: Vec<_> = sys::recent_repos().into_iter().filter(|p| *p != cur).take(12).collect();
         let keys = "123456789abc";
         // name first: long paths would hide it
-        let mut items = vec![item("n", "Clone a repository…", Act::CloneForm(String::new())), SEP];
+        let mut items = vec![item("o", "Open a repository on this computer…", Act::OpenForm(String::new())), item("n", "Clone a repository…", Act::CloneForm(String::new())), SEP];
         items.extend(repos.iter().enumerate().map(|(i, p)| {
             let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
             item(&keys[i..i + 1], format!("{name:<20}  {}", crate::ui::home_path(p)), Act::OpenRepo(p.clone()))
         }));
         if repos.is_empty() {
-            items.push(disabled("", "No other recent repos yet", "open one with: vegit <path>"));
+            items.push(disabled("", "No other recent repos yet", "o opens one by its folder"));
         }
         self.popups.push(Popup::Menu(Menu::new("Recent repos", items)));
     }

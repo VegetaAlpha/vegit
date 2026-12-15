@@ -8,6 +8,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use crate::app::{App, Focus};
 use crate::diff::{self, FileDiff, LineKind};
 use crate::git;
+use crate::ops::After;
 use crate::patch;
 use crate::popup::{Act, confirm};
 use crate::status::{Entry, Status};
@@ -409,6 +410,7 @@ impl App {
             self.idx_u = i;
         }
         self.last_side = side;
+        self.ch_follow = true;
     }
 
     pub fn toggle_dir(&mut self, side: Side, key: &str) {
@@ -573,6 +575,22 @@ impl App {
         self.diff_gen += 1;
     }
 
+    /// Drop the diffs of these paths only: the others did not change.
+    pub fn forget_diffs(&mut self, paths: &HashSet<String>) {
+        for p in paths {
+            for side in [Side::Unstaged, Side::Staged] {
+                let key = (side, p.clone());
+                self.work_diffs.remove(&key);
+                self.work_diffs_old.remove(&key);
+            }
+        }
+        // one still being read may be from before the change
+        if self.diff_wanted.iter().any(|(_, p)| paths.contains(p)) {
+            self.diff_wanted.clear();
+            self.diff_gen += 1;
+        }
+    }
+
     /// Lines that can be picked in the current file diff: (hunk, line).
     pub fn picks(fd: &FileDiff) -> Vec<(usize, usize)> {
         let mut v = Vec::new();
@@ -601,13 +619,11 @@ impl App {
         if paths.is_empty() {
             return;
         }
-        let mut args = vec!["add", "-A", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        if self.git_logged(&args).is_some() {
-            self.toast(format!("Staged {}", describe(paths)));
-        }
+        let mut args: Vec<String> = vec!["add".into(), "-A".into(), "--".into()];
+        args.extend(paths.iter().cloned());
+        self.queue_local(args, "staging…", After::Local { ok_msg: Some(format!("Staged {}", describe(paths))) }, Some(paths));
+        self.show_staged_now(paths, true);
         self.range_f = None;
-        self.refresh_status();
     }
 
     pub fn unstage_paths(&mut self, paths: &[String]) {
@@ -623,13 +639,64 @@ impl App {
                 all.push(o);
             }
         }
-        let mut args: Vec<&str> = if self.data.head_id.is_some() { vec!["restore", "--staged", "--"] } else { vec!["rm", "--cached", "-r", "-q", "--"] };
-        args.extend(all.iter().map(String::as_str));
-        if self.git_logged(&args).is_some() {
-            self.toast(format!("Unstaged {}", describe(paths)));
-        }
+        let head: &[&str] = if self.data.head_id.is_some() { &["restore", "--staged", "--"] } else { &["rm", "--cached", "-r", "-q", "--"] };
+        let mut args: Vec<String> = head.iter().map(|a| a.to_string()).collect();
+        args.extend(all.iter().cloned());
+        self.queue_local(args, "unstaging…", After::Local { ok_msg: Some(format!("Unstaged {}", describe(paths))) }, Some(&all));
+        self.show_staged_now(paths, false);
         self.range_f = None;
-        self.refresh_status();
+    }
+
+    /// Move the rows to the other list at once, before git is done (as VS Code does): the
+    /// status read after the command replaces this guess, so a wrong one shows only a moment.
+    /// Conflicts, renames and a path listed twice wait for git.
+    pub fn show_staged_now(&mut self, paths: &[String], stage: bool) {
+        let want: HashSet<&str> = paths.iter().map(String::as_str).collect();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let twice: HashSet<String> = self.status.entries.iter().filter(|e| !seen.insert(e.path.as_str())).map(|e| e.path.clone()).collect();
+        let mut gone: HashSet<String> = HashSet::new();
+        let mut moved = false;
+        for e in &mut self.status.entries {
+            if !want.contains(e.path.as_str()) || e.conflict || e.orig.is_some() || twice.contains(&e.path) {
+                continue;
+            }
+            let guess = if stage { after_stage(e) } else { after_unstage(e) };
+            let Some(next) = guess else { continue };
+            let (from, to) = if stage { (&mut self.status.counts_u, &mut self.status.counts_s) } else { (&mut self.status.counts_s, &mut self.status.counts_u) };
+            // counts of a file changed on both sides don't simply move: wait for the real ones
+            let whole = if stage { e.x == '.' || e.untracked } else { e.y == '.' };
+            match from.remove(&e.path) {
+                Some(c) if whole => {
+                    to.insert(e.path.clone(), c);
+                }
+                _ => {
+                    to.remove(&e.path);
+                }
+            }
+            match next {
+                Some((x, y, untracked)) => {
+                    e.x = x;
+                    e.y = y;
+                    e.untracked = untracked;
+                }
+                None => {
+                    gone.insert(e.path.clone());
+                }
+            }
+            moved = true;
+        }
+        if !moved {
+            return;
+        }
+        self.status.entries.retain(|e| !gone.contains(&e.path));
+        for p in paths {
+            for side in [Side::Unstaged, Side::Staged] {
+                let key = (side, p.clone());
+                self.work_diffs.remove(&key);
+                self.work_diffs_old.remove(&key);
+            }
+        }
+        self.status_gen += 1;
     }
 
     /// Space on a row of the Unstaged / Staged list.
@@ -638,6 +705,9 @@ impl App {
         if paths.iter().any(|p| self.status.get(p).is_some_and(|e| e.conflict)) && !side.staged() {
             let conflicted: Vec<String> = paths.iter().filter(|p| self.status.get(p).is_some_and(|e| e.conflict)).cloned().collect();
             if conflicted.len() == paths.len() {
+                if self.still_writing() {
+                    return;
+                }
                 return self.mark_resolved(&conflicted[0]);
             }
         }
@@ -681,6 +751,10 @@ impl App {
 
     /// Space / `a` / `d` in the Changes diff: stage, unstage or discard the picked lines.
     pub fn apply_lines(&mut self, whole_hunk: bool, discard: bool) {
+        // the lines picked on screen may move once a queued stage is done
+        if self.still_writing() {
+            return;
+        }
         let Some((side, e)) = self.cdiff_file() else { return };
         if e.conflict {
             return;
@@ -783,6 +857,7 @@ impl App {
     }
 
     pub fn discard_paths(&mut self, paths: &[String]) {
+        let mut cmds: Vec<Vec<String>> = Vec::new();
         let mut tracked: Vec<String> = Vec::new();
         let mut untracked: Vec<String> = Vec::new();
         for p in paths {
@@ -790,7 +865,7 @@ impl App {
                 Some(e) if e.untracked => untracked.push(p.clone()),
                 Some(e) if e.y == 'A' => {
                     // intent-to-add: drop from the index, then remove the file
-                    let _ = self.git_logged(&["rm", "--cached", "-q", "--", p]);
+                    cmds.push(["rm", "--cached", "-q", "--", p].iter().map(|a| a.to_string()).collect());
                     untracked.push(p.clone());
                 }
                 Some(e) if e.in_unstaged() && !e.conflict => tracked.push(p.clone()),
@@ -798,18 +873,21 @@ impl App {
             }
         }
         if !tracked.is_empty() {
-            let mut a = vec!["checkout", "--"];
-            a.extend(tracked.iter().map(String::as_str));
-            self.git_logged(&a);
+            cmds.push(["checkout".to_string(), "--".into()].into_iter().chain(tracked).collect());
         }
         if !untracked.is_empty() {
-            let mut a = vec!["clean", "-f", "-d", "-q", "--"];
-            a.extend(untracked.iter().map(String::as_str));
-            self.git_logged(&a);
+            cmds.push(["clean", "-f", "-d", "-q", "--"].iter().map(|a| a.to_string()).chain(untracked).collect());
         }
-        self.toast(format!("Discarded {}", describe(paths)));
         self.range_f = None;
-        self.refresh_status();
+        let msg = format!("Discarded {}", describe(paths));
+        let n = cmds.len();
+        if n == 0 {
+            return self.toast(msg);
+        }
+        for (i, a) in cmds.into_iter().enumerate() {
+            let ok_msg = (i + 1 == n).then(|| msg.clone());
+            self.queue_local(a, "discarding…", After::Local { ok_msg }, Some(paths));
+        }
     }
 
     pub fn ignore_path(&mut self, p: &str) {
@@ -962,6 +1040,36 @@ impl App {
     }
 }
 
+/// What `git add` makes of an entry: (x, y, untracked), `Some(None)` when no change is left,
+/// `None` when it can't be told without git.
+fn after_stage(e: &Entry) -> Option<Option<(char, char, bool)>> {
+    if e.untracked {
+        return Some(Some(('A', '.', false)));
+    }
+    match (e.x, e.y) {
+        ('A', 'D') => Some(None),
+        ('.' | 'M', 'D') => Some(Some(('D', '.', false))),
+        ('.' | 'M', 'M' | 'T') => Some(Some(('M', '.', false))),
+        ('A', 'M' | 'T') | ('.', 'A') => Some(Some(('A', '.', false))),
+        _ => None,
+    }
+}
+
+/// What unstaging makes of an entry (see `after_stage`).
+fn after_unstage(e: &Entry) -> Option<Option<(char, char, bool)>> {
+    if e.untracked {
+        return None;
+    }
+    match (e.x, e.y) {
+        ('A', '.' | 'M') => Some(Some(('?', '?', true))),
+        ('A', 'D') => Some(None),
+        ('M', '.') => Some(Some(('.', 'M', false))),
+        ('M', y @ ('M' | 'D' | 'T')) => Some(Some(('.', y, false))),
+        ('D', '.') => Some(Some(('.', 'D', false))),
+        _ => None,
+    }
+}
+
 fn describe(paths: &[String]) -> String {
     match paths {
         [one] => one.clone(),
@@ -1013,6 +1121,19 @@ mod tests {
         assert!(crlf.render().contains("||||||| base\r\nb\r\n"));
         let d3 = "<<<<<<< ours\no\n||||||| merged common ancestors\n=======\nt\n>>>>>>> theirs\n";
         assert_eq!(parse_conflict("h", d3).render(), d3);
+    }
+
+    #[test]
+    fn guesses_what_staging_does() {
+        let e = |x, y, untracked| Entry { path: "f".into(), orig: None, x, y, untracked, conflict: false };
+        assert_eq!(after_stage(&e('?', '?', true)), Some(Some(('A', '.', false))));
+        assert_eq!(after_stage(&e('.', 'M', false)), Some(Some(('M', '.', false))));
+        assert_eq!(after_stage(&e('A', 'D', false)), Some(None));
+        assert_eq!(after_stage(&e('M', '.', false)), None);
+        assert_eq!(after_unstage(&e('M', 'M', false)), Some(Some(('.', 'M', false))));
+        assert_eq!(after_unstage(&e('A', '.', false)), Some(Some(('?', '?', true))));
+        assert_eq!(after_unstage(&e('D', '.', false)), Some(Some(('.', 'D', false))));
+        assert_eq!(after_unstage(&e('.', 'M', false)), None);
     }
 
     #[test]
