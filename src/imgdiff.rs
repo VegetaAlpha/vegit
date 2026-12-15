@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use image::{DynamicImage, Rgba, RgbaImage, imageops};
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::Protocol;
 
 /// Where one copy of a picture is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -63,16 +65,51 @@ pub fn is_image(path: &str) -> bool {
     image::ImageFormat::from_path(path).is_ok_and(|f| f.reading_enabled())
 }
 
-/// Reads and decodes pictures on a thread of its own (started at the first request).
+/// A picture as drawn: (copy, cells wide, cells high).
+pub type DrawKey = (Src, u16, u16);
+
+/// Work for the picture thread.
+enum Job {
+    Load(PathBuf, Src),
+    /// Fit `pic` into `key`'s cells and encode it for the terminal (`cell`: pixels of a cell).
+    Draw { key: DrawKey, pic: Arc<Pic>, cell: (f32, f32), picker: Box<Picker> },
+}
+
+enum Done {
+    Loaded(Src, Loaded),
+    Drawn(DrawKey, Option<Protocol>),
+    /// A newer size of the same picture was asked for meanwhile: this one was skipped.
+    Skipped(DrawKey),
+}
+
+/// Reads, decodes and draws pictures on a thread of its own (started at the first request):
+/// nothing heavy runs on the screen's thread.
 #[derive(Default)]
 pub struct Loader {
-    tx: Option<Sender<(PathBuf, Src)>>,
-    rx: Option<Receiver<(Src, Loaded)>>,
+    tx: Option<Sender<Job>>,
+    rx: Option<Receiver<Done>>,
     cache: HashMap<Src, Loaded>,
     wanted: HashSet<Src>,
+    /// The last pictures handed to the terminal, newest last.
+    drawn: Vec<(DrawKey, Protocol)>,
+    drawing: HashSet<DrawKey>,
+    failed: HashSet<DrawKey>,
 }
 
 impl Loader {
+    fn send(&mut self, job: Job) {
+        if self.tx.is_none() {
+            let (tx, req) = channel::<Job>();
+            let (done, rx) = channel();
+            std::thread::spawn(move || work(req, done));
+            self.tx = Some(tx);
+            self.rx = Some(rx);
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job);
+        }
+    }
+
     /// The picture if it is ready; otherwise it is asked for (once) and the last version of the
     /// same file comes back while it decodes, or `None`.
     pub fn get(&mut self, workdir: &Path, src: &Src) -> Option<Loaded> {
@@ -80,45 +117,109 @@ impl Loader {
             return Some(l.clone());
         }
         if self.wanted.insert(src.clone()) {
-            if self.tx.is_none() {
-                let (tx, req) = channel::<(PathBuf, Src)>();
-                let (done, rx) = channel();
-                std::thread::spawn(move || {
-                    for (wd, src) in req {
-                        let r = load(&wd, &src).map(Arc::new);
-                        if done.send((src, r)).is_err() {
-                            break;
-                        }
-                    }
-                });
-                self.tx = Some(tx);
-                self.rx = Some(rx);
-            }
-            if let Some(tx) = &self.tx {
-                let _ = tx.send((workdir.to_path_buf(), src.clone()));
-            }
+            self.send(Job::Load(workdir.to_path_buf(), src.clone()));
         }
         let slot = src.slot()?;
         self.cache.iter().find(|(k, l)| k.slot() == Some(slot) && l.is_ok()).map(|(_, l)| l.clone())
     }
 
-    /// Takes what the worker finished; true when something arrived (draw again).
-    pub fn drain(&mut self) -> bool {
-        let Some(rx) = &self.rx else { return false };
-        let got: Vec<(Src, Loaded)> = rx.try_iter().collect();
-        for (src, l) in &got {
-            self.wanted.remove(src);
-            if self.cache.len() >= 24 {
-                self.cache.clear();
-            }
-            self.cache.insert(src.clone(), l.clone());
+    /// The picture drawn for `key`'s cells, with its size in cells. Not drawn yet: it is asked
+    /// for (once), and the same copy drawn at another size that fits comes back meanwhile (the
+    /// window was resized / zoomed), or `None`.
+    pub fn drawn(&mut self, key: &DrawKey, pic: &Arc<Pic>, cell: (f32, f32), picker: &Picker) -> Option<((u16, u16), &Protocol)> {
+        if let Some(i) = self.drawn.iter().position(|(k, _)| k == key) {
+            return Some(((key.1, key.2), &self.drawn[i].1));
         }
-        !got.is_empty()
+        if !self.failed.contains(key) && self.drawing.insert(key.clone()) {
+            self.send(Job::Draw { key: key.clone(), pic: pic.clone(), cell, picker: Box::new(picker.clone()) });
+        }
+        self.drawn.iter().rev().find(|(k, _)| k.0 == key.0 && k.1 <= key.1 && k.2 <= key.2).map(|(k, p)| ((k.1, k.2), p))
     }
 
-    /// Pictures asked for and not decoded yet.
+    /// Takes what the thread finished; true when something arrived (draw again).
+    pub fn drain(&mut self) -> bool {
+        let Some(rx) = &self.rx else { return false };
+        let got: Vec<Done> = rx.try_iter().collect();
+        let any = !got.is_empty();
+        for d in got {
+            match d {
+                Done::Loaded(src, l) => {
+                    self.wanted.remove(&src);
+                    if self.cache.len() >= 24 {
+                        self.cache.clear();
+                    }
+                    self.cache.insert(src, l);
+                }
+                Done::Drawn(key, p) => {
+                    self.drawing.remove(&key);
+                    match p {
+                        Some(p) => {
+                            if self.drawn.len() >= 6 {
+                                self.drawn.remove(0);
+                            }
+                            self.drawn.push((key, p));
+                        }
+                        None => {
+                            self.failed.insert(key);
+                        }
+                    }
+                }
+                Done::Skipped(key) => {
+                    self.drawing.remove(&key);
+                }
+            }
+        }
+        any
+    }
+
+    /// Pictures asked for and not decoded / drawn yet.
     pub fn busy(&self) -> bool {
-        !self.wanted.is_empty()
+        !self.wanted.is_empty() || !self.drawing.is_empty()
+    }
+}
+
+/// The picture thread: decodes every request; of several sizes of one picture asked for while
+/// it was busy (a window being resized) only the newest is drawn.
+fn work(req: Receiver<Job>, done: Sender<Done>) {
+    while let Ok(first) = req.recv() {
+        let mut jobs = vec![first];
+        jobs.extend(req.try_iter());
+        let newest: HashMap<Src, DrawKey> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Draw { key, .. } => Some((key.0.clone(), key.clone())),
+                Job::Load(..) => None,
+            })
+            .collect();
+        for job in jobs {
+            let out = match job {
+                Job::Load(wd, src) => {
+                    let r = load(&wd, &src).map(Arc::new);
+                    Done::Loaded(src, r)
+                }
+                Job::Draw { key, .. } if newest.get(&key.0) != Some(&key) => Done::Skipped(key),
+                Job::Draw { key, pic, cell, picker } => {
+                    let p = encode(&pic, key.1, key.2, cell, &picker);
+                    Done::Drawn(key, p)
+                }
+            };
+            if done.send(out).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The picture fitted to `cols × rows` cells, in the terminal's protocol: the iTerm2 protocol
+/// takes a 2× picture sized in cells (sharp on Retina, like the graph), others ratatui-image's.
+fn encode(pic: &Pic, cols: u16, rows: u16, cell: (f32, f32), picker: &Picker) -> Option<Protocol> {
+    let scale = crate::termimg::graph_scale(picker.protocol_type(), picker.tmux_detected());
+    let img = picture(pic, cols, rows, (cell.0 * scale, cell.1 * scale));
+    let size = ratatui::layout::Size::new(cols, rows);
+    if scale > 1.0 {
+        crate::termimg::iterm2_in_cells(&img, size).map(|data| Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data, size, is_tmux: false }))
+    } else {
+        picker.new_protocol(img, size, ratatui_image::Resize::Fit(None)).ok()
     }
 }
 
@@ -193,7 +294,8 @@ pub const GAP: u16 = 2;
 
 /// Before above After (else side by side) in a panel of `cols × rows` cells: whichever shows
 /// the pictures larger — wide pictures in a tall panel stack, tall ones in a wide panel don't.
-/// Each layout keeps a caption row under every picture (and a blank row above it).
+/// Side by side: pictures, a blank row, the captions. Stacked: picture, caption, blank row,
+/// picture, caption — both halves the same height.
 pub fn stacked(sizes: &[(u32, u32)], cols: u16, rows: u16, cell: (f32, f32)) -> bool {
     if sizes.is_empty() {
         return false;
@@ -208,7 +310,7 @@ pub fn stacked(sizes: &[(u32, u32)], cols: u16, rows: u16, cell: (f32, f32)) -> 
             .sum()
     };
     let side = shown(cols.saturating_sub(2 + GAP) / 2, rows.saturating_sub(2));
-    let stack = shown(cols.saturating_sub(2), (rows / 2).saturating_sub(2));
+    let stack = shown(cols.saturating_sub(2), rows.saturating_sub(3) / 2);
     stack > side
 }
 
@@ -216,23 +318,38 @@ pub fn stacked(sizes: &[(u32, u32)], cols: u16, rows: u16, cell: (f32, f32)) -> 
 /// checkerboard behind it (see-through parts show it), transparent around it (the terminal's
 /// own background shows there, as around the graph).
 pub fn canvas(pic: &Pic, cols: u16, rows: u16, cell: (f32, f32)) -> RgbaImage {
+    // a big picture shown larger than its pixels: draw it at its own size, the terminal
+    // enlarges the whole canvas to the cells anyway (enlarging here = work for nothing).
+    // Small icons are enlarged here, with sharp pixels.
+    let (w0, h0) = (pic.img.width().max(1) as f32, pic.img.height().max(1) as f32);
+    let grow = (cols as f32 * cell.0 / w0).min(rows as f32 * cell.1 / h0);
+    let cell = if grow > 1.0 && w0 * h0 >= 250_000.0 { (cell.0 / grow, cell.1 / grow) } else { cell };
     let (cw, ch) = ((cols as f32 * cell.0).round().max(1.0) as u32, (rows as f32 * cell.1).round().max(1.0) as u32);
     let mut out = RgbaImage::new(cw, ch);
     let (w, h) = (pic.img.width().max(1), pic.img.height().max(1));
     let s = (cw as f32 / w as f32).min(ch as f32 / h as f32);
     let (iw, ih) = (((w as f32 * s).round() as u32).clamp(1, cw), ((h as f32 * s).round() as u32).clamp(1, ch));
     let (ox, oy) = ((cw - iw) / 2, (ch - ih) / 2);
-    let square = ((cell.0 * 0.75).round() as u32).max(4);
-    for y in 0..ih {
-        for x in 0..iw {
-            let dark = ((x / square) + (y / square)).is_multiple_of(2);
-            out.put_pixel(ox + x, oy + y, if dark { Rgba([0x2b, 0x2e, 0x35, 255]) } else { Rgba([0x35, 0x39, 0x43, 255]) });
-        }
-    }
     // enlarging a tiny icon smoothly blurs it: keep its pixels sharp then
     let filter = if iw >= w { imageops::FilterType::Nearest } else { imageops::FilterType::Triangle };
-    let scaled = imageops::resize(&pic.img, iw, ih, filter);
-    imageops::overlay(&mut out, &scaled, ox as i64, oy as i64);
+    let resized;
+    let scaled = if (iw, ih) == (w, h) {
+        &pic.img
+    } else {
+        resized = imageops::resize(&pic.img, iw, ih, filter);
+        &resized
+    };
+    // the checkerboard and the picture over it in one pass (integer blend: the image crate's
+    // overlay blends in floats, several times slower on a big picture)
+    let square = ((cell.0 * 0.75).round() as u32).max(2);
+    for (x, y, px) in scaled.enumerate_pixels() {
+        let dark = ((x / square) + (y / square)).is_multiple_of(2);
+        let bg: [u32; 3] = if dark { [0x2b, 0x2e, 0x35] } else { [0x35, 0x39, 0x43] };
+        let [r, g, b, a] = px.0;
+        let mix = |c: u8, k: usize| ((c as u32 * a as u32 + bg[k] * (255 - a as u32) + 127) / 255) as u8;
+        let p = if a == 255 { Rgba([r, g, b, 255]) } else { Rgba([mix(r, 0), mix(g, 1), mix(b, 2), 255]) };
+        out.put_pixel(ox + x, oy + y, p);
+    }
     out
 }
 
@@ -305,6 +422,26 @@ mod tests {
         assert!(!stacked(&tall, 110, 70, cell));
         // nothing known yet: side by side
         assert!(!stacked(&[], 110, 70, cell));
+    }
+
+    /// `VEGIT_BENCH_PNG=<file> cargo test --release -- --ignored picture_steps --nocapture`
+    #[test]
+    #[ignore]
+    fn picture_steps_take() {
+        let Some(path) = std::env::var_os("VEGIT_BENCH_PNG") else { return };
+        let data = std::fs::read(path).unwrap();
+        let t = std::time::Instant::now();
+        let pic = decode(&data).unwrap();
+        let decode_t = t.elapsed();
+        // a stacked half in a big review panel (≈ the user's screenshot), cells 9×19, 2× for iTerm2
+        let (c, r) = fit(pic.width, pic.height, 180, 38, (9.0, 19.0));
+        let t = std::time::Instant::now();
+        let img = picture(&pic, c, r, (18.0, 38.0));
+        let canvas_t = t.elapsed();
+        let t = std::time::Instant::now();
+        let seq = crate::termimg::iterm2_in_cells(&img, ratatui::layout::Size::new(c, r)).unwrap();
+        let encode_t = t.elapsed();
+        println!("decode {decode_t:?} (worker) | canvas {canvas_t:?} | png+base64 for iTerm2 {encode_t:?} → {} KB sent once | {c}×{r} cells, {}×{} px", seq.len() / 1024, img.width(), img.height());
     }
 
     #[test]

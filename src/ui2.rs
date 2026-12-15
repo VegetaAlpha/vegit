@@ -438,8 +438,6 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
     };
     let font = app.picker.font_size();
     let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
-    // the iTerm2 protocol gets a 2× picture (sharp on Retina), like the graph
-    let scale = crate::termimg::graph_scale(app.picker.protocol_type(), app.picker.tmux_detected());
     let wd = app.data.workdir.clone();
     let hidden = overlay_open(app);
     let loaded: Vec<Option<imgdiff::Loaded>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
@@ -450,10 +448,11 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
     let slots: Vec<(Rect, u16)> = if !both {
         vec![(Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height.saturating_sub(2) }, inner.bottom() - 1)]
     } else if stack {
-        let top = inner.height / 2;
-        let a = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: top.saturating_sub(2) };
-        // picture, its caption, a blank row; then the other picture and its caption
-        let b = Rect { y: inner.y + top, height: (inner.height - top).saturating_sub(1), ..a };
+        // picture, its caption, a blank row; then the other picture and its caption — both
+        // halves the same height, so two pictures of one size show at one size
+        let each = inner.height.saturating_sub(3) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: each };
+        let b = Rect { y: a.bottom() + 2, ..a };
         vec![(a, a.bottom()), (b, b.bottom())]
     } else {
         let col_w = inner.width.saturating_sub(2 + imgdiff::GAP) / 2;
@@ -479,30 +478,14 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
             }
             Some(Ok(pic)) => {
                 let (c, r) = imgdiff::fit(pic.width, pic.height, area.width, area.height, cell);
-                let rect = Rect { x: area.x + (area.width - c) / 2, y: area.y + (area.height - r) / 2, width: c, height: r };
-                let key = (src.clone(), c, r);
-                let at = match app.img_protos.iter().position(|(k, _)| *k == key) {
-                    Some(i) => Some(i),
-                    None => {
-                        let img = imgdiff::picture(&pic, c, r, (cell.0 * scale, cell.1 * scale));
-                        let size = ratatui::layout::Size::new(c, r);
-                        let proto = if scale > 1.0 {
-                            crate::termimg::iterm2_in_cells(&img, size).map(|data| ratatui_image::protocol::Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data, size, is_tmux: false }))
-                        } else {
-                            app.picker.new_protocol(img, size, ratatui_image::Resize::Fit(None)).ok()
-                        };
-                        proto.map(|p| {
-                            if app.img_protos.len() >= 4 {
-                                app.img_protos.remove(0);
-                            }
-                            app.img_protos.push((key, p));
-                            app.img_protos.len() - 1
-                        })
-                    }
-                };
-                // a popup / the command bar on top: the picture would stay above it
-                if !hidden && let Some(i) = at {
-                    f.render_widget(ratatui_image::Image::new(&app.img_protos[i].1), rect);
+                // drawn on the picture thread; meanwhile the same picture at a size that fits
+                let picker = app.picker.clone();
+                if let Some(((dc, dr), proto)) = app.imgs.drawn(&(src.clone(), c, r), &pic, cell, &picker)
+                    // a popup / the command bar on top: the picture would stay above it
+                    && !hidden
+                {
+                    let rect = Rect { x: area.x + (area.width - dc) / 2, y: area.y + (area.height - dr) / 2, width: dc, height: dr };
+                    f.render_widget(ratatui_image::Image::new(proto), rect);
                 }
                 format!("{}×{} · {}", pic.width, pic.height, imgdiff::size_text(pic.bytes))
             }

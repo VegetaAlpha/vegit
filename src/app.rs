@@ -269,8 +269,6 @@ pub struct App {
     pub imgs: crate::imgdiff::Loader,
     /// Bumped when a picture arrives (the frame changes).
     pub img_ver: u64,
-    /// The last pictures handed to the terminal: (copy, cells wide, cells high) → protocol.
-    pub img_protos: Vec<((crate::imgdiff::Src, u16, u16), Protocol)>,
     pub hl: Highlighter,
 
     pub zoom: u8,
@@ -466,7 +464,6 @@ impl App {
             text_graph,
             imgs: Default::default(),
             img_ver: 0,
-            img_protos: Vec::new(),
             hl: Highlighter::default(),
             zoom: 0,
             rev_off: 0,
@@ -763,10 +760,7 @@ impl App {
                         Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                         Event::Mouse(m) => self.on_mouse(m),
                         Event::Paste(s) => self.paste(&s),
-                        Event::Resize(..) => {
-                            self.graph_cache = None;
-                            self.img_protos.clear();
-                        }
+                        Event::Resize(..) => self.graph_cache = None,
                         _ => {}
                     }
                     if self.quit || self.open_editor.is_some() || !event::poll(Duration::ZERO)? {
