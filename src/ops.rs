@@ -1,7 +1,7 @@
 //! Executing actions: every git write operation, background network jobs, undo / redo.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 
@@ -33,11 +33,14 @@ pub enum After {
     StashPush,
     /// `git stash pop/apply stash@{i}`; `index`: with --index (a plain apply when git can't).
     StashApply { i: usize, pop: bool, index: bool, conflicts_before: usize },
+    /// The quick way back for a stash with staged changes (see `stash_apply`): `step` 0 puts the
+    /// files back, 1 the staged part, 2 drops the stash (pop).
+    StashQuick { i: usize, id: String, pop: bool, step: u8 },
 }
 
 impl After {
     fn is_local(&self) -> bool {
-        matches!(self, After::Local { .. } | After::StashPush | After::StashApply { .. })
+        matches!(self, After::Local { .. } | After::StashPush | After::StashApply { .. } | After::StashQuick { .. })
     }
 }
 
@@ -304,6 +307,33 @@ impl App {
                 } else {
                     self.toast("Stashed — see Stashes in the sidebar");
                 }
+                self.next_local();
+            }
+            After::StashQuick { i, id, pop, step } => {
+                self.local_running = false;
+                if out.ok {
+                    let next: Option<Vec<String>> = match step {
+                        0 => Some(vec!["reset".into(), "-q".into(), format!("{id}^2"), "--".into(), ".".into()]),
+                        1 if pop => Some(vec!["stash".into(), "drop".into(), "-q".into(), format!("stash@{{{i}}}")]),
+                        _ => None,
+                    };
+                    if let Some(args) = next {
+                        self.local_q.push_front((args, "applying stash…".into(), After::StashQuick { i, id, pop, step: step + 1 }));
+                        return self.next_local();
+                    }
+                }
+                if self.local_q.is_empty() {
+                    self.local_status = false;
+                    self.local_reload = false;
+                }
+                self.reload();
+                self.toast(match (out.ok, step) {
+                    (true, _) if pop => "Stash popped".to_string(),
+                    (true, _) => "Stash applied (kept in Stashes)".to_string(),
+                    (false, 0) => out.error_line(),
+                    (false, 1) => format!("Files are back, the staged part isn't: {}", out.error_line()),
+                    (false, _) => format!("Stash applied, but not dropped: {}", out.error_line()),
+                });
                 self.next_local();
             }
             After::StashApply { i, pop, index, conflicts_before } => {
@@ -2099,8 +2129,15 @@ let before_head = before.head_id;
         if self.still_writing() {
             return;
         }
-        if self.stashes.get(i).is_none() {
+        let Some(id) = self.stashes.get(i).map(|s| s.id) else {
             return self.toast("No stash");
+        };
+        // `--index` builds a binary patch of every staged file (minutes for a folder of images).
+        // Made on this commit with nothing staged now, the index simply becomes the stash's.
+        self.refresh_status();
+        if self.status.staged().next().is_none() && self.status.conflicts() == 0 && self.status.op.is_none() && quick_stash_fits(&self.data.workdir, id, self.data.head_id) {
+            let args = vec!["stash".into(), "apply".into(), format!("stash@{{{i}}}")];
+            return self.queue_local(args, "applying stash…", After::StashQuick { i, id: id.to_string(), pop, step: 0 }, None);
         }
         let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), "--index".into(), format!("stash@{{{i}}}")];
         let conflicts_before = self.status.conflicts();
@@ -2342,6 +2379,17 @@ pub fn parse_prs(json: &str) -> HashMap<String, PrInfo> {
     m
 }
 
+/// The stash `id` was made on `head` and has staged changes: then `stash@{i}^2` is exactly
+/// what the index must hold afterwards.
+fn quick_stash_fits(workdir: &Path, id: ObjectId, head: Option<ObjectId>) -> bool {
+    let Ok(repo) = gix::open(workdir) else { return false };
+    let tree = |id: ObjectId| repo.find_commit(id).ok().and_then(|c| c.tree_id().ok()).map(|t| t.detach());
+    let Ok(stash) = repo.find_commit(id) else { return false };
+    let parents: Vec<ObjectId> = stash.parent_ids().map(|p| p.detach()).collect();
+    let (Some(&base), Some(&index)) = (parents.first(), parents.get(1)) else { return false };
+    Some(base) == head && tree(base).is_some_and(|b| tree(index).is_some_and(|i| i != b))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2353,6 +2401,110 @@ mod tests {
         assert_eq!((m["feature/x"].number, m["feature/x"].ci), (12, "ok"));
         assert!(m["wip"].draft && m["wip"].ci == "run");
         assert_eq!(m["bad"].ci, "fail");
+    }
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let o = std::process::Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// A repo with every kind of change stashed: staged edit / add / delete / rename, a file
+    /// staged and then changed again, an unstaged edit and (with `untracked`) new files.
+    fn stashed_repo(name: &str, untracked: bool) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vegit-stash-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |p: &str, s: &str| {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        git_in(&dir, &["init", "-q", "-b", "main"]);
+        for (k, v) in [("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false")] {
+            git_in(&dir, &["config", k, v]);
+        }
+        let body: String = (0..40).map(|i| format!("line {i} of a file long enough to be renamed\n")).collect();
+        for f in ["a.txt", "d.txt", "r.txt", "p.txt", "u.txt", "keep.txt"] {
+            write(f, &format!("{f}\n{body}"));
+        }
+        git_in(&dir, &["add", "."]);
+        git_in(&dir, &["commit", "-qm", "base"]);
+        write("a.txt", "staged edit\n");
+        write("n.txt", "staged new\n");
+        write("p.txt", "staged first\n");
+        git_in(&dir, &["add", "a.txt", "n.txt", "p.txt"]);
+        git_in(&dir, &["rm", "-q", "d.txt"]);
+        git_in(&dir, &["mv", "r.txt", "r2.txt"]);
+        write("p.txt", "then changed again\n");
+        write("u.txt", "unstaged edit\n");
+        if untracked {
+            write("x.txt", "new\n");
+            write("dir/y.txt", "new too\n");
+        }
+        git_in(&dir, &if untracked { vec!["stash", "push", "-u", "-q"] } else { vec!["stash", "push", "-q"] });
+        dir
+    }
+
+    /// Index, status, stash list and every file of the working tree.
+    fn repo_state(dir: &std::path::Path) -> (String, String, String, Vec<(String, Vec<u8>)>) {
+        fn walk(root: &std::path::Path, d: &std::path::Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.file_name().is_some_and(|n| n == ".git") {
+                    continue;
+                }
+                if p.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    out.push((p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(dir, dir, &mut files);
+        files.sort();
+        let stashes = git_in(dir, &["stash", "list", "--format=%s"]);
+        (git_in(dir, &["write-tree"]), git_in(dir, &["status", "--porcelain=v2", "--untracked-files=all"]), stashes, files)
+    }
+
+    #[test]
+    fn quick_stash_pop_leaves_what_git_does() {
+        crate::git::init_env(None);
+        for (untracked, pop) in [(false, true), (true, false), (true, true)] {
+            let tag = format!("{}{}", u8::from(untracked), u8::from(pop));
+            let by_git = stashed_repo(&format!("git{tag}"), untracked);
+            let by_vegit = stashed_repo(&format!("vegit{tag}"), untracked);
+            git_in(&by_git, &["stash", if pop { "pop" } else { "apply" }, "--index", "-q"]);
+            let data = crate::repo::load(&by_vegit, 100).unwrap();
+            let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+            app.stash_apply(0, pop);
+            assert!(app.job_after.values().any(|a| matches!(a, super::After::StashQuick { .. })), "took the quick way");
+            app.wait_jobs(std::time::Duration::from_secs(30));
+            let (want, got) = (repo_state(&by_git), repo_state(&by_vegit));
+            let has = |xy: &str, path: &str| want.1.lines().any(|l| l.split(' ').nth(1) == Some(xy) && l.ends_with(path));
+            assert!(has("M.", "a.txt") && has("A.", "n.txt") && has("D.", "d.txt") && has("R.", "r.txt") && has("MM", "p.txt") && has(".M", "u.txt"), "{}", want.1);
+            let _ = std::fs::remove_dir_all(&by_git);
+            let _ = std::fs::remove_dir_all(&by_vegit);
+            assert_eq!(got.0, want.0, "index ({tag})");
+            assert_eq!(got.1, want.1, "status ({tag})");
+            assert_eq!(got.2.lines().count(), want.2.lines().count(), "stashes ({tag})");
+            assert_eq!(got.3, want.3, "files ({tag})");
+        }
+    }
+
+    #[test]
+    fn stash_pop_keeps_gits_way_when_something_is_staged() {
+        crate::git::init_env(None);
+        let dir = stashed_repo("staged", false);
+        std::fs::write(dir.join("keep.txt"), "staged after the stash\n").unwrap();
+        git_in(&dir, &["add", "keep.txt"]);
+        let data = crate::repo::load(&dir, 100).unwrap();
+        let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+        app.stash_apply(0, true);
+        assert!(app.job_after.values().any(|a| matches!(a, super::After::StashApply { index: true, .. })));
+        app.wait_jobs(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
