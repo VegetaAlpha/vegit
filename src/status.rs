@@ -1,9 +1,12 @@
 //! Working tree status (`git status --porcelain=v2 -z`) and in-progress operations
 //! (merge / rebase / cherry-pick / revert / bisect) read from the git dir.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
+
+use gix::bstr::ByteSlice;
 
 use crate::git;
 
@@ -219,29 +222,40 @@ pub fn detect_op(workdir: &Path, git_dir: &Path) -> Option<Op> {
 pub struct Counts {
     pub unstaged: HashMap<String, (usize, usize)>,
     pub staged: HashMap<String, (usize, usize)>,
+    /// Counted for these paths only: the others keep their numbers.
+    pub only: Option<Vec<String>>,
 }
 
 /// Count the changed lines on a thread. `git diff --numstat` reads every changed file and is
 /// the slow part of a status (most of a second on a big working tree), so the list shows first.
-pub fn spawn_counts(workdir: &Path, untracked: Vec<String>) -> Receiver<Counts> {
+/// `only`: count just these paths (after vegit staged them, the rest did not change).
+pub fn spawn_counts(workdir: &Path, untracked: Vec<String>, only: Option<Vec<String>>) -> Receiver<Counts> {
     let (tx, rx) = mpsc::channel();
     let workdir = workdir.to_path_buf();
     std::thread::spawn(move || {
-        let _ = tx.send(counts(&workdir, &untracked));
+        let _ = tx.send(counts(&workdir, &untracked, only));
     });
     rx
 }
 
-fn counts(workdir: &Path, untracked: &[String]) -> Counts {
+fn counts(workdir: &Path, untracked: &[String], only: Option<Vec<String>>) -> Counts {
     // `diff-files`, not `diff`: `git diff` refreshes and rewrites the index (even with
     // GIT_OPTIONAL_LOCKS=0), which would fight a stage running at the same time over index.lock
+    let mut u_args = vec!["diff-files", "--numstat", "-z", "--no-ext-diff"];
+    let mut s_args = vec!["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"];
+    if let Some(paths) = &only {
+        for a in [&mut u_args, &mut s_args] {
+            a.push("--");
+            a.extend(paths.iter().map(String::as_str));
+        }
+    }
     let (u, s) = std::thread::scope(|sc| {
-        let u = sc.spawn(|| git::run(workdir, &["diff-files", "--numstat", "-z", "--no-ext-diff"]));
-        let s = sc.spawn(|| git::run(workdir, &["diff", "--cached", "--numstat", "-z", "-M", "--no-ext-diff"]));
+        let u = sc.spawn(|| git::run(workdir, &u_args));
+        let s = sc.spawn(|| git::run(workdir, &s_args));
         let done = |h: std::thread::ScopedJoinHandle<'_, git::Out>| h.join().unwrap_or_default();
         (done(u), done(s))
     });
-    let mut c = Counts { unstaged: parse_numstat(&u.stdout), staged: parse_numstat(&s.stdout) };
+    let mut c = Counts { unstaged: parse_numstat(&u.stdout), staged: parse_numstat(&s.stdout), only };
     for path in untracked {
         let p = workdir.join(path);
         if let Ok(meta) = std::fs::metadata(&p)
@@ -256,8 +270,186 @@ fn counts(workdir: &Path, untracked: &[String]) -> Counts {
     c
 }
 
-/// Read the status without the line counts (runs a few fast git commands).
+/// Read the status without the line counts: in vegit itself (no git process, which costs
+/// ~100 ms each on Windows), with `git status` when that fails.
 pub fn load(workdir: &Path, git_dir: &Path) -> Status {
+    match load_in_process(workdir) {
+        Ok(mut st) => {
+            finish(&mut st, workdir, git_dir);
+            st
+        }
+        Err(_) => load_cli(workdir, git_dir),
+    }
+}
+
+/// The same as `git status --porcelain=v2 -z --untracked-files=all`, read with gix.
+fn load_in_process(workdir: &Path) -> anyhow::Result<Status> {
+    use gix::diff::index::ChangeRef;
+    use gix::status::index_worktree::Item as Worktree;
+    use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
+
+    let repo = gix::open(workdir)?;
+    let blank = |path: String| Entry { path, orig: None, x: '.', y: '.', untracked: false, conflict: false };
+    let mut tracked: std::collections::BTreeMap<String, Entry> = Default::default();
+    let mut untracked: Vec<Entry> = Vec::new();
+    let mut conflicts: Vec<(String, char, char)> = Vec::new();
+    let items = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .into_iter(None)?;
+    for item in items {
+        match item? {
+            gix::status::Item::TreeIndex(c) => {
+                let (path, x, orig) = match &c {
+                    ChangeRef::Addition { location, .. } => (location, 'A', None),
+                    ChangeRef::Deletion { location, .. } => (location, 'D', None),
+                    ChangeRef::Modification { location, previous_entry_mode, entry_mode, .. } => {
+                        (location, if mode_kind(*previous_entry_mode) == mode_kind(*entry_mode) { 'M' } else { 'T' }, None)
+                    }
+                    ChangeRef::Rewrite { source_location, location, copy, .. } => (location, if *copy { 'C' } else { 'R' }, Some(source_location.to_str_lossy().into_owned())),
+                };
+                let path = path.to_str_lossy().into_owned();
+                let e = tracked.entry(path.clone()).or_insert_with(|| blank(path));
+                e.x = x;
+                e.orig = orig;
+            }
+            gix::status::Item::IndexWorktree(Worktree::Modification { rela_path, status, .. }) => {
+                let path = rela_path.to_str_lossy().into_owned();
+                let y = match status {
+                    EntryStatus::Conflict { summary, .. } => {
+                        let (x, y) = conflict_letters(summary);
+                        conflicts.push((path, x, y));
+                        continue;
+                    }
+                    EntryStatus::Change(Change::Removed) => 'D',
+                    EntryStatus::Change(Change::Type { .. }) => 'T',
+                    EntryStatus::Change(Change::Modification { .. }) => 'M',
+                    EntryStatus::Change(Change::SubmoduleModification(s)) => {
+                        if s.is_dirty() == Some(false) {
+                            continue;
+                        }
+                        'M'
+                    }
+                    EntryStatus::NeedsUpdate(_) => continue,
+                    EntryStatus::IntentToAdd => 'A',
+                };
+                tracked.entry(path.clone()).or_insert_with(|| blank(path)).y = y;
+            }
+            gix::status::Item::IndexWorktree(Worktree::DirectoryContents { entry, .. }) => {
+                if entry.status != gix::dir::entry::Status::Untracked {
+                    continue;
+                }
+                let mut path = entry.rela_path.to_str_lossy().into_owned();
+                if matches!(entry.disk_kind, Some(gix::dir::entry::Kind::Directory | gix::dir::entry::Kind::Repository)) {
+                    path.push('/');
+                }
+                untracked.push(Entry { path, orig: None, x: '?', y: '?', untracked: true, conflict: false });
+            }
+            gix::status::Item::IndexWorktree(Worktree::Rewrite { .. }) => {}
+        }
+    }
+    for (path, x, y) in conflicts {
+        let e = tracked.entry(path.clone()).or_insert_with(|| blank(path));
+        (e.x, e.y, e.orig, e.conflict) = (x, y, None, true);
+    }
+    // intent-to-add files are "not staged" for git, though the index holds them
+    for e in tracked.values_mut() {
+        if e.y == 'A' && e.x == 'A' {
+            e.x = '.';
+        }
+    }
+    let mut st = Status { workdir: workdir.to_path_buf(), ..Default::default() };
+    st.entries = tracked.into_values().collect();
+    st.entries.extend(untracked);
+    st.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    if st.entries.iter().any(|e| e.untracked) {
+        st.untracked_dirs = untracked_dirs(&repo, &st.entries)?;
+    }
+    if st.entries.iter().any(|e| e.x == 'A' || e.x == 'D') {
+        st.head_dirs = head_dirs(&repo)?;
+    }
+    Ok(st)
+}
+
+fn mode_kind(m: gix::index::entry::Mode) -> u8 {
+    if m == gix::index::entry::Mode::SYMLINK {
+        1
+    } else if m == gix::index::entry::Mode::COMMIT {
+        2
+    } else {
+        0
+    }
+}
+
+/// The letters git prints for an unmerged path.
+fn conflict_letters(c: gix::status::plumbing::index_as_worktree::Conflict) -> (char, char) {
+    use gix::status::plumbing::index_as_worktree::Conflict::*;
+    match c {
+        BothDeleted => ('D', 'D'),
+        AddedByUs => ('A', 'U'),
+        DeletedByThem => ('U', 'D'),
+        AddedByThem => ('U', 'A'),
+        DeletedByUs => ('D', 'U'),
+        BothAdded => ('A', 'A'),
+        BothModified => ('U', 'U'),
+    }
+}
+
+/// Folders that are new as a whole (`git status --untracked-files=normal` lists them as
+/// `dir/`): the outermost folder of an untracked file that holds no tracked file.
+fn untracked_dirs(repo: &gix::Repository, entries: &[Entry]) -> anyhow::Result<HashSet<String>> {
+    let index = repo.index_or_empty()?;
+    let mut tracked_dirs: HashSet<&str> = HashSet::new();
+    for e in index.entries() {
+        let Ok(p) = e.path(&index).to_str() else { continue };
+        let mut p = p;
+        while let Some(i) = p.rfind('/') {
+            p = &p[..i];
+            if !tracked_dirs.insert(p) {
+                break;
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for e in entries.iter().filter(|e| e.untracked) {
+        let path = e.path.trim_end_matches('/');
+        let mut end = 0;
+        while let Some(i) = path[end..].find('/') {
+            let dir = &path[..end + i];
+            if !tracked_dirs.contains(dir) {
+                out.insert(dir.to_string());
+                break;
+            }
+            end += i + 1;
+        }
+    }
+    Ok(out)
+}
+
+/// Folders in the last commit (`git ls-tree -r -d HEAD`), kept while HEAD's tree stays the same.
+fn head_dirs(repo: &gix::Repository) -> anyhow::Result<HashSet<String>> {
+    static CACHE: Mutex<Option<(PathBuf, gix::ObjectId, HashSet<String>)>> = Mutex::new(None);
+    let Ok(tree) = repo.head_tree() else { return Ok(HashSet::new()) };
+    let key = (repo.git_dir().to_path_buf(), tree.id);
+    if let Ok(c) = CACHE.lock()
+        && let Some((g, id, dirs)) = c.as_ref()
+        && (g, id) == (&key.0, &key.1)
+    {
+        return Ok(dirs.clone());
+    }
+    let mut rec = gix::traverse::tree::Recorder::default();
+    tree.traverse().breadthfirst(&mut rec)?;
+    let dirs: HashSet<String> = rec.records.iter().filter(|r| r.mode.is_tree()).map(|r| r.filepath.to_str_lossy().into_owned()).collect();
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some((key.0, key.1, dirs.clone()));
+    }
+    Ok(dirs)
+}
+
+/// What git itself prints (the fallback, and what the in-process read is checked against).
+pub fn load_cli(workdir: &Path, git_dir: &Path) -> Status {
     let mut st = Status { workdir: workdir.to_path_buf(), ..Default::default() };
     let mut c = git::command(workdir, &["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
     // don't fight other git processes over index.lock just to read
@@ -297,17 +489,117 @@ pub fn load(workdir: &Path, git_dir: &Path) -> Status {
             st.head_dirs = o.stdout.lines().map(str::to_string).collect();
         }
     }
+    finish(&mut st, workdir, git_dir);
+    st
+}
+
+/// The operation in progress (merge, rebase…), read from the git dir.
+fn finish(st: &mut Status, workdir: &Path, git_dir: &Path) {
     st.op = detect_op(workdir, git_dir);
     if st.op.is_none() && (st.conflicts() > 0 || st.entries.iter().any(|e| e.in_staged())) && git_dir.join("SQUASH_MSG").exists() {
         st.op = Some(Op { kind: OpKind::SquashMerge, step: None, head_name: String::new(), onto: String::new() });
     }
     st.bisecting = git_dir.join("BISECT_LOG").exists();
-    st
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What both reads must agree on.
+    fn view(st: &Status) -> (Vec<(String, Option<String>, char, char, bool, bool)>, Vec<String>, Vec<String>) {
+        let entries = st.entries.iter().map(|e| (e.path.clone(), e.orig.clone(), e.x, e.y, e.untracked, e.conflict)).collect();
+        let mut ud: Vec<String> = st.untracked_dirs.iter().cloned().collect();
+        let mut hd: Vec<String> = st.head_dirs.iter().cloned().collect();
+        ud.sort();
+        hd.sort();
+        (entries, ud, hd)
+    }
+
+    fn assert_same(dir: &Path) {
+        let git_dir = dir.join(".git");
+        let fast = load_in_process(dir).unwrap();
+        let slow = load_cli(dir, &git_dir);
+        assert!(slow.error.is_none(), "{:?}", slow.error);
+        let (f, s) = (view(&fast), view(&slow));
+        let only_fast: Vec<_> = f.0.iter().filter(|e| !s.0.contains(e)).collect();
+        let only_git: Vec<_> = s.0.iter().filter(|e| !f.0.contains(e)).collect();
+        assert!(only_fast.is_empty() && only_git.is_empty(), "gix only: {only_fast:#?}\ngit only: {only_git:#?}");
+        assert_eq!(f.1, s.1, "untracked folders");
+        if s.0.iter().any(|e| e.2 == 'A' || e.2 == 'D') {
+            assert_eq!(f.2, s.2, "folders in HEAD");
+        }
+    }
+
+    #[test]
+    fn in_process_status_matches_git() {
+        let dir = std::env::temp_dir().join(format!("vegit-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("old/deep")).unwrap();
+        let git = |args: &[&str]| {
+            let o = std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap();
+            assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        };
+        let write = |p: &str, s: &str| {
+            let f = dir.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, s).unwrap();
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "core.autocrlf", "false"]);
+        let body: String = (0..40).map(|i| format!("line {i} of a file that is long enough to be renamed\n")).collect();
+        for f in ["keep.txt", "mod.txt", "staged.txt", "both.txt", "gone.txt", "rm-staged.txt", "old/deep/a.txt", "conf.txt"] {
+            write(f, &format!("{f}\n{body}"));
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        git(&["checkout", "-q", "-b", "other"]);
+        write("conf.txt", "theirs\n");
+        git(&["commit", "-qam", "theirs"]);
+        git(&["checkout", "-q", "main"]);
+        write("conf.txt", "ours\n");
+        git(&["commit", "-qam", "ours"]);
+        let _ = std::process::Command::new("git").current_dir(&dir).args(["merge", "-q", "other"]).output();
+        write("mod.txt", "changed\n");
+        write("staged.txt", "staged\n");
+        git(&["add", "staged.txt"]);
+        write("both.txt", "first\n");
+        git(&["add", "both.txt"]);
+        write("both.txt", "second\n");
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        git(&["rm", "-q", "rm-staged.txt"]);
+        git(&["mv", "old/deep/a.txt", "moved.txt"]);
+        write("new.txt", "n\n");
+        git(&["add", "new.txt"]);
+        write("ita.txt", "i\n");
+        git(&["add", "-N", "ita.txt"]);
+        write("untracked.txt", "u\n");
+        write("fresh/dir/x.txt", "x\n");
+        write("old/y.txt", "y\n");
+        let got = view(&load_cli(&dir, &dir.join(".git"))).0;
+        let has = |p: &str, x: char, y: char| got.iter().any(|e| e.0 == p && e.2 == x && e.3 == y);
+        assert!(has("conf.txt", 'U', 'U') && has("moved.txt", 'R', '.') && has("ita.txt", '.', 'A') && has("both.txt", 'M', 'M'), "{got:#?}");
+        assert!(has("gone.txt", '.', 'D') && has("rm-staged.txt", 'D', '.') && has("fresh/dir/x.txt", '?', '?'), "{got:#?}");
+        assert_same(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `VEGIT_CMP_REPO=<repo> cargo test -- --ignored status_matches_git_on` checks a real repo.
+    #[test]
+    #[ignore]
+    fn status_matches_git_on_a_real_repo() {
+        let Some(dir) = std::env::var_os("VEGIT_CMP_REPO") else { return };
+        let dir = PathBuf::from(dir);
+        let t = std::time::Instant::now();
+        let _ = load_in_process(&dir).unwrap();
+        let fast = t.elapsed();
+        let t = std::time::Instant::now();
+        let _ = load_cli(&dir, &dir.join(".git"));
+        println!("gix {fast:?} | git {:?}", t.elapsed());
+        assert_same(&dir);
+    }
 
     #[test]
     fn porcelain_v2() {

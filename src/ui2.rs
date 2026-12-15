@@ -171,8 +171,9 @@ fn draw_list(f: &mut Frame, app: &mut App, side: Side, area: Rect) {
         put(f, inner.x + 2, inner.y, inner.width.saturating_sub(2), &[(t, st(c))]);
         return;
     }
+    let follow = app.ch_follow;
     let off = if side.staged() { &mut app.off_s } else { &mut app.off_u };
-    if focused && let Some(s) = sel {
+    if focused && follow && let Some(s) = sel {
         if s < *off {
             *off = s;
         }

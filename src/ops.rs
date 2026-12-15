@@ -27,6 +27,18 @@ pub enum After {
     /// Commits found by `git log --grep` / `-S` for the search `q` (run in the background: on a
     /// big repo `-S` takes many seconds and used to freeze the screen).
     Search { q: String, mode: crate::app::SearchMode },
+    /// A queued command that changes files or the index (stage, unstage, discard, stash).
+    Local { ok_msg: Option<String> },
+    /// `git stash push`: git says so when there was nothing to stash.
+    StashPush,
+    /// `git stash pop/apply stash@{i}`; `index`: with --index (a plain apply when git can't).
+    StashApply { i: usize, pop: bool, index: bool, conflicts_before: usize },
+}
+
+impl After {
+    fn is_local(&self) -> bool {
+        matches!(self, After::Local { .. } | After::StashPush | After::StashApply { .. })
+    }
 }
 
 /// Branch positions, for undo / redo.
@@ -105,6 +117,57 @@ impl App {
         git::spawn(&self.data.workdir, args, id, self.job_tx.clone());
     }
 
+    /// Run a command that changes files or the index in the background (git can take a long
+    /// while on a folder of big images). Queued ones run one after another, in order; the
+    /// status is read again when the queue is empty.
+    /// `paths`: the only paths the command changes (`None`: can't tell, e.g. a stash).
+    pub fn queue_local(&mut self, args: Vec<String>, busy: &str, after: After, paths: Option<&[String]>) {
+        if !self.local_busy() {
+            self.begin_local_scope();
+        }
+        match (paths, self.local_scope.as_mut()) {
+            (Some(p), Some(scope)) => scope.extend(p.iter().cloned()),
+            _ => self.local_scope = None,
+        }
+        self.local_status = true;
+        self.local_q.push_back((args, busy.to_string(), after));
+        self.next_local();
+    }
+
+    pub fn queue_git(&mut self, args: &[&str], busy: &str, ok_msg: Option<&str>) {
+        let args = args.iter().map(|a| a.to_string()).collect();
+        self.queue_local(args, busy, After::Local { ok_msg: ok_msg.map(str::to_string) }, None);
+    }
+
+    pub fn local_busy(&self) -> bool {
+        self.local_running || !self.local_q.is_empty()
+    }
+
+    /// Edits that depend on what is on screen wait until the queued commands are done.
+    pub fn still_writing(&mut self) -> bool {
+        if self.local_busy() {
+            self.toast("Still applying the last change — try again in a moment");
+        }
+        self.local_busy()
+    }
+
+    fn next_local(&mut self) {
+        if self.local_running {
+            return;
+        }
+        if let Some((args, busy, after)) = self.local_q.pop_front() {
+            self.local_running = true;
+            return self.spawn_job(args, &busy, after);
+        }
+        let scope = self.local_scope.take();
+        if std::mem::take(&mut self.local_reload) {
+            self.local_status = false;
+            self.reload_with(true);
+        } else if std::mem::take(&mut self.local_status) {
+            self.refresh_status_bg_for(scope);
+        }
+    }
+
     pub fn job_done(&mut self, done: git::JobDone) {
         self.log_cmd(&done.cmdline, &done.out);
         if !self.busy.is_empty() {
@@ -117,6 +180,7 @@ impl App {
         // the remote was just switched to SSH to sign in: run the command again
         if !out.ok
             && self.auth_retry
+            && !after.is_local()
             && let Some(mut a) = args
         {
             self.auth_retry = false;
@@ -222,6 +286,50 @@ impl App {
                 self.reload();
             }
             After::Search { q, mode } => self.search_hits(&q, mode, &out),
+            After::Local { ok_msg } => {
+                self.local_running = false;
+                if !out.ok {
+                    self.toast(out.error_line());
+                } else if let Some(m) = ok_msg {
+                    self.toast(m);
+                }
+                self.next_local();
+            }
+            After::StashPush => {
+                self.local_running = false;
+                if !out.ok {
+                    self.toast(out.error_line());
+                } else if out.stdout.contains("No local changes to save") {
+                    self.toast("Nothing to stash with these options");
+                } else {
+                    self.toast("Stashed — see Stashes in the sidebar");
+                }
+                self.next_local();
+            }
+            After::StashApply { i, pop, index, conflicts_before } => {
+                self.local_running = false;
+                // --index brings staged changes back staged; if git can't, fall back to a plain apply
+                if !out.ok && index && conflicts_before == 0 && !out.text().contains("CONFLICT") {
+                    let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), format!("stash@{{{i}}}")];
+                    self.local_q.push_front((args, "applying stash…".into(), After::StashApply { i, pop, index: false, conflicts_before }));
+                    return self.next_local();
+                }
+                // the message depends on the new status (conflicts?)
+                if self.local_q.is_empty() {
+                    self.local_status = false;
+                    self.local_reload = false;
+                }
+                self.reload();
+                if out.ok {
+                    self.toast(if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" });
+                } else if self.status.conflicts() > 0 {
+                    self.toast("The stash conflicts with your changes — resolve, then mark resolved");
+                    self.goto_conflicts();
+                } else {
+                    self.toast(out.error_line());
+                }
+                self.next_local();
+            }
         }
     }
 
@@ -437,6 +545,7 @@ impl App {
         self.last_side = Side::Unstaged;
         if let Some(e) = self.status.entries.iter().find(|e| e.conflict) {
             self.sel_u = e.path.clone();
+            self.ch_follow = true;
             self.focus = Focus::CDiff;
         } else {
             self.focus = Focus::Unstaged;
@@ -1969,12 +2078,8 @@ let before_head = before.head_id;
         if let Some(m) = &m {
             args.extend(["-m", m]);
         }
-        match self.git_logged(&args) {
-            Some(out) if out.contains("No local changes to save") => self.toast("Nothing to stash with these options"),
-            Some(_) => self.toast("Stashed — see Stashes in the sidebar"),
-            None => {}
-        }
-        self.reload();
+        self.local_reload = true;
+        self.queue_local(args.iter().map(|a| a.to_string()).collect(), "stashing…", After::StashPush, None);
     }
 
     pub fn stash_files(&mut self, paths: &[String]) {
@@ -1983,32 +2088,23 @@ let before_head = before.head_id;
         args.push(&msg);
         args.push("--");
         args.extend(paths.iter().map(String::as_str));
-        if self.git_logged(&args).is_some() {
-            self.toast(format!("Stashed {}", if paths.len() == 1 { paths[0].clone() } else { msg.clone() }));
-        }
+        let ok_msg = format!("Stashed {}", if paths.len() == 1 { paths[0].clone() } else { msg.clone() });
+        self.local_reload = true;
+        self.queue_local(args.iter().map(|a| a.to_string()).collect(), "stashing…", After::Local { ok_msg: Some(ok_msg) }, None);
         self.range_f = None;
-        self.reload();
     }
 
     pub fn stash_apply(&mut self, i: usize, pop: bool) {
+        // the stash numbers on screen change when a queued stash is done
+        if self.still_writing() {
+            return;
+        }
         if self.stashes.get(i).is_none() {
             return self.toast("No stash");
         }
-        let r = format!("stash@{{{i}}}");
-        // --index brings staged changes back staged; if git can't, fall back to a plain apply
-        let mut out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, "--index", &r]);
-        if !out.ok && self.status.conflicts() == 0 && !out.text().contains("CONFLICT") {
-            out = self.git_out(&["stash", if pop { "pop" } else { "apply" }, &r]);
-        }
-        self.reload();
-        if out.ok {
-            self.toast(if pop { "Stash popped" } else { "Stash applied (kept in Stashes)" });
-        } else if self.status.conflicts() > 0 {
-            self.toast("The stash conflicts with your changes — resolve, then mark resolved");
-            self.goto_conflicts();
-        } else {
-            self.toast(out.error_line());
-        }
+        let args = vec!["stash".into(), if pop { "pop" } else { "apply" }.into(), "--index".into(), format!("stash@{{{i}}}")];
+        let conflicts_before = self.status.conflicts();
+        self.queue_local(args, "applying stash…", After::StashApply { i, pop, index: true, conflicts_before }, None);
     }
 
     /// git has no "rename stash": drop stash@{0..=i} and store them back in the same order, the
@@ -2075,6 +2171,8 @@ let before_head = before.head_id;
     // ---------------------------------------------------------------- commit
 
     pub fn open_commit(&mut self, amend: bool) {
+        // what is staged decides the form: wait for queued stage / unstage commands
+        self.finish_local();
         if amend && self.data.head_id.is_none() {
             return self.toast("Nothing to amend yet — make the first commit");
         }
@@ -2145,6 +2243,8 @@ let before_head = before.head_id;
     }
 
     pub fn commit(&mut self, subject: &str, body: &str, amend: bool, push: bool) {
+        // commit what the queued stage / unstage commands leave staged
+        self.finish_local();
         // keep the description's own indentation (only blank lines around it go)
         let body = body.trim_end().trim_start_matches(['\n', '\r']);
         let msg = if body.trim().is_empty() { subject.trim().to_string() } else { format!("{}\n\n{body}", subject.trim()) };
@@ -2253,5 +2353,49 @@ mod tests {
         assert_eq!((m["feature/x"].number, m["feature/x"].ci), (12, "ok"));
         assert!(m["wip"].draft && m["wip"].ci == "run");
         assert_eq!(m["bad"].ci, "fail");
+    }
+
+    #[test]
+    fn queued_commands_run_in_order_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("vegit-queue-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(f), "one\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(f), "two\n").unwrap();
+        }
+        std::fs::write(dir.join("new.txt"), "x\n").unwrap();
+        crate::git::init_env(None);
+        let data = crate::repo::load(&dir, 100).unwrap();
+        let mut app = crate::app::App::new(data, ratatui_image::picker::Picker::halfblocks(), None);
+        app.refresh_status();
+        app.wait_reads(std::time::Duration::from_secs(30));
+        assert_eq!(app.status.counts_u.get("d.txt"), Some(&(1, 1)));
+        app.stage_paths(&["a.txt".into()]);
+        app.stage_paths(&["b.txt".into()]);
+        app.discard_paths(&["c.txt".into(), "new.txt".into()]);
+        // nothing waited for git, yet the staged rows moved at once
+        assert!(app.local_busy());
+        let staged: Vec<&str> = app.status.staged().map(|e| e.path.as_str()).collect();
+        assert_eq!(staged, ["a.txt", "b.txt"]);
+        app.wait_jobs(std::time::Duration::from_secs(30));
+        app.wait_reads(std::time::Duration::from_secs(30));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!app.local_busy() && !app.status_reading());
+        // counted again for the staged files; the untouched one keeps its numbers
+        assert_eq!(app.status.counts_s.get("a.txt"), Some(&(1, 1)));
+        assert_eq!(app.status.counts_u.get("a.txt"), None);
+        assert_eq!(app.status.counts_u.get("d.txt"), Some(&(1, 1)));
+        assert_eq!(app.status.counts_u.get("c.txt"), None);
+        assert_eq!(app.status.counts_u.get("new.txt"), None);
+        let staged: Vec<&str> = app.status.staged().map(|e| e.path.as_str()).collect();
+        assert_eq!(staged, ["a.txt", "b.txt"]);
+        assert!(app.status.get("c.txt").is_none() && app.status.get("new.txt").is_none());
     }
 }
