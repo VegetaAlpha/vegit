@@ -52,13 +52,6 @@ pub fn ssh_url(url: &str) -> Option<String> {
     Some(format!("git@{host}:{path}.git"))
 }
 
-/// The first path part of an http(s) URL: the owner (`https://github.com/owner/repo` → owner).
-pub fn owner(url: &str) -> Option<String> {
-    let after = url.split_once("://")?.1;
-    let o = after.split('/').nth(1)?;
-    (!o.is_empty()).then(|| o.to_string())
-}
-
 /// The page where a token for git can be made (prefilled where the host allows it).
 pub fn token_page(host: &str, base: &str, kind: Option<crate::forge::Kind>) -> Option<String> {
     use crate::forge::Kind;
@@ -121,7 +114,6 @@ mod tests {
         assert_eq!(ssh_url("https://me@github.com/o/r/").as_deref(), Some("git@github.com:o/r.git"));
         assert_eq!(ssh_url("https://git.corp.lan/o/r.git"), None);
         assert_eq!(ssh_url("https://github.com/o"), None);
-        assert_eq!(owner("https://github.com/VegetaAlpha/x.git").as_deref(), Some("VegetaAlpha"));
         assert_eq!(https_host("https://me@GitHub.com:443/o/r").as_deref(), Some("github.com"));
     }
 

@@ -326,9 +326,15 @@ pub struct App {
     pub gh_secret: Option<(String, String)>,
     /// A remote was switched to SSH to sign in: the job that failed meanwhile runs again.
     pub auth_retry: bool,
+    /// Esc on a sign-in to this host: its next questions are cancelled until no fetch / pull /
+    /// push runs (see `cancel_ask`).
+    pub auth_cancelled: Option<String>,
+    /// vegit sent the user name for this host: git's password question takes the token
+    /// (true: the token page was opened in the browser).
+    pub token_next: Option<(String, bool)>,
     /// Arguments of each running background job (to run it again).
     pub job_args: HashMap<u64, Vec<String>>,
-    /// When the current busy job started (a long wait may be a browser sign-in).
+    /// When the current busy job started (the spinner turns from it).
     pub busy_since: Option<Instant>,
     /// The sidebar folds as last saved for this repo (written again only when they change).
     pub saved_folds: Option<HashSet<String>>,
@@ -505,6 +511,8 @@ impl App {
             splitting: None,
             gh_secret: None,
             auth_retry: false,
+            auth_cancelled: None,
+            token_next: None,
             job_args: HashMap::new(),
             busy_since: None,
             saved_folds: None,
@@ -791,6 +799,11 @@ impl App {
             for a in asks {
                 self.on_ask(a);
             }
+        }
+        // the fetch / pull / push a sign-in was for is over: the next one asks again
+        if !self.job_after.values().any(|a| !a.is_local()) {
+            self.auth_cancelled = None;
+            self.token_next = None;
         }
         if let Ok(m) = self.pr_rx.try_recv() {
             self.prs = m;
@@ -3293,5 +3306,66 @@ mod search_tests {
         assert!(!sha_prefix(&id, "fix")); // not hex
         assert!(sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef0"));
         assert!(!sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef00"));
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    use crate::popup::Popup;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// A repo whose two remotes are on one Gitea server (like `origin` + `template`).
+    fn app(name: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vegit-signin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first"]);
+        let mut app = App::new(crate::repo::load(&dir, 100).unwrap(), Picker::halfblocks(), None);
+        app.remotes = vec![("origin".into(), "https://gitea.example.com/org/repo.git".into()), ("template".into(), "https://gitea.example.com/org/template.git".into())];
+        (app, dir)
+    }
+
+    fn ask(app: &mut App, prompt: &str) -> Receiver<Option<String>> {
+        let (reply, rx) = channel();
+        app.on_ask(Ask { prompt: prompt.into(), reply });
+        rx
+    }
+
+    #[test]
+    fn a_token_needs_no_user_name_on_gitea() {
+        let (mut app, dir) = app("token");
+        app.job_after.insert(1, crate::ops::After::Fetch);
+        let user = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        let Some(Popup::Ask(a)) = app.popups.pop() else { panic!("no sign-in popup") };
+        let labels: Vec<String> = a.choices.iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["Paste a token", "Make a new token in the browser, then paste it", "Type your user name and password"]);
+        app.sign_in(a, 0);
+        assert_eq!(user.try_recv().unwrap().as_deref(), Some("token"), "vegit answers the user name");
+        assert!(app.popups.is_empty());
+        let _token = ask(&mut app, "Password for 'https://token@gitea.example.com': ");
+        let Some(Popup::Ask(a)) = app.popups.last() else { panic!("no token box") };
+        assert!(a.input.masked && a.note.starts_with("Paste the token"), "{}", a.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esc_cancels_the_sign_in_for_every_remote_of_the_fetch() {
+        let (mut app, dir) = app("esc");
+        app.job_after.insert(1, crate::ops::After::Fetch);
+        let origin = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        app.popup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(origin.try_recv().unwrap(), None);
+        let template = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        assert_eq!(template.try_recv().unwrap(), None, "the next remote is cancelled without asking");
+        assert!(app.popups.is_empty());
+        // the fetch is over: the next one asks again
+        app.job_after.clear();
+        app.drain_background();
+        let _again = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        assert!(matches!(app.popups.last(), Some(Popup::Ask(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
