@@ -21,8 +21,9 @@ use ratatui_image::protocol::Protocol;
 pub enum Src {
     /// `path` in commit `rev`.
     Rev(gix::ObjectId, String),
-    /// The staged copy; `gen` = the status generation (the index changes in place).
-    Index(String, u64),
+    /// The staged copy, with the index file's modified time (ns) and size: staging again is a
+    /// new picture.
+    Index(String, u128, u64),
     /// The file on disk, with its modified time (ns) and size: a new save is a new picture.
     Work(String, u128, u64),
 }
@@ -33,17 +34,29 @@ impl Src {
     fn slot(&self) -> Option<(u8, &str)> {
         match self {
             Src::Rev(..) => None,
-            Src::Index(p, _) => Some((1, p)),
+            Src::Index(p, ..) => Some((1, p)),
             Src::Work(p, ..) => Some((2, p)),
         }
     }
 
+    /// The staged copy as it is now (`git_dir`: where the index file is).
+    pub fn index(git_dir: &Path, path: &str) -> Src {
+        let (mtime, len) = stamp(&git_dir.join("index"));
+        Src::Index(path.to_string(), mtime, len)
+    }
+
     /// The file on disk as it is now.
     pub fn work(workdir: &Path, path: &str) -> Src {
-        let meta = std::fs::metadata(workdir.join(path)).ok();
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        Src::Work(path.to_string(), mtime, meta.map_or(0, |m| m.len()))
+        let (mtime, len) = stamp(&workdir.join(path));
+        Src::Work(path.to_string(), mtime, len)
     }
+}
+
+/// A file's modified time (ns) and size; (0, 0) when it can't be read.
+fn stamp(file: &Path) -> (u128, u64) {
+    let meta = std::fs::metadata(file).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    (mtime, meta.map_or(0, |m| m.len()))
 }
 
 /// A decoded picture: at most [`MAX_SIDE`] pixels a side, with its real size.
@@ -130,17 +143,18 @@ impl Loader {
         }
     }
 
-    /// The picture if it is ready; otherwise it is asked for (once) and the last version of the
-    /// same file comes back while it decodes, or `None`.
-    pub fn get(&mut self, workdir: &Path, src: &Src) -> Option<Loaded> {
+    /// The picture and the copy it is of: `src` once it is ready; until then `src` is asked for
+    /// (once) and the newest version of the same file comes back while it decodes, or `None`.
+    pub fn get(&mut self, workdir: &Path, src: &Src) -> Option<(Src, Loaded)> {
         if let Some(l) = self.cache.get(src) {
-            return Some(l.clone());
+            return Some((src.clone(), l.clone()));
         }
         if self.wanted.insert(src.clone()) {
             self.send(Job::Load(workdir.to_path_buf(), src.clone()));
         }
         let slot = src.slot()?;
-        self.cache.iter().find(|(k, l)| k.slot() == Some(slot) && l.is_ok()).map(|(_, l)| l.clone())
+        let last = self.order.iter().rev().find(|k| k.slot() == Some(slot) && self.cache.get(*k).is_some_and(|l| l.is_ok()))?;
+        Some((last.clone(), self.cache[last].clone()))
     }
 
     /// The window was resized: the pictures on screen may stand in for their new sizes a moment.
@@ -149,8 +163,8 @@ impl Loader {
     }
 
     /// The picture drawn for `key`'s cells, with its size in cells. Not drawn yet: it is asked
-    /// for (once), and right after a window resize the same copy drawn at another size that
-    /// fits comes back meanwhile, or `None`.
+    /// for (once), and meanwhile a size that fits comes back of another version of the same file
+    /// (the one on screen until now) or, right after a window resize, of the same copy; or `None`.
     pub fn drawn(&mut self, key: &DrawKey, pic: &Arc<Pic>, cell: (f32, f32), picker: &Picker) -> Option<((u16, u16), &Protocol)> {
         if let Some(i) = self.drawn.iter().position(|(k, _)| k == key) {
             return Some(((key.1, key.2), &self.drawn[i].1));
@@ -158,10 +172,17 @@ impl Loader {
         if !self.failed.contains(key) && self.drawing.insert(key.clone()) {
             self.send(Job::Draw { key: key.clone(), pic: pic.clone(), cell, picker: Box::new(picker.clone()) });
         }
-        if self.stand_in_until.is_none_or(|t| Instant::now() > t) {
-            return None;
-        }
-        self.drawn.iter().rev().find(|(k, _)| k.0 == key.0 && k.1 <= key.1 && k.2 <= key.2).map(|(k, p)| ((k.1, k.2), p))
+        let resizing = self.stand_in_until.is_some_and(|t| Instant::now() <= t);
+        let slot = key.0.slot();
+        self.drawn
+            .iter()
+            .rev()
+            .find(|(k, _)| {
+                let other_version = slot.is_some() && k.0 != key.0 && k.0.slot() == slot;
+                let fits = k.1 <= key.1 && k.2 <= key.2;
+                fits && (other_version || (resizing && k.0 == key.0))
+            })
+            .map(|(k, p)| ((k.1, k.2), p))
     }
 
     /// Takes what the thread finished; true when something arrived (draw again).
@@ -300,7 +321,7 @@ fn read(workdir: &Path, src: &Src) -> Result<Vec<u8>, String> {
             let entry = tree.lookup_entry_by_path(path).map_err(|x| e(&x))?.ok_or("not in that commit")?;
             object(&repo, entry.object_id())
         }
-        Src::Index(path, _) => {
+        Src::Index(path, ..) => {
             let repo = gix::open(workdir).map_err(|x| e(&x))?;
             let index = repo.index_or_empty().map_err(|x| e(&x))?;
             let id = index.entry_by_path(path.as_bytes().into()).ok_or("not staged")?.id;
@@ -558,16 +579,16 @@ mod tests {
         let pic = |side: u32| Ok(Arc::new(decode(&png(side, side, [1, 2, 3, 255])).unwrap()));
         // 2048² RGBA = 16 MB each: five do not fit in 64 MB
         for i in 0..5 {
-            l.keep(Src::Index(format!("{i}.png"), 0), pic(2048));
+            l.keep(Src::Index(format!("{i}.png"), 0, 0), pic(2048));
         }
         assert_eq!(l.cache.len(), 4);
-        assert!(!l.cache.contains_key(&Src::Index("0.png".into(), 0)), "the oldest went first");
-        assert!(l.cache.contains_key(&Src::Index("4.png".into(), 0)));
+        assert!(!l.cache.contains_key(&Src::Index("0.png".into(), 0, 0)), "the oldest went first");
+        assert!(l.cache.contains_key(&Src::Index("4.png".into(), 0, 0)));
         // one larger than the budget still stays (the one on screen)
         let mut l = Loader::default();
-        l.keep(Src::Index("a".into(), 0), pic(10));
-        l.cache.insert(Src::Index("b".into(), 0), pic(10));
-        l.order.push_back(Src::Index("b".into(), 0));
+        l.keep(Src::Index("a".into(), 0, 0), pic(10));
+        l.cache.insert(Src::Index("b".into(), 0, 0), pic(10));
+        l.order.push_back(Src::Index("b".into(), 0, 0));
         assert_eq!(l.cache.len(), 2);
     }
 
@@ -575,7 +596,7 @@ mod tests {
     fn a_stand_in_only_right_after_a_resize() {
         let mut l = Loader::default();
         let pic = Arc::new(decode(&png(64, 64, [1, 2, 3, 255])).unwrap());
-        let src = Src::Index("a.png".into(), 0);
+        let src = Src::Index("a.png".into(), 0, 0);
         let size = ratatui::layout::Size::new(10, 5);
         let proto = Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data: String::new(), size, is_tmux: false });
         l.drawn.push(((src.clone(), 10, 5), proto));
@@ -585,6 +606,51 @@ mod tests {
         // the window is being resized: the last size stays meanwhile
         l.resized();
         assert_eq!(l.drawn(&(src.clone(), 14, 7), &pic, (9.0, 19.0), &picker).map(|(s, _)| s), Some((10, 5)));
+    }
+
+    #[test]
+    fn an_edited_picture_shows_the_new_version_without_a_blank() {
+        use ratatui::widgets::Widget;
+        let dir = std::env::temp_dir().join(format!("vegit-imgdiff-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), png(64, 64, [255, 0, 0, 255])).unwrap();
+        let picker = Picker::halfblocks();
+        // one frame as draw_pictures does it: the colour in the middle of the panel, None = blank
+        let frame = |l: &mut Loader, src: &Src| -> Option<ratatui::style::Color> {
+            let (shown, Ok(pic)) = l.get(&dir, src)? else { return None };
+            let (_, p) = l.drawn(&(shown, 10, 5), &pic, (9.0, 19.0), &picker)?;
+            let rect = ratatui::layout::Rect::new(0, 0, 10, 5);
+            let mut buf = ratatui::buffer::Buffer::empty(rect);
+            ratatui_image::Image::new(p).render(rect, &mut buf);
+            Some(buf[(5u16, 2u16)].fg)
+        };
+        // every frame until the picture thread is done
+        let frames = |l: &mut Loader, src: &Src| {
+            let mut seen = vec![frame(l, src)];
+            for _ in 0..1000 {
+                l.drain();
+                seen.push(frame(l, src));
+                if !l.busy() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            seen
+        };
+        let red = Some(ratatui::style::Color::Rgb(255, 0, 0));
+        let blue = Some(ratatui::style::Color::Rgb(0, 0, 255));
+        let mut l = Loader::default();
+        let v1 = Src::work(&dir, "a.png");
+        assert_eq!(frames(&mut l, &v1).last(), Some(&red));
+        // saved again at the same size
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(dir.join("a.png"), png(64, 64, [0, 0, 255, 255])).unwrap();
+        let v2 = Src::work(&dir, "a.png");
+        assert_ne!(v1, v2);
+        let seen = frames(&mut l, &v2);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(seen.iter().all(|c| *c == red || *c == blue), "the panel went blank: {seen:?}");
+        assert_eq!(seen.last(), Some(&blue));
     }
 
     #[test]

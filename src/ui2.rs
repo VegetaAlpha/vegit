@@ -440,9 +440,10 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
     let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
     let wd = app.data.workdir.clone();
     let hidden = overlay_open(app);
-    let loaded: Vec<Option<imgdiff::Loaded>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
+    // (the copy the picture is of — the last version while a new one decodes —, the picture)
+    let loaded: Vec<Option<(imgdiff::Src, imgdiff::Loaded)>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
     // side by side, or one above the other when that shows them larger (wide pictures, tall panel)
-    let sizes: Vec<(u32, u32)> = loaded.iter().flatten().flatten().map(|p| (p.width, p.height)).collect();
+    let sizes: Vec<(u32, u32)> = loaded.iter().flatten().filter_map(|(_, l)| l.as_ref().ok()).map(|p| (p.width, p.height)).collect();
     let stack = both && imgdiff::stacked(&sizes, inner.width, inner.height, cell);
     // each slot: the picture's area and the row of its caption under it
     let slots: Vec<(Rect, u16)> = if !both {
@@ -460,7 +461,7 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
         let b = Rect { x: a.x + col_w + imgdiff::GAP, ..a };
         vec![(a, inner.bottom() - 1), (b, inner.bottom() - 1)]
     };
-    for (((label, color, src), loaded), (area, caption_y)) in sides.into_iter().zip(loaded).zip(slots) {
+    for (((label, color, _), loaded), (area, caption_y)) in sides.into_iter().zip(loaded).zip(slots) {
         let (x0, col_w) = (area.x, area.width);
         let centre = |f: &mut Frame, y: u16, segs: &[(&str, Style)]| {
             let w: usize = segs.iter().map(|(s, _)| s.width()).sum();
@@ -472,15 +473,15 @@ pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Opti
                 centre(f, area.y + area.height / 2, &[("loading…", st(FAINT))]);
                 String::new()
             }
-            Some(Err(e)) => {
+            Some((_, Err(e))) => {
                 centre(f, area.y + area.height / 2, &[(&format!("can't show it: {e}"), st(FAINT))]);
                 String::new()
             }
-            Some(Ok(pic)) => {
+            Some((shown, Ok(pic))) => {
                 let (c, r) = imgdiff::fit(pic.width, pic.height, area.width, area.height, cell);
-                // drawn on the picture thread; meanwhile the same picture at a size that fits
+                // drawn on the picture thread; meanwhile a version / size of it that fits
                 let picker = app.picker.clone();
-                if let Some(((dc, dr), proto)) = app.imgs.drawn(&(src.clone(), c, r), &pic, cell, &picker)
+                if let Some(((dc, dr), proto)) = app.imgs.drawn(&(shown, c, r), &pic, cell, &picker)
                     // a popup / the command bar on top: the picture would stay above it
                     && !hidden
                 {

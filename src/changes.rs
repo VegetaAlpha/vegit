@@ -450,13 +450,13 @@ impl App {
         let wd = &self.data.workdir;
         if side.staged() {
             let old = if e.x == 'A' { None } else { self.data.head_id.map(|h| Src::Rev(h, e.orig.clone().unwrap_or_else(|| e.path.clone()))) };
-            let new = (e.x != 'D').then(|| Src::Index(e.path.clone(), self.status_gen));
+            let new = (e.x != 'D').then(|| Src::index(&self.data.git_dir, &e.path));
             (old, new)
         } else if e.untracked {
             (None, Some(Src::work(wd, &e.path)))
         } else {
             // intent-to-add (`add -N`): the index holds an empty file, nothing to show
-            let old = (e.y != 'A').then(|| Src::Index(e.path.clone(), self.status_gen));
+            let old = (e.y != 'A').then(|| Src::index(&self.data.git_dir, &e.path));
             let new = (e.y != 'D').then(|| Src::work(wd, &e.path));
             (old, new)
         }
