@@ -742,7 +742,8 @@ impl App {
             }
             input = false;
             // a queued stage / a status read finishes in a moment: show it as soon as it is there
-            let wait = if self.local_busy() || self.status_rx.is_some() {
+            // a picture being decoded / drawn too: it shows ~80 ms sooner than with the 60 ms wait
+            let wait = if self.local_busy() || self.status_rx.is_some() || self.imgs.busy() {
                 16
             } else if !self.busy.is_empty() {
                 90
@@ -760,7 +761,10 @@ impl App {
                         Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                         Event::Mouse(m) => self.on_mouse(m),
                         Event::Paste(s) => self.paste(&s),
-                        Event::Resize(..) => self.graph_cache = None,
+                        Event::Resize(..) => {
+                            self.graph_cache = None;
+                            self.imgs.resized();
+                        }
                         _ => {}
                     }
                     if self.quit || self.open_editor.is_some() || !event::poll(Duration::ZERO)? {

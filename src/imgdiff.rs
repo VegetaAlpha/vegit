@@ -6,10 +6,11 @@
 //! and the next frame draws them. Terminals without pictures get them as coloured cells
 //! (ratatui-image's halfblocks), like everything else drawn as a picture.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use image::{DynamicImage, Rgba, RgbaImage, imageops};
 use ratatui_image::picker::Picker;
@@ -51,6 +52,15 @@ pub struct Pic {
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
+    /// A JPEG file: a photo, sent to the terminal as JPEG too (a fraction of a PNG's size).
+    pub jpeg: bool,
+}
+
+impl Pic {
+    /// Memory the decoded pixels take.
+    fn mem(&self) -> usize {
+        self.img.as_raw().len()
+    }
 }
 
 pub type Loaded = Result<Arc<Pic>, String>;
@@ -59,6 +69,12 @@ pub type Loaded = Result<Arc<Pic>, String>;
 const MAX_SIDE: u32 = 2048;
 /// Files larger than this are not read.
 const MAX_BYTES: usize = 100 << 20;
+/// Decoded pictures kept, in bytes of pixels (the oldest go first).
+const CACHE_BYTES: usize = 64 << 20;
+/// After the window is resized, the picture drawn at the last size stays on screen until the
+/// new size is ready; any other time a picture only shows once drawn at its own size (sending
+/// a stand-in first meant two pictures for one, ~1 MB each for a photo).
+const STAND_IN_AFTER_RESIZE: Duration = Duration::from_millis(800);
 
 /// A picture this build can decode, by its file name (`.png`, `.jpg`, `.gif`, `.webp`, …).
 pub fn is_image(path: &str) -> bool {
@@ -89,11 +105,15 @@ pub struct Loader {
     tx: Option<Sender<Job>>,
     rx: Option<Receiver<Done>>,
     cache: HashMap<Src, Loaded>,
+    /// The cache's keys, oldest first.
+    order: VecDeque<Src>,
     wanted: HashSet<Src>,
     /// The last pictures handed to the terminal, newest last.
     drawn: Vec<(DrawKey, Protocol)>,
     drawing: HashSet<DrawKey>,
     failed: HashSet<DrawKey>,
+    /// Until then a picture drawn at another size may stand in (see [`STAND_IN_AFTER_RESIZE`]).
+    stand_in_until: Option<Instant>,
 }
 
 impl Loader {
@@ -123,15 +143,23 @@ impl Loader {
         self.cache.iter().find(|(k, l)| k.slot() == Some(slot) && l.is_ok()).map(|(_, l)| l.clone())
     }
 
+    /// The window was resized: the pictures on screen may stand in for their new sizes a moment.
+    pub fn resized(&mut self) {
+        self.stand_in_until = Some(Instant::now() + STAND_IN_AFTER_RESIZE);
+    }
+
     /// The picture drawn for `key`'s cells, with its size in cells. Not drawn yet: it is asked
-    /// for (once), and the same copy drawn at another size that fits comes back meanwhile (the
-    /// window was resized / zoomed), or `None`.
+    /// for (once), and right after a window resize the same copy drawn at another size that
+    /// fits comes back meanwhile, or `None`.
     pub fn drawn(&mut self, key: &DrawKey, pic: &Arc<Pic>, cell: (f32, f32), picker: &Picker) -> Option<((u16, u16), &Protocol)> {
         if let Some(i) = self.drawn.iter().position(|(k, _)| k == key) {
             return Some(((key.1, key.2), &self.drawn[i].1));
         }
         if !self.failed.contains(key) && self.drawing.insert(key.clone()) {
             self.send(Job::Draw { key: key.clone(), pic: pic.clone(), cell, picker: Box::new(picker.clone()) });
+        }
+        if self.stand_in_until.is_none_or(|t| Instant::now() > t) {
+            return None;
         }
         self.drawn.iter().rev().find(|(k, _)| k.0 == key.0 && k.1 <= key.1 && k.2 <= key.2).map(|(k, p)| ((k.1, k.2), p))
     }
@@ -145,10 +173,7 @@ impl Loader {
             match d {
                 Done::Loaded(src, l) => {
                     self.wanted.remove(&src);
-                    if self.cache.len() >= 24 {
-                        self.cache.clear();
-                    }
-                    self.cache.insert(src, l);
+                    self.keep(src, l);
                 }
                 Done::Drawn(key, p) => {
                     self.drawing.remove(&key);
@@ -170,6 +195,20 @@ impl Loader {
             }
         }
         any
+    }
+
+    /// Caches a decoded picture; the oldest go while the pixels kept pass [`CACHE_BYTES`]
+    /// (the newest always stays).
+    fn keep(&mut self, src: Src, l: Loaded) {
+        let mem = |l: &Loaded| l.as_ref().map_or(0, |p| p.mem());
+        if self.cache.insert(src.clone(), l).is_none() {
+            self.order.push_back(src);
+        }
+        let mut total: usize = self.cache.values().map(mem).sum();
+        while total > CACHE_BYTES && self.order.len() > 1 {
+            let Some(old) = self.order.pop_front() else { break };
+            total -= self.cache.remove(&old).as_ref().map_or(0, mem);
+        }
     }
 
     /// Pictures asked for and not decoded / drawn yet.
@@ -211,13 +250,18 @@ fn work(req: Receiver<Job>, done: Sender<Done>) {
 }
 
 /// The picture fitted to `cols × rows` cells, in the terminal's protocol: the iTerm2 protocol
-/// takes a 2× picture sized in cells (sharp on Retina, like the graph), others ratatui-image's.
+/// takes a 2× picture sized in cells (sharp on Retina, like the graph) — a photo as JPEG —,
+/// others ratatui-image's.
 fn encode(pic: &Pic, cols: u16, rows: u16, cell: (f32, f32), picker: &Picker) -> Option<Protocol> {
     let scale = crate::termimg::graph_scale(picker.protocol_type(), picker.tmux_detected());
-    let img = picture(pic, cols, rows, (cell.0 * scale, cell.1 * scale));
     let size = ratatui::layout::Size::new(cols, rows);
+    let iterm2 = |data| Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data, size, is_tmux: false });
+    if scale > 1.0 && pic.jpeg {
+        return crate::termimg::iterm2_jpeg_in_cells(&photo(pic, cols, rows, (cell.0 * scale, cell.1 * scale)), size).map(iterm2);
+    }
+    let img = picture(pic, cols, rows, (cell.0 * scale, cell.1 * scale));
     if scale > 1.0 {
-        crate::termimg::iterm2_in_cells(&img, size).map(|data| Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data, size, is_tmux: false }))
+        crate::termimg::iterm2_in_cells(&img, size).map(iterm2)
     } else {
         picker.new_protocol(img, size, ratatui_image::Resize::Fit(None)).ok()
     }
@@ -237,23 +281,42 @@ fn load(workdir: &Path, src: &Src) -> Result<Pic, String> {
     decode(&data)
 }
 
+/// The copy's bytes. Its size is checked first (the file's length, the object's header): a
+/// huge file is refused without being read.
 fn read(workdir: &Path, src: &Src) -> Result<Vec<u8>, String> {
     let e = |e: &dyn std::fmt::Display| e.to_string();
+    let too_large = |n: u64| (n > MAX_BYTES as u64).then(|| format!("{} — too large to show", size_text(n)));
     match src {
-        Src::Work(path, ..) => std::fs::read(workdir.join(path)).map_err(|x| e(&x)),
+        Src::Work(path, ..) => {
+            let file = workdir.join(path);
+            if let Some(m) = std::fs::metadata(&file).ok().and_then(|m| too_large(m.len())) {
+                return Err(m);
+            }
+            std::fs::read(file).map_err(|x| e(&x))
+        }
         Src::Rev(rev, path) => {
             let repo = gix::open(workdir).map_err(|x| e(&x))?;
             let tree = repo.find_commit(*rev).map_err(|x| e(&x))?.tree().map_err(|x| e(&x))?;
             let entry = tree.lookup_entry_by_path(path).map_err(|x| e(&x))?.ok_or("not in that commit")?;
-            Ok(entry.object().map_err(|x| e(&x))?.detach().data)
+            object(&repo, entry.object_id())
         }
         Src::Index(path, _) => {
             let repo = gix::open(workdir).map_err(|x| e(&x))?;
             let index = repo.index_or_empty().map_err(|x| e(&x))?;
             let id = index.entry_by_path(path.as_bytes().into()).ok_or("not staged")?.id;
-            Ok(repo.find_object(id).map_err(|x| e(&x))?.detach().data)
+            object(&repo, id)
         }
     }
+}
+
+/// An object's bytes, refused from its header when larger than [`MAX_BYTES`].
+fn object(repo: &gix::Repository, id: gix::ObjectId) -> Result<Vec<u8>, String> {
+    if let Ok(h) = repo.find_header(id)
+        && h.size() > MAX_BYTES as u64
+    {
+        return Err(format!("{} — too large to show", size_text(h.size())));
+    }
+    Ok(repo.find_object(id).map_err(|x| x.to_string())?.detach().data)
 }
 
 /// Bytes → picture (the format from the bytes themselves, not the file name).
@@ -262,10 +325,11 @@ pub fn decode(data: &[u8]) -> Result<Pic, String> {
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(512 << 20);
     r.limits(limits);
+    let jpeg = r.format() == Some(image::ImageFormat::Jpeg);
     let img = r.decode().map_err(|e| e.to_string())?;
     let (width, height) = (img.width(), img.height());
     let img = if width.max(height) > MAX_SIDE { img.thumbnail(MAX_SIDE, MAX_SIDE) } else { img };
-    Ok(Pic { img: img.to_rgba8(), width, height, bytes: data.len() as u64 })
+    Ok(Pic { img: img.to_rgba8(), width, height, bytes: data.len() as u64, jpeg })
 }
 
 /// "2.0 KB", "1.4 MB", "512 B".
@@ -351,6 +415,22 @@ pub fn canvas(pic: &Pic, cols: u16, rows: u16, cell: (f32, f32)) -> RgbaImage {
         out.put_pixel(ox + x, oy + y, p);
     }
     out
+}
+
+/// A photo (no see-through parts) for `cols × rows` cells, without the margins `canvas` adds:
+/// the terminal fits it into the cells keeping its shape, so it never needs to be larger than
+/// its own pixels (a big one is shrunk to what the cells show).
+pub fn photo(pic: &Pic, cols: u16, rows: u16, cell: (f32, f32)) -> image::RgbImage {
+    let (w, h) = (pic.img.width().max(1), pic.img.height().max(1));
+    let (cw, ch) = (cols as f32 * cell.0, rows as f32 * cell.1);
+    let s = (cw / w as f32).min(ch / h as f32);
+    let rgba = if s >= 1.0 {
+        pic.img.clone()
+    } else {
+        let (iw, ih) = (((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1));
+        imageops::resize(&pic.img, iw, ih, imageops::FilterType::Triangle)
+    };
+    DynamicImage::ImageRgba8(rgba).into_rgb8()
 }
 
 /// `canvas` as the picture handed to the terminal.
@@ -442,6 +522,69 @@ mod tests {
         let seq = crate::termimg::iterm2_in_cells(&img, ratatui::layout::Size::new(c, r)).unwrap();
         let encode_t = t.elapsed();
         println!("decode {decode_t:?} (worker) | canvas {canvas_t:?} | png+base64 for iTerm2 {encode_t:?} → {} KB sent once | {c}×{r} cells, {}×{} px", seq.len() / 1024, img.width(), img.height());
+    }
+
+    #[test]
+    fn photos_are_jpeg_without_margins() {
+        let mut jpg = Vec::new();
+        DynamicImage::ImageRgba8(RgbaImage::from_pixel(400, 200, Rgba([10, 120, 200, 255]))).write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
+        let pic = decode(&jpg).unwrap();
+        assert!(pic.jpeg, "a JPEG file is a photo");
+        assert!(!decode(&png(4, 4, [0, 0, 0, 255])).unwrap().jpeg);
+        // shrunk to what the cells show, keeping its shape, no margins
+        let small = photo(&pic, 10, 10, (9.0, 19.0)); // 90×190 px of cells
+        assert_eq!((small.width(), small.height()), (90, 45));
+        // never enlarged: the terminal fits it into the cells
+        let big = photo(&pic, 100, 40, (18.0, 38.0));
+        assert_eq!((big.width(), big.height()), (400, 200));
+        let seq = crate::termimg::iterm2_jpeg_in_cells(&big, ratatui::layout::Size::new(100, 40)).unwrap();
+        assert!(seq.contains("preserveAspectRatio=1"), "iTerm2 keeps its shape");
+    }
+
+    #[test]
+    fn a_huge_file_is_refused_without_reading_it() {
+        let dir = std::env::temp_dir().join(format!("vegit-imgdiff-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a sparse file: 200 MB long, nothing on disk
+        std::fs::File::create(dir.join("huge.png")).unwrap().set_len(200 << 20).unwrap();
+        let e = read(&dir, &Src::work(&dir, "huge.png")).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cache_keeps_the_newest_pictures_within_its_budget() {
+        let mut l = Loader::default();
+        let pic = |side: u32| Ok(Arc::new(decode(&png(side, side, [1, 2, 3, 255])).unwrap()));
+        // 2048² RGBA = 16 MB each: five do not fit in 64 MB
+        for i in 0..5 {
+            l.keep(Src::Index(format!("{i}.png"), 0), pic(2048));
+        }
+        assert_eq!(l.cache.len(), 4);
+        assert!(!l.cache.contains_key(&Src::Index("0.png".into(), 0)), "the oldest went first");
+        assert!(l.cache.contains_key(&Src::Index("4.png".into(), 0)));
+        // one larger than the budget still stays (the one on screen)
+        let mut l = Loader::default();
+        l.keep(Src::Index("a".into(), 0), pic(10));
+        l.cache.insert(Src::Index("b".into(), 0), pic(10));
+        l.order.push_back(Src::Index("b".into(), 0));
+        assert_eq!(l.cache.len(), 2);
+    }
+
+    #[test]
+    fn a_stand_in_only_right_after_a_resize() {
+        let mut l = Loader::default();
+        let pic = Arc::new(decode(&png(64, 64, [1, 2, 3, 255])).unwrap());
+        let src = Src::Index("a.png".into(), 0);
+        let size = ratatui::layout::Size::new(10, 5);
+        let proto = Protocol::ITerm2(ratatui_image::protocol::iterm2::Iterm2 { data: String::new(), size, is_tmux: false });
+        l.drawn.push(((src.clone(), 10, 5), proto));
+        let picker = Picker::halfblocks();
+        // another layout (another commit, the panel split differently): wait for the real size
+        assert!(l.drawn(&(src.clone(), 12, 6), &pic, (9.0, 19.0), &picker).is_none());
+        // the window is being resized: the last size stays meanwhile
+        l.resized();
+        assert_eq!(l.drawn(&(src.clone(), 14, 7), &pic, (9.0, 19.0), &picker).map(|(s, _)| s), Some((10, 5)));
     }
 
     #[test]
