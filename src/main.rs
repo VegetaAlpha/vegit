@@ -13,6 +13,7 @@ mod git;
 mod gitcli;
 mod graph;
 mod highlight;
+mod imgdiff;
 mod menus;
 mod ops;
 mod palette;

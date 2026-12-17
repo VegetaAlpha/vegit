@@ -354,6 +354,13 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
                     return;
                 }
             };
+            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
+            // a changed picture: Before | After instead of "binary file" (Space stages it whole)
+            if fd.binary && crate::imgdiff::is_image(&e.path) {
+                let inner = panel(f, app, area, Focus::CDiff, &title, "picture");
+                let (old, new) = app.change_pictures(side, &e);
+                return draw_pictures(f, app, inner, old, new);
+            }
             let picks = App::picks(fd);
             app.dcur = app.dcur.min(picks.len().saturating_sub(1));
             // row index of every pick: each hunk is a separator + its lines
@@ -377,7 +384,6 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             let footer = if app.vstart.is_some() { format!("{} lines selected", b - a + 1) } else if fd.binary { "binary".into() } else { String::new() };
             let mut rows: Vec<DRow> = Vec::new();
             file_rows(fd, false, &mut app.hl, &mut rows);
-            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
             let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
             let ih = inner.height as usize;
             // long lines wrap: scrolling and the cursor work in screen rows
@@ -411,6 +417,84 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             if matches!(fd.hunks.first().and_then(|h| h.lines.first()).map(|l| l.kind), Some(LineKind::Context)) || fd.hunks.is_empty() {
                 // nothing extra
             }
+        }
+    }
+}
+
+/// A changed picture in a diff panel: Before | After side by side (one copy when the file is
+/// added / deleted), each fitted to its half, its size and weight under it.
+pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Option<crate::imgdiff::Src>, new: Option<crate::imgdiff::Src>) {
+    use crate::imgdiff;
+    if inner.width < 16 || inner.height < 4 {
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("picture — make the panel bigger to see it", st(FAINT))]);
+        return;
+    }
+    let both = old.is_some() && new.is_some();
+    let sides: Vec<(&str, Color, imgdiff::Src)> = match (old, new) {
+        (Some(o), Some(n)) => vec![("Before", RED, o), ("After", ADD_FG, n)],
+        (Some(o), None) => vec![("Deleted", RED, o)],
+        (None, Some(n)) => vec![("Added", ADD_FG, n)],
+        (None, None) => return,
+    };
+    let font = app.picker.font_size();
+    let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
+    let wd = app.data.workdir.clone();
+    let hidden = overlay_open(app);
+    // (the copy the picture is of — the last version while a new one decodes —, the picture)
+    let loaded: Vec<Option<(imgdiff::Src, imgdiff::Loaded)>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
+    // side by side, or one above the other when that shows them larger (wide pictures, tall panel)
+    let sizes: Vec<(u32, u32)> = loaded.iter().flatten().filter_map(|(_, l)| l.as_ref().ok()).map(|p| (p.width, p.height)).collect();
+    let stack = both && imgdiff::stacked(&sizes, inner.width, inner.height, cell);
+    // each slot: the picture's area and the row of its caption under it
+    let slots: Vec<(Rect, u16)> = if !both {
+        vec![(Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height.saturating_sub(2) }, inner.bottom() - 1)]
+    } else if stack {
+        // picture, its caption, a blank row; then the other picture and its caption — both
+        // halves the same height, so two pictures of one size show at one size
+        let each = inner.height.saturating_sub(3) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: each };
+        let b = Rect { y: a.bottom() + 2, ..a };
+        vec![(a, a.bottom()), (b, b.bottom())]
+    } else {
+        let col_w = inner.width.saturating_sub(2 + imgdiff::GAP) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: col_w, height: inner.height.saturating_sub(2) };
+        let b = Rect { x: a.x + col_w + imgdiff::GAP, ..a };
+        vec![(a, inner.bottom() - 1), (b, inner.bottom() - 1)]
+    };
+    for (((label, color, _), loaded), (area, caption_y)) in sides.into_iter().zip(loaded).zip(slots) {
+        let (x0, col_w) = (area.x, area.width);
+        let centre = |f: &mut Frame, y: u16, segs: &[(&str, Style)]| {
+            let w: usize = segs.iter().map(|(s, _)| s.width()).sum();
+            let x = x0 + col_w.saturating_sub(w as u16) / 2;
+            put(f, x, y, col_w.saturating_sub(x - x0), segs);
+        };
+        let info = match loaded {
+            None => {
+                centre(f, area.y + area.height / 2, &[("loading…", st(FAINT))]);
+                String::new()
+            }
+            Some((_, Err(e))) => {
+                centre(f, area.y + area.height / 2, &[(&format!("can't show it: {e}"), st(FAINT))]);
+                String::new()
+            }
+            Some((shown, Ok(pic))) => {
+                let (c, r) = imgdiff::fit(pic.width, pic.height, area.width, area.height, cell);
+                // drawn on the picture thread; meanwhile a version / size of it that fits
+                let picker = app.picker.clone();
+                if let Some(((dc, dr), proto)) = app.imgs.drawn(&(shown, c, r), &pic, cell, &picker)
+                    // a popup / the command bar on top: the picture would stay above it
+                    && !hidden
+                {
+                    let rect = Rect { x: area.x + (area.width - dc) / 2, y: area.y + (area.height - dr) / 2, width: dc, height: dr };
+                    f.render_widget(ratatui_image::Image::new(proto), rect);
+                }
+                format!("{}×{} · {}", pic.width, pic.height, imgdiff::size_text(pic.bytes))
+            }
+        };
+        if info.is_empty() {
+            centre(f, caption_y, &[(label, bold(color))]);
+        } else {
+            centre(f, caption_y, &[(label, bold(color)), ("  ", st(DIM)), (&info, st(DIM))]);
         }
     }
 }

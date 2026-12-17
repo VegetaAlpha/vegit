@@ -265,6 +265,10 @@ pub struct App {
     pub graph_rect: Option<ratatui::layout::Rect>,
     /// No image protocol (Terminal.app, plain xterm…): draw the graph with characters.
     pub text_graph: bool,
+    /// Pictures shown in a diff (`imgdiff`): decoded on a thread, then drawn.
+    pub imgs: crate::imgdiff::Loader,
+    /// Bumped when a picture arrives (the frame changes).
+    pub img_ver: u64,
     pub hl: Highlighter,
 
     pub zoom: u8,
@@ -458,6 +462,8 @@ impl App {
             graph_cache: None,
             graph_rect: None,
             text_graph,
+            imgs: Default::default(),
+            img_ver: 0,
             hl: Highlighter::default(),
             zoom: 0,
             rev_off: 0,
@@ -722,6 +728,7 @@ impl App {
                 self.loader.is_some(),
                 self.ab_done,
                 self.diff_ver,
+                self.img_ver,
             );
             if input || self.pending || last_sig != Some(sig) {
                 terminal.draw(|f| ui::draw(f, self))?;
@@ -735,11 +742,12 @@ impl App {
             }
             input = false;
             // a queued stage / a status read finishes in a moment: show it as soon as it is there
-            let wait = if self.local_busy() || self.status_rx.is_some() {
+            // a picture being decoded / drawn too: it shows ~80 ms sooner than with the 60 ms wait
+            let wait = if self.local_busy() || self.status_rx.is_some() || self.imgs.busy() {
                 16
             } else if !self.busy.is_empty() {
                 90
-            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || self.status_rx.is_some() || !self.diff_wanted.is_empty() {
+            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || self.status_rx.is_some() || !self.diff_wanted.is_empty() || self.imgs.busy() {
                 60
             } else {
                 250
@@ -753,7 +761,10 @@ impl App {
                         Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                         Event::Mouse(m) => self.on_mouse(m),
                         Event::Paste(s) => self.paste(&s),
-                        Event::Resize(..) => self.graph_cache = None,
+                        Event::Resize(..) => {
+                            self.graph_cache = None;
+                            self.imgs.resized();
+                        }
                         _ => {}
                     }
                     if self.quit || self.open_editor.is_some() || !event::poll(Duration::ZERO)? {
@@ -782,6 +793,9 @@ impl App {
         self.drain_fs_events();
         self.drain_status();
         self.drain_diffs();
+        if self.imgs.drain() {
+            self.img_ver += 1;
+        }
         let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
         for d in done {
             self.job_done(d);
@@ -1408,6 +1422,24 @@ impl App {
             Some(a) if a != self.sel && self.stash_commit.is_none() => Some(DiffKey::Range(self.data.commits.get(a)?.id, c.id, self.ignore_ws)),
             _ => Some(DiffKey::Commit(c.id, self.ignore_ws)),
         }
+    }
+
+    /// The two copies of a changed picture in the shown commit (or between the two compared
+    /// commits); `None` on the side that has none (added / deleted).
+    pub fn commit_pictures(&self, fd: &FileDiff) -> Option<(Option<crate::imgdiff::Src>, Option<crate::imgdiff::Src>)> {
+        use crate::imgdiff::Src;
+        let (old_rev, new_rev) = match self.detail_key()? {
+            DiffKey::Commit(id, _) => (self.detail_commit()?.parents.first().copied(), id),
+            DiffKey::Range(a, b, _) => (Some(a), b),
+        };
+        let old = if fd.status == 'A' { None } else { old_rev.map(|r| Src::Rev(r, fd.old_path.clone().unwrap_or_else(|| fd.path.clone()))) };
+        // a stash's untracked files live in its third parent
+        let new_rev = match self.stash_untracked {
+            Some(u) if fd.status == 'A' && self.stash_commit.is_some() && !crate::imgdiff::in_commit(&self.data.workdir, new_rev, &fd.path) => u,
+            _ => new_rev,
+        };
+        let new = (fd.status != 'D').then(|| Src::Rev(new_rev, fd.path.clone()));
+        Some((old, new))
     }
 
     /// The current diff, computed once the selection has settled (then cached).
@@ -3026,7 +3058,7 @@ impl App {
     pub fn wait_reads(&mut self, max: Duration) -> bool {
         let end = Instant::now() + max;
         let mut waited = false;
-        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some() || self.status_rx.is_some()) && Instant::now() < end {
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some() || self.status_rx.is_some() || self.imgs.busy()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
             self.drain_background();
             waited = true;

@@ -61,19 +61,32 @@ pub fn graph_scale(protocol: ProtocolType, tmux: bool) -> f32 {
 /// 2× picture is shown at full screen resolution. Same framing as ratatui-image's own encoder:
 /// clear the area, then the image, without moving the cursor.
 pub fn iterm2_in_cells(img: &DynamicImage, size: Size) -> Option<String> {
-    use std::fmt::Write as _;
     let mut png = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(iterm2_file(&png, size, false))
+}
+
+/// A photo as JPEG (quality 90: a fraction of the PNG's size), fitted into `size` cells by
+/// iTerm2 itself, keeping its shape (`preserveAspectRatio=1`, centred in the cells).
+pub fn iterm2_jpeg_in_cells(img: &image::RgbImage, size: Size) -> Option<String> {
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 90).encode_image(img).ok()?;
+    Some(iterm2_file(&jpg, size, true))
+}
+
+/// The iTerm2 sequence for an encoded picture file (PNG / JPEG) shown in `size` cells.
+fn iterm2_file(file: &[u8], size: Size, keep_shape: bool) -> String {
+    use std::fmt::Write as _;
     let (w, h) = (size.width, size.height);
     let mut seq = String::new();
     for _ in 0..h {
         let _ = write!(seq, "\x1b[{w}X\x1b[1B");
     }
     let _ = write!(seq, "\x1b[{h}A");
-    let _ = write!(seq, "\x1b]1337;File=inline=1;size={};width={w};height={h};preserveAspectRatio=0;doNotMoveCursor=1:", png.len());
-    seq.push_str(&crate::sys::base64(&png));
+    let _ = write!(seq, "\x1b]1337;File=inline=1;size={};width={w};height={h};preserveAspectRatio={};doNotMoveCursor=1:", file.len(), u8::from(keep_shape));
+    seq.push_str(&crate::sys::base64(file));
     seq.push('\x07');
-    Some(seq)
+    seq
 }
 
 
