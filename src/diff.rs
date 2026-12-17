@@ -111,16 +111,15 @@ pub fn work_diffs(workdir: &Path, paths: &[String], staged: bool) -> Result<Vec<
 pub fn untracked_diff(workdir: &Path, path: &str) -> FileDiff {
     let mut fd = FileDiff { path: path.into(), old_path: None, status: 'A', binary: false, mode: None, hunks: vec![], adds: 0, dels: 0 };
     let full = workdir.join(path);
-    let Ok(bytes) = std::fs::read(&full) else {
-        if full.is_dir() {
-            fd.binary = true; // nested repository / submodule folder
-        }
-        return fd;
-    };
-    if bytes.iter().take(8000).any(|b| *b == 0) {
-        fd.binary = true;
+    if full.is_dir() {
+        fd.binary = true; // nested repository / submodule folder
         return fd;
     }
+    let Ok(bytes) = read_text(&full) else { return fd };
+    let Some(bytes) = bytes else {
+        fd.binary = true;
+        return fd;
+    };
     let text = String::from_utf8_lossy(&bytes);
     let ends_nl = text.ends_with('\n');
     let mut lines: Vec<Line> = Vec::new();
@@ -137,6 +136,21 @@ pub fn untracked_diff(workdir: &Path, path: &str) -> FileDiff {
         fd.hunks.push(Hunk { old_start: 0, new_start: 1, lines });
     }
     fd
+}
+
+/// A file's bytes, or `None` when it is binary: a NUL byte in the first 8000 bytes, as git
+/// decides. Only those 8000 bytes of a binary file are read (a 150 MB video in the Changes
+/// list used to be read whole just to be called binary).
+fn read_text(file: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(file)?;
+    let mut bytes = Vec::with_capacity(8000);
+    (&mut f).take(8000).read_to_end(&mut bytes)?;
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    f.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
 }
 
 fn run(workdir: &Path, args: &[String]) -> Result<Vec<FileDiff>> {
@@ -291,6 +305,33 @@ pub fn parse(text: &str) -> Vec<FileDiff> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn untracked_files_binary_from_their_start() {
+        let dir = std::env::temp_dir().join(format!("vegit-untracked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        // binary: a NUL early on, then lots of text (only the start is looked at)
+        let mut bin = vec![b'x'; 100];
+        bin.push(0);
+        bin.extend(std::iter::repeat_n(b'a', 50_000));
+        std::fs::write(dir.join("v.bin"), &bin).unwrap();
+        // text: a NUL only after the first 8000 bytes stays text, like git
+        let mut late = "line\n".repeat(2000).into_bytes();
+        late.push(0);
+        std::fs::write(dir.join("late.txt"), &late).unwrap();
+        std::fs::write(dir.join("t.txt"), "one\ntwo\nthree").unwrap();
+        std::fs::write(dir.join("empty.txt"), "").unwrap();
+        let d = |p: &str| super::untracked_diff(&dir, p);
+        let (b, l, t, e, f, gone) = (d("v.bin"), d("late.txt"), d("t.txt"), d("empty.txt"), d("folder"), d("missing"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(b.binary && b.hunks.is_empty());
+        assert!(!l.binary && l.adds == 2001, "{}", l.adds);
+        assert!(!t.binary && t.adds == 3 && t.hunks[0].lines[2].no_eol);
+        assert!(!e.binary && e.adds == 0 && e.hunks.is_empty());
+        assert!(f.binary, "a folder (nested repository)");
+        assert!(!gone.binary && gone.hunks.is_empty());
+    }
+
     use super::*;
 
     const SAMPLE: &str = "diff --git a/src/a.rs b/src/a.rs\n\
