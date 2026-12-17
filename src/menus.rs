@@ -948,9 +948,7 @@ impl App {
             }
             // ways to sign in (HTTPS): pick one
             Popup::Ask(mut a) if !a.choices.is_empty() => match k.code {
-                KeyCode::Esc => {
-                    let _ = a.reply.send(None);
-                }
+                KeyCode::Esc => self.cancel_ask(a),
                 KeyCode::Enter => {
                     let i = a.sel;
                     self.sign_in(a, i);
@@ -967,9 +965,7 @@ impl App {
                 _ => self.popups.push(Popup::Ask(a)),
             },
             Popup::Ask(mut a) => match k.code {
-                KeyCode::Esc => {
-                    let _ = a.reply.send(None);
-                }
+                KeyCode::Esc => self.cancel_ask(a),
                 KeyCode::Enter => {
                     let _ = a.reply.send(Some(a.input.value()));
                 }

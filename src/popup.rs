@@ -575,9 +575,11 @@ pub enum SignIn {
     /// Point the remote at its SSH address (the SSH key signs in), then run the command again.
     /// No remote: the repo being cloned — clone from its SSH address instead.
     Ssh { remote: Option<String>, url: String },
-    /// Paste a token (or a password, where the host takes one): the user name box is filled in.
-    /// `page`: open the page that makes a token first.
-    Token { page: Option<String>, user: String, what: &'static str },
+    /// Paste a token. `user`: sent by vegit as the user name (the server reads only the token),
+    /// or `None`: typed first. `page`: open the page that makes a token first.
+    Token { page: Option<String>, user: Option<String> },
+    /// The account's user name and password (a self-hosted server may take them).
+    Password,
 }
 
 impl SignIn {
@@ -586,8 +588,10 @@ impl SignIn {
             SignIn::Gh { login, .. } => format!("Use your GitHub CLI sign-in ({login}) — nothing to type"),
             SignIn::Ssh { remote: Some(remote), .. } => format!("Switch '{remote}' to SSH — your SSH key signs in"),
             SignIn::Ssh { remote: None, .. } => "Clone with the SSH address instead — your SSH key signs in".into(),
-            SignIn::Token { page: None, what, .. } => format!("Paste a {what} — user name filled in"),
+            SignIn::Token { page: None, user: Some(_) } => "Paste a token".into(),
+            SignIn::Token { page: None, user: None } => "Type your user name, then paste a token".into(),
             SignIn::Token { page: Some(_), .. } => "Make a new token in the browser, then paste it".into(),
+            SignIn::Password => "Type your user name and password".into(),
         }
     }
 }
@@ -631,6 +635,13 @@ mod tests {
         assert_eq!(t.cursor_line_col(), (0, 2));
         t.key(&k(KeyCode::Enter));
         assert_eq!(t.value(), "ab\n\ncdef");
+    }
+
+    #[test]
+    fn sign_in_asks_a_user_name_only_when_the_server_reads_it() {
+        assert_eq!(SignIn::Token { page: None, user: Some("token".into()) }.label(), "Paste a token");
+        assert_eq!(SignIn::Token { page: None, user: None }.label(), "Type your user name, then paste a token");
+        assert_eq!(SignIn::Password.label(), "Type your user name and password");
     }
 
     #[test]
