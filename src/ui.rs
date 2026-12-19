@@ -1822,7 +1822,7 @@ pub(crate) fn text_parts(t: &str, w: usize) -> usize {
 }
 
 /// The two columns of the split view: (left x offset, left width), (right x offset, right width).
-fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
+pub(crate) fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
     let half = w.saturating_sub(1) / 2;
     ((0, half), (half + 1, w.saturating_sub(half + 1)))
 }
