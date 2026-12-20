@@ -56,8 +56,11 @@ branches and remotes, with the mouse. macOS, Windows and Linux.
 - Fetch / pull / push run in the background; vegit only asks when git needs something
   (an SSH passphrase, a password).
 - Over **HTTPS** it offers how to sign in: your GitHub CLI login, the repo's SSH
-  address, or a token (the user name is filled in). vegit never stores a password —
-  git's own credential helper does.
+  address, or a token — just the token on GitHub, GitLab and Gitea, which don't read the
+  user name with one; a self-hosted server can also take your user name and password.
+  vegit never stores a password — git's own credential helper does (Git Credential
+  Manager opens no window of its own: vegit asks). Esc once cancels the sign-in for the
+  whole fetch / pull / push, even when it reaches several remotes.
 
 ### Open and clone
 
@@ -111,7 +114,7 @@ curl -fsSL https://raw.githubusercontent.com/VegetaAlpha/vegit/main/install.sh |
 It downloads the newest release for your system (macOS Apple Silicon / Intel, Linux x86_64),
 checks its checksum, puts `vegit` in `~/.local/bin` and adds that folder to your `PATH`
 (`~/.zshrc`, `~/.bashrc` / `~/.bash_profile` or fish). Open a new terminal and type `vegit`.
-`VEGIT_VERSION=v0.1.3` picks a version, `VEGIT_INSTALL_DIR=…` another folder.
+`VEGIT_VERSION=v0.1.4` picks a version, `VEGIT_INSTALL_DIR=…` another folder.
 
 **Windows — PowerShell** (no admin needed; run it again to update)
 

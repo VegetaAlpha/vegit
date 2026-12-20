@@ -265,6 +265,10 @@ pub struct App {
     pub graph_rect: Option<ratatui::layout::Rect>,
     /// No image protocol (Terminal.app, plain xterm…): draw the graph with characters.
     pub text_graph: bool,
+    /// Pictures shown in a diff (`imgdiff`): decoded on a thread, then drawn.
+    pub imgs: crate::imgdiff::Loader,
+    /// Bumped when a picture arrives (the frame changes).
+    pub img_ver: u64,
     pub hl: Highlighter,
 
     pub zoom: u8,
@@ -326,9 +330,15 @@ pub struct App {
     pub gh_secret: Option<(String, String)>,
     /// A remote was switched to SSH to sign in: the job that failed meanwhile runs again.
     pub auth_retry: bool,
+    /// Esc on a sign-in to this host: its next questions are cancelled until no fetch / pull /
+    /// push runs (see `cancel_ask`).
+    pub auth_cancelled: Option<String>,
+    /// vegit sent the user name for this host: git's password question takes the token
+    /// (true: the token page was opened in the browser).
+    pub token_next: Option<(String, bool)>,
     /// Arguments of each running background job (to run it again).
     pub job_args: HashMap<u64, Vec<String>>,
-    /// When the current busy job started (a long wait may be a browser sign-in).
+    /// When the current busy job started (the spinner turns from it).
     pub busy_since: Option<Instant>,
     /// The sidebar folds as last saved for this repo (written again only when they change).
     pub saved_folds: Option<HashSet<String>>,
@@ -458,6 +468,8 @@ impl App {
             graph_cache: None,
             graph_rect: None,
             text_graph,
+            imgs: Default::default(),
+            img_ver: 0,
             hl: Highlighter::default(),
             zoom: 0,
             rev_off: 0,
@@ -505,6 +517,8 @@ impl App {
             splitting: None,
             gh_secret: None,
             auth_retry: false,
+            auth_cancelled: None,
+            token_next: None,
             job_args: HashMap::new(),
             busy_since: None,
             saved_folds: None,
@@ -722,6 +736,7 @@ impl App {
                 self.loader.is_some(),
                 self.ab_done,
                 self.diff_ver,
+                self.img_ver,
             );
             if input || self.pending || last_sig != Some(sig) {
                 terminal.draw(|f| ui::draw(f, self))?;
@@ -735,11 +750,12 @@ impl App {
             }
             input = false;
             // a queued stage / a status read finishes in a moment: show it as soon as it is there
-            let wait = if self.local_busy() || self.status_rx.is_some() {
+            // a picture being decoded / drawn too: it shows ~80 ms sooner than with the 60 ms wait
+            let wait = if self.local_busy() || self.status_rx.is_some() || self.imgs.busy() {
                 16
             } else if !self.busy.is_empty() {
                 90
-            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || self.status_rx.is_some() || !self.diff_wanted.is_empty() {
+            } else if self.loader.is_some() || self.pending || self.fs_dirty.is_some() || self.counts_rx.is_some() || self.status_rx.is_some() || !self.diff_wanted.is_empty() || self.imgs.busy() {
                 60
             } else {
                 250
@@ -753,7 +769,10 @@ impl App {
                         Event::Key(k) if k.kind == KeyEventKind::Press => self.on_key(k),
                         Event::Mouse(m) => self.on_mouse(m),
                         Event::Paste(s) => self.paste(&s),
-                        Event::Resize(..) => self.graph_cache = None,
+                        Event::Resize(..) => {
+                            self.graph_cache = None;
+                            self.imgs.resized();
+                        }
                         _ => {}
                     }
                     if self.quit || self.open_editor.is_some() || !event::poll(Duration::ZERO)? {
@@ -782,6 +801,9 @@ impl App {
         self.drain_fs_events();
         self.drain_status();
         self.drain_diffs();
+        if self.imgs.drain() {
+            self.img_ver += 1;
+        }
         let done: Vec<git::JobDone> = self.job_rx.try_iter().collect();
         for d in done {
             self.job_done(d);
@@ -791,6 +813,11 @@ impl App {
             for a in asks {
                 self.on_ask(a);
             }
+        }
+        // the fetch / pull / push a sign-in was for is over: the next one asks again
+        if !self.job_after.values().any(|a| !a.is_local()) {
+            self.auth_cancelled = None;
+            self.token_next = None;
         }
         if let Ok(m) = self.pr_rx.try_recv() {
             self.prs = m;
@@ -1408,6 +1435,24 @@ impl App {
             Some(a) if a != self.sel && self.stash_commit.is_none() => Some(DiffKey::Range(self.data.commits.get(a)?.id, c.id, self.ignore_ws)),
             _ => Some(DiffKey::Commit(c.id, self.ignore_ws)),
         }
+    }
+
+    /// The two copies of a changed picture in the shown commit (or between the two compared
+    /// commits); `None` on the side that has none (added / deleted).
+    pub fn commit_pictures(&self, fd: &FileDiff) -> Option<(Option<crate::imgdiff::Src>, Option<crate::imgdiff::Src>)> {
+        use crate::imgdiff::Src;
+        let (old_rev, new_rev) = match self.detail_key()? {
+            DiffKey::Commit(id, _) => (self.detail_commit()?.parents.first().copied(), id),
+            DiffKey::Range(a, b, _) => (Some(a), b),
+        };
+        let old = if fd.status == 'A' { None } else { old_rev.map(|r| Src::Rev(r, fd.old_path.clone().unwrap_or_else(|| fd.path.clone()))) };
+        // a stash's untracked files live in its third parent
+        let new_rev = match self.stash_untracked {
+            Some(u) if fd.status == 'A' && self.stash_commit.is_some() && !crate::imgdiff::in_commit(&self.data.workdir, new_rev, &fd.path) => u,
+            _ => new_rev,
+        };
+        let new = (fd.status != 'D').then(|| Src::Rev(new_rev, fd.path.clone()));
+        Some((old, new))
     }
 
     /// The current diff, computed once the selection has settled (then cached).
@@ -3026,7 +3071,7 @@ impl App {
     pub fn wait_reads(&mut self, max: Duration) -> bool {
         let end = Instant::now() + max;
         let mut waited = false;
-        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some() || self.status_rx.is_some()) && Instant::now() < end {
+        while (!self.diff_wanted.is_empty() || self.counts_rx.is_some() || self.status_rx.is_some() || self.imgs.busy()) && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(10));
             self.drain_background();
             waited = true;
@@ -3293,5 +3338,66 @@ mod search_tests {
         assert!(!sha_prefix(&id, "fix")); // not hex
         assert!(sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef0"));
         assert!(!sha_prefix(&id, "9adeced0123456789abcdef0123456789abcdef00"));
+    }
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+    use crate::popup::Popup;
+    use std::sync::mpsc::{Receiver, channel};
+
+    /// A repo whose two remotes are on one Gitea server (like `origin` + `template`).
+    fn app(name: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vegit-signin-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(&dir).args(args).output().unwrap().status.success(), "git {args:?}");
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "first"]);
+        let mut app = App::new(crate::repo::load(&dir, 100).unwrap(), Picker::halfblocks(), None);
+        app.remotes = vec![("origin".into(), "https://gitea.example.com/org/repo.git".into()), ("template".into(), "https://gitea.example.com/org/template.git".into())];
+        (app, dir)
+    }
+
+    fn ask(app: &mut App, prompt: &str) -> Receiver<Option<String>> {
+        let (reply, rx) = channel();
+        app.on_ask(Ask { prompt: prompt.into(), reply });
+        rx
+    }
+
+    #[test]
+    fn a_token_needs_no_user_name_on_gitea() {
+        let (mut app, dir) = app("token");
+        app.job_after.insert(1, crate::ops::After::Fetch);
+        let user = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        let Some(Popup::Ask(a)) = app.popups.pop() else { panic!("no sign-in popup") };
+        let labels: Vec<String> = a.choices.iter().map(|c| c.label()).collect();
+        assert_eq!(labels, ["Paste a token", "Make a new token in the browser, then paste it", "Type your user name and password"]);
+        app.sign_in(a, 0);
+        assert_eq!(user.try_recv().unwrap().as_deref(), Some("token"), "vegit answers the user name");
+        assert!(app.popups.is_empty());
+        let _token = ask(&mut app, "Password for 'https://token@gitea.example.com': ");
+        let Some(Popup::Ask(a)) = app.popups.last() else { panic!("no token box") };
+        assert!(a.input.masked && a.note.starts_with("Paste the token"), "{}", a.note);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn esc_cancels_the_sign_in_for_every_remote_of_the_fetch() {
+        let (mut app, dir) = app("esc");
+        app.job_after.insert(1, crate::ops::After::Fetch);
+        let origin = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        app.popup_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(origin.try_recv().unwrap(), None);
+        let template = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        assert_eq!(template.try_recv().unwrap(), None, "the next remote is cancelled without asking");
+        assert!(app.popups.is_empty());
+        // the fetch is over: the next one asks again
+        app.job_after.clear();
+        app.drain_background();
+        let _again = ask(&mut app, "Username for 'https://gitea.example.com': ");
+        assert!(matches!(app.popups.last(), Some(Popup::Ask(_))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

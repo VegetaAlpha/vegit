@@ -263,6 +263,62 @@ fn status_color(c: char) -> Color {
     }
 }
 
+/// Where the changed lines of a diff are drawn, found by the line itself (so notes above the
+/// hunks don't shift them).
+struct PickCells {
+    /// For each pick: its row and, in the split view, its side (`Some(true)` = right).
+    cells: Vec<(usize, Option<bool>)>,
+    /// For each row: the picks drawn on it (the whole row or the left side first, then the right).
+    on_row: Vec<[Option<usize>; 2]>,
+}
+
+/// `picks`: (hunk, line) of every changed line, as [`App::picks`] makes it; every hunk's rows
+/// start with a separator.
+fn pick_cells(fd: &crate::diff::FileDiff, picks: &[(usize, usize)], rows: &[DRow]) -> PickCells {
+    // the pick of every line of the diff, hunk after hunk (`None`: a context line)
+    let mut first_line = Vec::with_capacity(fd.hunks.len());
+    let mut total = 0;
+    for h in &fd.hunks {
+        first_line.push(total);
+        total += h.lines.len();
+    }
+    let mut pick_of = vec![None; total];
+    for (pi, &(h, i)) in picks.iter().enumerate() {
+        pick_of[first_line[h] + i] = Some(pi);
+    }
+    let mut cells = vec![(0, None); picks.len()];
+    let mut on_row = vec![[None; 2]; rows.len()];
+    let mut hunk: Option<usize> = None;
+    for (r, row) in rows.iter().enumerate() {
+        let sides = match row {
+            DRow::Sep => {
+                hunk = Some(hunk.map_or(0, |h| h + 1));
+                continue;
+            }
+            DRow::Uni(l, ..) => [(Some(*l), None), (None, None)],
+            DRow::Split(left, right) => [(left.as_ref().map(|s| s.0), Some(false)), (right.as_ref().map(|s| s.0), Some(true))],
+            _ => continue,
+        };
+        let Some(h) = hunk.filter(|&h| h < fd.hunks.len()) else { continue };
+        for (k, (line, side)) in sides.into_iter().enumerate() {
+            let Some(i) = line.and_then(|l| index_in(&fd.hunks[h].lines, l)) else { continue };
+            if let Some(pi) = pick_of[first_line[h] + i] {
+                cells[pi] = (r, side);
+                on_row[r][k] = Some(pi);
+            }
+        }
+    }
+    PickCells { cells, on_row }
+}
+
+/// The index of `item` in `slice`, from its address (`item` is one of the slice's own elements).
+fn index_in<T>(slice: &[T], item: &T) -> Option<usize> {
+    let size = std::mem::size_of::<T>().max(1);
+    let start = slice.as_ptr().addr();
+    let at = std::ptr::from_ref(item).addr();
+    (at >= start && at < start + slice.len() * size).then(|| (at - start) / size)
+}
+
 fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
     let side = app.last_side;
     let it = app.cur_item(side);
@@ -318,7 +374,7 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             for (i, d) in diffs.iter().enumerate() {
                 if let Ok(Some(fd)) = d.as_ref() {
                     rows.push(DRow::FileHead(fd, i, paths.len()));
-                    file_rows(fd, false, &mut app.hl, &mut rows);
+                    file_rows(fd, app.split, &mut app.hl, &mut rows);
                     rows.push(DRow::Note(String::new(), FAINT));
                 }
             }
@@ -354,38 +410,37 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
                     return;
                 }
             };
+            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
+            // a changed picture: Before | After instead of "binary file" (Space stages it whole)
+            if fd.binary && crate::imgdiff::is_image(&e.path) {
+                let inner = panel(f, app, area, Focus::CDiff, &title, "picture");
+                let (old, new) = app.change_pictures(side, &e);
+                return draw_pictures(f, app, inner, old, new);
+            }
             let picks = App::picks(fd);
             app.dcur = app.dcur.min(picks.len().saturating_sub(1));
-            // row index of every pick: each hunk is a separator + its lines
-            let mut pick_rows = Vec::with_capacity(picks.len());
-            {
-                let mut base = 0;
-                let mut pi = 0;
-                for (hi, h) in fd.hunks.iter().enumerate() {
-                    base += 1;
-                    while pi < picks.len() && picks[pi].0 == hi {
-                        pick_rows.push(base + picks[pi].1);
-                        pi += 1;
-                    }
-                    base += h.lines.len();
-                }
-            }
             let (a, b) = match app.vstart {
                 Some(v) => (v.min(app.dcur), v.max(app.dcur)),
                 None => (app.dcur, app.dcur),
             };
             let footer = if app.vstart.is_some() { format!("{} lines selected", b - a + 1) } else if fd.binary { "binary".into() } else { String::new() };
             let mut rows: Vec<DRow> = Vec::new();
-            file_rows(fd, false, &mut app.hl, &mut rows);
-            let title = format!("{} · {}", if side.staged() { "Staged" } else { "Unstaged" }, e.path);
+            file_rows(fd, app.split, &mut app.hl, &mut rows);
+            let pick_at = pick_cells(fd, &picks, &rows);
             let inner = panel(f, app, area, Focus::CDiff, &title, &footer);
+            let ((lx, lw), (rx, rw)) = split_cols(inner.width);
+            let cell = |y: u16, side: Option<bool>| match side {
+                None => Rect { x: inner.x, y, width: inner.width, height: 1 },
+                Some(false) => Rect { x: inner.x + lx, y, width: lw, height: 1 },
+                Some(true) => Rect { x: inner.x + rx, y, width: rw, height: 1 },
+            };
             let ih = inner.height as usize;
             // long lines wrap: scrolling and the cursor work in screen rows
             let vr = visual_rows(&rows, inner.width, app.wrap);
             let first_v = |ri: usize| vr.iter().position(|&(r, _)| r == ri).unwrap_or(0);
             if focused {
                 app.page = ih;
-                if let Some(&cr) = pick_rows.get(app.dcur) {
+                if let Some(&(cr, _)) = pick_at.cells.get(app.dcur) {
                     let top = first_v(cr);
                     let bottom = top + row_parts(&rows[cr], inner.width, app.wrap) - 1;
                     if top < app.cd_off + 1 {
@@ -400,17 +455,97 @@ fn draw_cdiff(f: &mut Frame, app: &mut App, area: Rect) {
             for (k, &(r, part)) in vr.iter().enumerate().skip(app.cd_off).take(ih) {
                 let y = inner.y + (k - app.cd_off) as u16;
                 draw_drow_part(f, inner.x, y, inner.width, &rows[r], part);
-                if let Some(pi) = pick_rows.iter().position(|&pr| pr == r) {
+                // a split row holds up to two changed lines: the removed one left, the added one right
+                for pi in pick_at.on_row[r].into_iter().flatten() {
+                    let side = pick_at.cells[pi].1;
                     if focused && pi >= a && pi <= b {
                         let bg = if pi == app.dcur { CUR_BG } else { rgb(SEL) };
-                        f.buffer_mut().set_style(Rect { x: inner.x, y, width: inner.width, height: 1 }, Style::default().bg(bg));
+                        f.buffer_mut().set_style(cell(y, side), Style::default().bg(bg));
                     }
-                    app.hits.push((Rect { x: inner.x, y, width: inner.width, height: 1 }, Hit::CLine(pi)));
+                    app.hits.push((cell(y, side), Hit::CLine(pi)));
                 }
             }
             if matches!(fd.hunks.first().and_then(|h| h.lines.first()).map(|l| l.kind), Some(LineKind::Context)) || fd.hunks.is_empty() {
                 // nothing extra
             }
+        }
+    }
+}
+
+/// A changed picture in a diff panel: Before | After side by side (one copy when the file is
+/// added / deleted), each fitted to its half, its size and weight under it.
+pub(crate) fn draw_pictures(f: &mut Frame, app: &mut App, inner: Rect, old: Option<crate::imgdiff::Src>, new: Option<crate::imgdiff::Src>) {
+    use crate::imgdiff;
+    if inner.width < 16 || inner.height < 4 {
+        put(f, inner.x + 1, inner.y, inner.width.saturating_sub(1), &[("picture — make the panel bigger to see it", st(FAINT))]);
+        return;
+    }
+    let both = old.is_some() && new.is_some();
+    let sides: Vec<(&str, Color, imgdiff::Src)> = match (old, new) {
+        (Some(o), Some(n)) => vec![("Before", RED, o), ("After", ADD_FG, n)],
+        (Some(o), None) => vec![("Deleted", RED, o)],
+        (None, Some(n)) => vec![("Added", ADD_FG, n)],
+        (None, None) => return,
+    };
+    let font = app.picker.font_size();
+    let cell = (font.width.max(1) as f32, font.height.max(1) as f32);
+    let wd = app.data.workdir.clone();
+    let hidden = overlay_open(app);
+    // (the copy the picture is of — the last version while a new one decodes —, the picture)
+    let loaded: Vec<Option<(imgdiff::Src, imgdiff::Loaded)>> = sides.iter().map(|(_, _, src)| app.imgs.get(&wd, src)).collect();
+    // side by side, or one above the other when that shows them larger (wide pictures, tall panel)
+    let sizes: Vec<(u32, u32)> = loaded.iter().flatten().filter_map(|(_, l)| l.as_ref().ok()).map(|p| (p.width, p.height)).collect();
+    let stack = both && imgdiff::stacked(&sizes, inner.width, inner.height, cell);
+    // each slot: the picture's area and the row of its caption under it
+    let slots: Vec<(Rect, u16)> = if !both {
+        vec![(Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: inner.height.saturating_sub(2) }, inner.bottom() - 1)]
+    } else if stack {
+        // picture, its caption, a blank row; then the other picture and its caption — both
+        // halves the same height, so two pictures of one size show at one size
+        let each = inner.height.saturating_sub(3) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: inner.width.saturating_sub(2), height: each };
+        let b = Rect { y: a.bottom() + 2, ..a };
+        vec![(a, a.bottom()), (b, b.bottom())]
+    } else {
+        let col_w = inner.width.saturating_sub(2 + imgdiff::GAP) / 2;
+        let a = Rect { x: inner.x + 1, y: inner.y, width: col_w, height: inner.height.saturating_sub(2) };
+        let b = Rect { x: a.x + col_w + imgdiff::GAP, ..a };
+        vec![(a, inner.bottom() - 1), (b, inner.bottom() - 1)]
+    };
+    for (((label, color, _), loaded), (area, caption_y)) in sides.into_iter().zip(loaded).zip(slots) {
+        let (x0, col_w) = (area.x, area.width);
+        let centre = |f: &mut Frame, y: u16, segs: &[(&str, Style)]| {
+            let w: usize = segs.iter().map(|(s, _)| s.width()).sum();
+            let x = x0 + col_w.saturating_sub(w as u16) / 2;
+            put(f, x, y, col_w.saturating_sub(x - x0), segs);
+        };
+        let info = match loaded {
+            None => {
+                centre(f, area.y + area.height / 2, &[("loading…", st(FAINT))]);
+                String::new()
+            }
+            Some((_, Err(e))) => {
+                centre(f, area.y + area.height / 2, &[(&format!("can't show it: {e}"), st(FAINT))]);
+                String::new()
+            }
+            Some((shown, Ok(pic))) => {
+                let (c, r) = imgdiff::fit(pic.width, pic.height, area.width, area.height, cell);
+                // drawn on the picture thread; meanwhile a version / size of it that fits
+                let picker = app.picker.clone();
+                if let Some(((dc, dr), proto)) = app.imgs.drawn(&(shown, c, r), &pic, cell, &picker)
+                    // a popup / the command bar on top: the picture would stay above it
+                    && !hidden
+                {
+                    let rect = Rect { x: area.x + (area.width - dc) / 2, y: area.y + (area.height - dr) / 2, width: dc, height: dr };
+                    f.render_widget(ratatui_image::Image::new(proto), rect);
+                }
+                format!("{}×{} · {}", pic.width, pic.height, imgdiff::size_text(pic.bytes))
+            }
+        };
+        if info.is_empty() {
+            centre(f, caption_y, &[(label, bold(color))]);
+        } else {
+            centre(f, caption_y, &[(label, bold(color)), ("  ", st(DIM)), (&info, st(DIM))]);
         }
     }
 }
@@ -1009,4 +1144,45 @@ fn panel_box(f: &mut Frame, area: Rect, title: &str) -> Rect {
     let inner = b.inner(area);
     f.render_widget(b, area);
     inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changed_lines_are_found_in_both_layouts() {
+        let patch = "diff --git a/old.txt b/new.txt\nsimilarity index 80%\nrename from old.txt\nrename to new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1,4 +1,4 @@\n a\n-b\n-c\n+B\n+C\n d\n";
+        let fd = &crate::diff::parse(patch)[0];
+        let picks = App::picks(fd);
+        let mut hl = crate::highlight::Highlighter::default();
+        // one column: the "renamed from" note, the hunk separator, then the lines in order
+        let mut rows = Vec::new();
+        file_rows(fd, false, &mut hl, &mut rows);
+        let at = pick_cells(fd, &picks, &rows);
+        assert_eq!(at.cells, vec![(3, None), (4, None), (5, None), (6, None)]);
+        assert_eq!(at.on_row[3..7], [[Some(0), None], [Some(1), None], [Some(2), None], [Some(3), None]]);
+        assert_eq!(at.on_row[2], [None, None], "a context line is not a pick");
+        // split: b | B on one row, c | C on the next
+        let mut rows = Vec::new();
+        file_rows(fd, true, &mut hl, &mut rows);
+        let at = pick_cells(fd, &picks, &rows);
+        assert_eq!(at.cells, vec![(3, Some(false)), (4, Some(false)), (3, Some(true)), (4, Some(true))]);
+        assert_eq!(at.on_row[3..5], [[Some(0), Some(2)], [Some(1), Some(3)]]);
+        assert_eq!(at.on_row[2], [None, None], "a context line is not a pick");
+    }
+
+    #[test]
+    fn changed_lines_of_a_later_hunk_are_found_too() {
+        let patch = "diff --git a/x.txt b/x.txt\n--- a/x.txt\n+++ b/x.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -10,3 +10,3 @@\n x\n-y\n+Y\n z\n";
+        let fd = &crate::diff::parse(patch)[0];
+        let picks = App::picks(fd);
+        let mut hl = crate::highlight::Highlighter::default();
+        let mut rows = Vec::new();
+        file_rows(fd, false, &mut hl, &mut rows);
+        assert_eq!(pick_cells(fd, &picks, &rows).cells, vec![(2, None), (3, None), (7, None), (8, None)]);
+        let mut rows = Vec::new();
+        file_rows(fd, true, &mut hl, &mut rows);
+        assert_eq!(pick_cells(fd, &picks, &rows).cells, vec![(2, Some(false)), (2, Some(true)), (6, Some(false)), (6, Some(true))]);
+    }
 }

@@ -52,6 +52,9 @@ pub fn init_env(askpass: Option<String>) {
         v.push(("GIT_ASKPASS".into(), exe.clone()));
         v.push(("SSH_ASKPASS".into(), exe));
         v.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
+        // Git Credential Manager keeps and gives the saved sign-in, but opens no window of
+        // its own: git asks vegit instead
+        v.push(("GCM_INTERACTIVE".into(), "never".into()));
     }
     let _ = ENV.set(v);
 }
@@ -91,7 +94,8 @@ impl Out {
         let t = self.text();
         let pick = t
             .lines()
-            .find(|l| l.starts_with("error:") || l.starts_with("fatal:"))
+            // Git Credential Manager's "can't open my window" (GCM_INTERACTIVE=never) is not the error
+            .find(|l| (l.starts_with("error:") || l.starts_with("fatal:")) && !l.contains("interactivity has been disabled"))
             .or_else(|| t.lines().find(|l| !l.trim().is_empty() && !l.starts_with("hint:")))
             .unwrap_or("git failed");
         pick.trim_start_matches("error: ").trim_start_matches("fatal: ").trim().to_string()
@@ -314,5 +318,7 @@ mod tests {
     fn error_line_prefers_fatal() {
         let o = Out { ok: false, stdout: String::new(), stderr: "hint: x\nfatal: not a branch\n".into() };
         assert_eq!(o.error_line(), "not a branch");
+        let gcm = Out { ok: false, stdout: String::new(), stderr: "fatal: Cannot prompt because user interactivity has been disabled.\n ! [rejected] main -> main (fetch first)\nerror: failed to push some refs\n".into() };
+        assert_eq!(gcm.error_line(), "failed to push some refs");
     }
 }

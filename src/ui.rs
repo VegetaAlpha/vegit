@@ -576,10 +576,7 @@ pub(crate) fn draw_header(f: &mut Frame, app: &mut App, r: Rect) {
     if let Some(b) = app.busy.first() {
         const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
         let s = format!("  {} {b}", SPIN[app.spin % 10]);
-        // Git Credential Manager signs in in a browser window, and git just waits meanwhile
-        let slow = app.busy_since.is_some_and(|t| t.elapsed().as_secs() >= 5);
-        let hint = if slow && app.data.cred_manager && app.remotes.iter().any(|(_, u)| crate::auth::https_host(u).is_some()) { "  · sign-in waiting in your browser?" } else { "" };
-        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN)), (hint, st(YELLOW))]);
+        put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
     } else if app.data.loading {
         let s = format!("  ⟳ loading history… {}", app.data.commits.len());
         put(f, x, r.y, lim.saturating_sub(x), &[(&s, st(CYAN))]);
@@ -1825,7 +1822,7 @@ pub(crate) fn text_parts(t: &str, w: usize) -> usize {
 }
 
 /// The two columns of the split view: (left x offset, left width), (right x offset, right width).
-fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
+pub(crate) fn split_cols(w: u16) -> ((u16, u16), (u16, u16)) {
     let half = w.saturating_sub(1) / 2;
     ((0, half), (half + 1, w.saturating_sub(half + 1)))
 }
@@ -1964,8 +1961,19 @@ pub(crate) fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         _ => None,
     };
     let title = file.map(|fd| format!("Diff · {}", fd.path)).unwrap_or_else(|| "Diff".into());
-    let footer = if file.is_some() { format!("{}{}", if app.split { "split" } else { "unified" }, if app.ignore_ws { " · ignoring whitespace" } else { "" }) } else { String::new() };
+    // a changed picture: Before | After instead of "binary file"
+    let pictures = file.filter(|fd| fd.binary && crate::imgdiff::is_image(&fd.path)).and_then(|fd| app.commit_pictures(fd));
+    let footer = if pictures.is_some() {
+        "picture".to_string()
+    } else if file.is_some() {
+        format!("{}{}", if app.split { "split" } else { "unified" }, if app.ignore_ws { " · ignoring whitespace" } else { "" })
+    } else {
+        String::new()
+    };
     let inner = panel(f, app, area, Focus::Diff, &title, &footer);
+    if let Some((old, new)) = pictures {
+        return crate::ui2::draw_pictures(f, app, inner, old, new);
+    }
     let Some(fd) = file else { return };
     let mut rows = Vec::new();
     file_rows(fd, app.split, &mut app.hl, &mut rows);

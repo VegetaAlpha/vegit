@@ -42,7 +42,7 @@ pub enum After {
 }
 
 impl After {
-    fn is_local(&self) -> bool {
+    pub fn is_local(&self) -> bool {
         matches!(self, After::Local { .. } | After::StashPush | After::StashApply { .. } | After::StashQuick { .. })
     }
 }
@@ -1461,6 +1461,10 @@ impl App {
     pub fn on_ask(&mut self, a: crate::askpass::Ask) {
         use crate::auth;
         let p = auth::parse_prompt(&a.prompt);
+        if p.as_ref().is_some_and(|p| self.auth_cancelled.as_deref() == Some(p.host.as_str())) {
+            let _ = a.reply.send(None);
+            return;
+        }
         if let Some(p) = &p
             && p.password
             && let Some((host, token)) = self.gh_secret.take()
@@ -1476,7 +1480,9 @@ impl App {
         let mut choices = Vec::new();
         if let Some(p) = &p {
             if p.password {
-                if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+                if let Some((_, browser)) = self.token_next.take_if(|(host, _)| *host == p.host) {
+                    note = if browser { "Make the token in the browser, then paste it here" } else { "Paste the token here — no user name needed" }.into();
+                } else if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
                     note = format!("Paste a token here — {} doesn't take your account password", p.host);
                 }
             } else {
@@ -1508,12 +1514,17 @@ impl App {
         if page.is_none() && v.is_empty() {
             return v; // nothing to offer: just the user name box
         }
-        let user = gh.map(|(l, _)| l).or_else(|| mine.first().map(|(_, u)| u.clone()).or(cloning).and_then(|u| auth::owner(&u))).unwrap_or_default();
-        // the big hosts only take tokens; a self-hosted server may take the account password
-        let what = if matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") { "token" } else { "token or password" };
-        v.push(SignIn::Token { page: None, user: user.clone(), what });
+        // GitHub, GitLab and Gitea read only the token: vegit answers the user name itself
+        // (it can't be empty). Bitbucket needs the real one, so it is typed.
+        let token_only = matches!(kind, Some(forge::Kind::GitHub | forge::Kind::GitLab | forge::Kind::Gitea)) || matches!(p.host.as_str(), "github.com" | "gitlab.com" | "codeberg.org");
+        let user = token_only.then(|| gh.map_or_else(|| "token".to_string(), |(login, _)| login));
+        v.push(SignIn::Token { page: None, user: user.clone() });
         if page.is_some() {
-            v.push(SignIn::Token { page, user, what });
+            v.push(SignIn::Token { page, user });
+        }
+        // the big hosts take only tokens; a self-hosted server may take the account password
+        if !matches!(p.host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org") {
+            v.push(SignIn::Password);
         }
         v
     }
@@ -1543,19 +1554,40 @@ impl App {
                     self.toast(format!("'{remote}' now uses SSH ({url}) — trying again"));
                 }
             }
-            SignIn::Token { page, user, what } => {
+            SignIn::Token { page, user: Some(user) } => {
+                // git asks for the password next: that box takes the token
+                if let Some(p) = &page {
+                    self.open_url(p);
+                }
+                self.token_next = Some((host, page.is_some()));
+                let _ = a.reply.send(Some(user));
+            }
+            SignIn::Token { page, user: None } => {
                 a.note = match page {
                     Some(p) => {
                         self.open_url(&p);
                         "Make the token in the browser, Send your user name here, then paste the token as the password".into()
                     }
-                    None => format!("Send your user name, then paste the {what} as the password"),
+                    None => "Type your user name, Send, then paste the token as the password".into(),
                 };
                 a.choices.clear();
-                a.input = TextInput::new(&user);
+                self.popups.push(Popup::Ask(a));
+            }
+            SignIn::Password => {
+                a.note = "Type your user name, Send, then your password".into();
+                a.choices.clear();
                 self.popups.push(Popup::Ask(a));
             }
         }
+    }
+
+    /// Esc on git's question. A sign-in stays cancelled for that server until no fetch / pull /
+    /// push runs: `git fetch --all` would ask again for every remote.
+    pub fn cancel_ask(&mut self, a: AskPass) {
+        if let Some(p) = crate::auth::parse_prompt(&a.prompt) {
+            self.auth_cancelled = Some(p.host);
+        }
+        let _ = a.reply.send(None);
     }
 
     /// Forget the user name / password / token git's credential helper keeps for a remote's
